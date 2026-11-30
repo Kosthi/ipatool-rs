@@ -93,27 +93,100 @@ async fn try_purchase(
     plist::to_writer_xml(&mut body_bytes, &body)
         .map_err(|e| ClientError::UnexpectedResponse(format!("plist serialize: {e}")))?;
 
-    let resp = client
-        .http()
-        .post(&url)
-        .header("Content-Type", "application/x-apple-plist")
-        .header("iCloud-DSID", &account.directory_services_id)
-        .header("X-Dsid", &account.directory_services_id)
-        .header("X-Apple-Store-Front", &account.store_front)
-        .header("X-Token", &account.password_token)
-        .body(body_bytes)
-        .send()
+    let parsed_url = url::Url::parse(&url)
+        .map_err(|e| ClientError::UnexpectedResponse(format!("purchase URL: {e}")))?;
+    let mut provisioning_steps = 0u32;
+    let mut omit_amd_once = false;
+
+    let dict: HashMap<String, plist::Value> = loop {
+        let mut request = client
+            .http()
+            .post(&url)
+            .header("Content-Type", "application/x-apple-plist")
+            .header("iCloud-DSID", &account.directory_services_id)
+            .header("X-Dsid", &account.directory_services_id);
+        if !account.store_front.is_empty() {
+            request = request.header("X-Apple-Store-Front", &account.store_front);
+        }
+        if !account.password_token.is_empty() {
+            request = request.header("X-Token", &account.password_token);
+        }
+
+        request = crate::adi::maybe_attach_headers(
+            client,
+            &parsed_url,
+            request,
+            std::mem::take(&mut omit_amd_once),
+        )
         .await?;
 
-    let resp_body = resp.bytes().await?;
-    tracing::debug!(
-        len = resp_body.len(),
-        preview = %String::from_utf8_lossy(&resp_body[..resp_body.len().min(500)]),
-        pricing = pricing_parameters,
-        "purchase response body"
-    );
-    let dict: HashMap<String, plist::Value> =
-        crate::client::plist_xml::parse_plist_response(&resp_body)?;
+        let resp = request.body(body_bytes.clone()).send().await?;
+
+        let challenge_header = resp
+            .headers()
+            .get(crate::adi::AMD_DATA_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(String::from);
+
+        if let Some(action) = resp
+            .headers()
+            .get(crate::adi::AMD_ACTION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(String::from)
+            && let crate::adi::AmdActionOutcome::Retry {
+                omit_amd_once: next_omit,
+            } = crate::adi::handle_amd_action(
+                client,
+                &action,
+                challenge_header.as_deref(),
+                &mut provisioning_steps,
+            )
+            .await?
+        {
+            omit_amd_once = next_omit;
+            continue;
+        }
+
+        let status = resp.status();
+        let resp_body = resp.bytes().await?;
+        tracing::debug!(
+            %status,
+            len = resp_body.len(),
+            pricing = pricing_parameters,
+            "purchase response"
+        );
+        if status == reqwest::StatusCode::INTERNAL_SERVER_ERROR && resp_body.is_empty() {
+            tracing::info!("license already exists (HTTP 500)");
+            return Ok(());
+        }
+
+        let dict: HashMap<String, plist::Value> =
+            crate::client::plist_xml::parse_plist_response(&resp_body)?;
+
+        if let Some(action) = dict
+            .get("customerMessage")
+            .and_then(plist::Value::as_string)
+            .and_then(crate::adi::amd_action_from_customer_message)
+            && let crate::adi::AmdActionOutcome::Retry {
+                omit_amd_once: next_omit,
+            } = crate::adi::handle_amd_action(
+                client,
+                action,
+                challenge_header.as_deref(),
+                &mut provisioning_steps,
+            )
+            .await?
+        {
+            omit_amd_once = next_omit;
+            continue;
+        }
+
+        break dict;
+    };
 
     if let Some(err) = StoreError::from_plist_dict(&dict) {
         match err {
@@ -123,6 +196,18 @@ async fn try_purchase(
             }
             other => return Err(ClientError::Store(other)),
         }
+    }
+
+    if dict.get("jingleDocType").and_then(|v| v.as_string()) != Some("purchaseSuccess")
+        && let Some(msg) = dict
+            .get("customerMessage")
+            .and_then(|v| v.as_string())
+            .filter(|s| !s.is_empty())
+    {
+        return Err(ClientError::Store(StoreError::Unknown {
+            code: String::new(),
+            message: msg.to_string(),
+        }));
     }
 
     Ok(())

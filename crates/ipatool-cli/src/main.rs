@@ -110,7 +110,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     let filter = if cli.verbose {
-        EnvFilter::new("debug")
+        EnvFilter::new("debug,cookie_store=warn,reqwest_cookie_store=warn")
     } else {
         EnvFilter::from_default_env()
     };

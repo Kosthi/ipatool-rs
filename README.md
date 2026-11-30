@@ -51,7 +51,7 @@ This rewrite adds a keyboard-driven terminal UI, structured Rust models, clearer
 - Resilient sessions: refresh expired tokens during purchase and download flows when stored credentials are available.
 - Robust downloads: stream IPA files with progress display and HTTP Range resume support in CLI mode.
 - Patch-ready IPAs: inject purchase metadata and SINF authorization data into the downloaded archive.
-- Signed sign-in: performs Apple's SAP handshake, which is required for `auth login` to work at all since August 2026.
+- Signed sign-in & device proof: performs Apple's SAP handshake and Store ADI (`X-Apple-AMD`) device provisioning required by `auth/v1/native` since November 2026.
 - Text or JSON output for scripts and automation.
 
 ## Installation
@@ -118,11 +118,12 @@ The UI is built with [ratatui](https://ratatui.rs/) and [crossterm](https://gith
 
 Log in with your Apple ID. Two-factor authentication is supported.
 
-> **First sign-in downloads ~50 MB.** Apple requires sign-in requests to be
-> signed, and producing that signature means running Apple's own code (see
-> [How It Works](#how-it-works)). The pieces are fetched once, verified against
-> pinned SHA-256 digests, and cached under `~/.ipatool/cache/`; later sign-ins
-> reuse them. Delete that directory to force a re-download.
+> **First sign-in downloads ~50 MB.** Apple requires sign-in requests to carry
+> an action signature and a Store ADI device proof, and producing them means
+> running Apple's own code (see [How It Works](#how-it-works)). The pieces are
+> fetched once, verified against pinned SHA-256 digests, and cached under
+> `~/.ipatool/cache/`; later runs reuse them. Delete that directory to force a
+> re-download.
 
 ```bash
 # Interactive login (prompts for a 2FA code if Apple requires one)
@@ -231,10 +232,12 @@ ipatool-rs/
 `-- crates/
     |-- ipatool-core/           # Core library
     |   `-- src/
+    |       |-- adi/            # Store ADI (X-Apple-AMD) runtime & ELF loader
     |       |-- api/            # Apple API endpoints
     |       |-- client/         # HTTP client, plist parser, cookie jar
     |       |-- model/          # Account, App, Platform, StoreFront types
-    |       |-- ipa/            # IPA patching
+    |       |-- ipa/            # IPA patching & HTTP range ZIP reader
+    |       |-- sap/            # SAP signing runtime, Mach-O loader & Unicorn engine
     |       |-- error.rs        # Error hierarchy
     |       |-- credential.rs   # Keychain storage
     |       `-- guid.rs         # Device GUID generation
@@ -248,15 +251,15 @@ ipatool-rs/
 
 ## How It Works
 
-1. **Auth** - Posts credentials to Apple's MZFinance endpoint, signed with an `X-Apple-ActionSignature`. Since August 2026 Apple rejects unsigned sign-in requests with an empty 403, so the signature is mandatory. Handles 2FA, pod redirects, retry logic, keychain storage, and cookies.
+1. **Auth & Device Proof** - Posts credentials to Apple's `auth/v1/native` endpoint with both an `X-Apple-ActionSignature` (SAP) and a Store-scoped `X-Apple-AMD` / `X-Apple-AMD-M` device proof, completing `otp/1.5/finish` provisioning automatically on first use. Handles 2FA, pod redirects, retry logic, keychain storage, and cookies.
 
-   Producing the signature means running Apple's own signing code. On first use, ipatool-rs range-reads a public OS X 10.9 update package (~33 MB of 1.27 GB) to extract `CommerceKit`, `CommerceCore` and `CoreFP`, downloads a prebuilt [Unicorn](https://www.unicorn-engine.org/) emulator, and runs those x86-64 binaries in-process with their imports serviced from Rust. Everything is verified against pinned SHA-256 digests before it is executed and cached under `~/.ipatool/cache/`. No Apple code is redistributed with this tool.
+   Producing both proofs means running Apple's own code. On first use, ipatool-rs range-reads a public OS X 10.9 update package (~33 MB of 1.27 GB) for `CommerceKit`, `CommerceCore` and `CoreFP`, range-reads Apple's official Android Apple Music APK (~2 MB of 142 MB) for x86-64 `libCoreADI.so` and `libstoreservicescore.so`, downloads a prebuilt [Unicorn](https://www.unicorn-engine.org/) emulator, and runs those x86-64 binaries in-process with their imports serviced from Rust. Everything is verified against pinned SHA-256 digests before execution and cached under `~/.ipatool/cache/` (with persistent ADI state under `~/.ipatool/adi/`). No Apple code is redistributed with this tool.
 
 2. **Search/Lookup** - Queries the public iTunes Search API for app metadata and storefront-specific results.
 
-3. **Purchase** - Sends a buy request to `buy.itunes.apple.com` with STDQ pricing and falls back to GAME for Apple Arcade-style responses.
+3. **Purchase** - Sends a buy request to `buy.itunes.apple.com` with Store AMD headers and STDQ pricing, falling back to GAME for Apple Arcade-style responses.
 
-4. **Download** - Fetches the download URL and DRM data from Apple's `volumeStoreDownloadProduct` endpoint, then streams the IPA.
+4. **Download** - Fetches the download URL and DRM data from Apple's `volumeStoreDownloadProduct` endpoint with Store AMD headers, then streams the IPA.
 
 5. **Patch** - Rebuilds the ZIP, injecting `iTunesMetadata.plist` and SINF files so the IPA can be installed on an authorized device.
 
@@ -286,7 +289,7 @@ This usually means the stored token has expired and Apple is requiring a fresh l
 
 **Why does the first login download tens of megabytes?**
 
-Apple now requires sign-in requests to carry a signature that only its own code can produce, so ipatool-rs fetches the Apple frameworks that produce it plus the emulator that runs them. Both are pinned by SHA-256 and cached under `~/.ipatool/cache/` (~50 MB), so this happens once. Nothing is downloaded for search, purchase or download once you are signed in.
+Apple requires sign-in and commerce requests to carry signatures and device proofs that only its own code can produce, so ipatool-rs fetches the Apple binaries that produce them (~35 MB total via HTTP range reads) plus the emulator that runs them (~15 MB). Everything is pinned by SHA-256 and cached under `~/.ipatool/cache/`, so this download happens once.
 
 **Login fails with "failed to establish a SAP signing session".**
 

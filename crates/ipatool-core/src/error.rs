@@ -78,29 +78,27 @@ impl StoreError {
     }
 
     pub fn from_plist_dict(dict: &HashMap<String, plist::Value>) -> Option<Self> {
-        let failure_type = dict.get("failureType").and_then(|v| match v {
-            plist::Value::String(s) => Some(s.as_str()),
-            plist::Value::Integer(_) => None,
-            _ => None,
-        });
+        let customer_message = dict.get("customerMessage").and_then(|v| v.as_string());
 
-        let failure_type_str = match &failure_type {
-            Some(s) => *s,
-            None => {
-                if let Some(plist::Value::Integer(i)) = dict.get("failureType") {
-                    return Some(Self::from_failure(
-                        &i.as_signed().map_or_else(String::new, |v| v.to_string()),
-                        dict.get("customerMessage").and_then(|v| v.as_string()),
-                    ));
+        match dict.get("failureType") {
+            Some(plist::Value::String(s)) => Some(Self::from_failure(s, customer_message)),
+            Some(plist::Value::Integer(i)) => Some(Self::from_failure(
+                &i.as_signed().map_or_else(String::new, |v| v.to_string()),
+                customer_message,
+            )),
+            _ => {
+                // Apple's 2FA challenge (`MZFinance.BadLogin.Configurator_message`) and
+                // disabled-account responses often omit `failureType` entirely.
+                let msg = customer_message?;
+                if msg.contains("BadLogin") || msg.contains("MZFinance.BadLogin") {
+                    Some(Self::AuthCodeRequired)
+                } else if msg.contains("disabled") {
+                    Some(Self::AccountDisabled)
+                } else {
+                    None
                 }
-                return None;
             }
-        };
-
-        Some(Self::from_failure(
-            failure_type_str,
-            dict.get("customerMessage").and_then(|v| v.as_string()),
-        ))
+        }
     }
 }
 
@@ -118,13 +116,16 @@ pub enum ClientError {
     UnexpectedResponse(String),
     #[error("SAP: {0}")]
     Sap(String),
+    #[error("ADI: {0}")]
+    Adi(String),
     #[error(
-        "Apple rejected the sign-in request because it carried no action signature (HTTP {status}). \
-         Since 2026-08 Apple's bag lists MZFinance/authenticate under sign-sap-request, so sign-in \
-         requires an X-Apple-ActionSignature header that this build cannot produce yet. \
-         See https://github.com/Kosthi/ipatool-rs/issues/15"
+        "Apple rejected the sign-in request because it carried no action signature (HTTP {status})."
     )]
     SapSignatureRequired { status: u16 },
+    #[error(
+        "Apple requested an unhandled or repeated Store AMD action (X-Apple-AMD-Action: {action})."
+    )]
+    DeviceProvisioningRequired { action: String },
 }
 
 impl ClientError {

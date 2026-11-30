@@ -34,40 +34,8 @@ pub async fn list_versions(
     app_id: i64,
     account: &Account,
 ) -> Result<ListVersionsOutput, ClientError> {
-    let url = download_url(account, client.guid());
-
-    let mut body = plist::Dictionary::new();
-    body.insert(
-        "salableAdamId".into(),
-        plist::Value::String(app_id.to_string()),
-    );
-    body.insert(
-        "guid".into(),
-        plist::Value::String(client.guid().to_string()),
-    );
-    body.insert("creditDisplay".into(), plist::Value::String(String::new()));
-
-    let mut body_bytes = Vec::new();
-    plist::to_writer_xml(&mut body_bytes, &body)
-        .map_err(|e| ClientError::UnexpectedResponse(format!("plist serialize: {e}")))?;
-
-    let resp = client
-        .http()
-        .post(&url)
-        .header("Content-Type", "application/x-apple-plist")
-        .header("iCloud-DSID", &account.directory_services_id)
-        .header("X-Dsid", &account.directory_services_id)
-        .body(body_bytes)
-        .send()
-        .await?;
-
-    let status = resp.status();
-    tracing::debug!(%status, "list versions response status");
-
-    let resp_body = resp.bytes().await?;
-    let dict: HashMap<String, plist::Value> =
-        crate::client::plist_xml::parse_plist_response(&resp_body)?;
-
+    let dict =
+        crate::api::download::fetch_download_product_dict(client, app_id, account, None).await?;
     list_versions_from_response_dict(app_id, &dict)
 }
 
@@ -196,14 +164,6 @@ pub async fn get_version_metadata(
         })?;
 
     version_metadata_from_info_plist(&info.plist, info.modified, item.metadata)
-}
-
-fn download_url(account: &Account, guid: &str) -> String {
-    let host = match &account.pod {
-        Some(pod) => format!("p{pod}-buy.itunes.apple.com"),
-        None => "buy.itunes.apple.com".to_string(),
-    };
-    format!("https://{host}/WebObjects/MZFinance.woa/wa/volumeStoreDownloadProduct?guid={guid}")
 }
 
 fn version_metadata_from_info_plist(
