@@ -8,7 +8,7 @@ repository.workspace = true
 homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
-categories.workspace = true
+categories = ["api-bindings", "network-programming", "command-line-utilities"]
 
 [dependencies]
 tokio.workspace = true

@@ -11,7 +11,7 @@ repository = "https://github.com/Kosthi/ipatool-rs"
 homepage = "https://github.com/Kosthi/ipatool-rs"
 readme = "README.md"
 keywords = ["ios", "app-store", "ipa", "cli", "tui"]
-categories = ["command-line-utilities"]
+categories = ["command-line-utilities", "command-line-interface"]
 
 [workspace.dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "fs", "signal", "sync"] }
