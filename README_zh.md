@@ -1,57 +1,102 @@
 <p align="center">
-  <img src="media/logo.svg" alt="ipatool-rs" width="620">
+  <img src="media/logo.svg" alt="ipatool-rs logo" width="620">
+</p>
+
+<h1 align="center">ipatool-rs — iOS App Store IPA 下载器（TUI & CLI）</h1>
+
+<p align="center">
+  在终端中直接搜索、获取授权并下载 <strong>iOS App Store IPA 安装包</strong>（支持查询与下载<strong>历史旧版本</strong>）。<br>
+  基于 Rust 构建的高性能、低内存 <a href="https://github.com/majd/ipatool">ipatool</a> 替代方案，内置交互式 TUI、流式下载与轻量级 <code>auth/v1/native</code> + <code>X-Apple-AMD</code> 签名引擎。
 </p>
 
 <p align="center">
-  一个用于搜索、购买和下载 iOS App Store IPA 文件的终端 UI 和 CLI 工具。基于 Rust 重写，兼容 Apple 最新的认证流程。
-</p>
-
-<p align="center">
+  <a href="https://crates.io/crates/ipatool-rs"><img src="https://img.shields.io/crates/v/ipatool-rs.svg?label=crates.io" alt="Crates.io"></a>
+  <a href="https://github.com/Kosthi/ipatool-rs/releases/latest"><img src="https://img.shields.io/github/v/release/Kosthi/ipatool-rs?label=Release" alt="Latest Release"></a>
+  <a href="https://github.com/Kosthi/ipatool-rs/releases"><img src="https://img.shields.io/github/downloads/Kosthi/ipatool-rs/total?label=Downloads" alt="GitHub Downloads"></a>
   <a href="https://github.com/Kosthi/ipatool-rs/actions/workflows/ci.yml"><img src="https://github.com/Kosthi/ipatool-rs/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2024_edition-orange.svg" alt="Rust 2024"></a>
   <a href="https://opensource.org/licenses/MIT"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
   <a href="https://star-history.com/#Kosthi/ipatool-rs&Date"><img src="https://img.shields.io/github/stars/Kosthi/ipatool-rs?style=flat&label=Stars" alt="GitHub Stars"></a>
 </p>
 
 <p align="center">
-  <a href="media/demo.svg"><img src="media/demo.svg" alt="ipatool-rs TUI 演示" width="860"></a>
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#安装">安装</a> ·
+  <a href="#使用说明">使用说明</a> ·
+  <a href="#从-majdipatool-迁移">从 ipatool 迁移</a> ·
+  <a href="#工作原理">工作原理</a> ·
+  <a href="#常见问题">常见问题</a> ·
+  <a href="README.md">English</a>
 </p>
 
-[English](README.md) | 中文
+<p align="center">
+  <a href="media/demo.svg"><img src="media/demo.svg" alt="ipatool-rs 交互式 TUI 演示" width="860"></a>
+</p>
 
-## 为什么会有这个项目
+---
 
-原版 Go 语言实现的 [ipatool](https://github.com/majd/ipatool) 及其众多 fork，在 Apple 更改认证接口后相继失效。`ipatool-rs` 保持了相同的实用目标：使用 Apple ID 登录、搜索 App Store、获取免费授权并下载 IPA 文件。
+## 快速开始
 
-本次重写新增了键盘驱动的终端 UI、结构化的 Rust 数据模型、更清晰的错误信息、流式下载，以及针对不稳定 App Store 响应的重试/重新认证机制。
+安装 `ipatool` 后，既可以直接进入可视化终端界面（TUI），也可以用三条命令下载 IPA：
 
-## 与原版对比
+```bash
+# 1. 安装（macOS / Linux 推荐使用 Homebrew；Windows、Cargo 及一键脚本见下方安装章节）
+brew install Kosthi/tap/ipatool-rs
 
-| 功能 | [ipatool](https://github.com/majd/ipatool)（Go） | ipatool-rs（本项目） |
-|------|--------------------------------------------------|----------------------|
-| Apple ID 认证 | ❌ 2024 年认证变更后已失效 | ✅ 兼容最新接口 |
-| 双因素认证（2FA） | ❌ 已失效 | ✅ 支持 |
-| 交互式 TUI | ❌ 仅 CLI | ✅ 完整键盘驱动界面 |
-| 下载进度显示 | ❌ 无 | ✅ 进度条 + 流式传输 |
-| HTTP 断点续传 | ❌ 不支持 | ✅ 支持（CLI 模式） |
-| 后台下载队列 | ❌ 不支持 | ✅ TUI 下载标签页 |
-| Session 自动刷新 | ❌ 不支持 | ✅ Token 过期后自动重新认证 |
-| 凭证存储 | 文件存储 | ✅ 系统钥匙串（macOS/Linux/Windows） |
-| 输出格式 | 文本 | 文本 + JSON |
-| 单二进制文件 | ✅ | ✅ |
-| Windows 支持 | ✅ | ✅ |
+# 2a. 启动交互式 TUI（一个界面完成登录、搜索、领免单授权与多任务下载）
+ipatool
+
+# 2b. 或直接使用命令行模式
+ipatool auth login --email your@apple.id
+ipatool download -b com.tencent.xin --purchase
+```
+
+需要**将 iOS 应用降级到历史旧版本**？
+
+```bash
+ipatool version list -b com.tencent.xin
+ipatool download -b com.tencent.xin --version-id 865432100
+```
+
+## 为什么选择 `ipatool-rs`？
+
+虽然上游 Go 语言版 [ipatool](https://github.com/majd/ipatool) 也已跟进支持 Apple 最新的商店认证，但 `ipatool-rs` 采用了**更轻量、彻底 Rust 原生化的工程架构**，在**内存占用、I/O 与 CPU 开销、发布体积以及终端交互体验**上具有明显优势：
+
+- **轻量 C-ABI 签名引擎 vs. 完整 ObjC 运行时仿真**：为了通过 Apple 的 `auth/v1/native` SAP 与 Store ADI（`X-Apple-AMD`）校验，上游 Go 版需要解包约 78 MB 的 macOS IPSW 共享缓存镜像（`AppleMediaServices`、`adid`、`fairplayd`、`FairPlayIOKit` 等），并在 Go GC 堆之上模拟一整套 Objective-C/Swift 运行时桥接层；而 `ipatool-rs` 直接在 Unicorn 中调用自包含的纯 C 入口（`CommerceKit`/`CoreFP` + 仅约 4 MB 且无守护进程/内核/ObjC 依赖的 Android 版 `libCoreADI.so`），不仅缓存体积缩减近一半，峰值内存占用也大幅降低。
+- **恒定低内存流式下载 & 零重压缩 IPA 注入**：无论下载 50 MB 还是 4 GB 的大型应用，均以小分块流式直写磁盘（`O(1)` 恒定内存占用）并支持 HTTP `Range` 断点续传；注入 `iTunesMetadata.plist` 与 SINF 授权数据时，直接底层透传原始 ZIP 压缩流（`raw_copy_file`），无需对庞大的应用包解压再重新压缩。
+- **约 1/9 的发布包体积 & 零 GC 停顿**：预编译发布压缩包仅 **~3 MB**（上游 Go 版发布包约 **25–27 MB**），纯原生机器码配合 `rustls`（零 OpenSSL 外部依赖），无垃圾回收开销，冷启动即刻响应。
+- **内置交互式 TUI + 并发下载队列**：除脚本友好的 CLI 子命令外，直接运行 `ipatool` 即可进入全键盘驱动的可视化终端界面（`ratatui`），在一个会话内完成搜索、领免单授权、多任务并发下载与队列管理。
+
+### 典型使用场景
+
+- **iOS 应用旧版降级**：直接列出 Apple 服务器上的历史 `version-id` 并下载对应旧版 `.ipa`，彻底告别早已停更的旧版 iTunes 12.6.5。
+- **防下架本地备份**：保存已注入 `iTunesMetadata.plist` 与 SINF 授权数据的完整 `.ipa`，随时安装到同 Apple ID 授权的设备上。
+- **交互式终端工作流**：在 TUI 中一站式浏览搜索结果、查看详情、获取免费应用许可并管理并发下载队列。
+- **脚本自动化与 CI 流水线**：配合 `--format json` 与 `--non-interactive`，以极低资源开销接入自动化版本归档脚本。
+
+### 与上游 `majd/ipatool` 对比
+
+| 维度 | [ipatool](https://github.com/majd/ipatool)（Go, v2.8+） | `ipatool-rs`（Rust） |
+|------|---------------------------------------------------------|----------------------|
+| **交互式终端界面（TUI）** | ❌ 仅命令行 | ✅ 内置全键盘驱动 TUI + CLI |
+| **后台并发下载队列** | ❌ 单次命令执行 | ✅ TUI 下载标签页多任务队列管理 |
+| **预编译发布包体积** | ~25–27 MB（压缩包） | ✅ **~2.7–4.3 MB**（压缩包，小约 9 倍） |
+| **内存模型与运行时** | Go GC + ObjC 运行时桥接堆 | ✅ 零 GC 原生 Rust + C-ABI 直调（流式 `O(1)` 内存） |
+| **签名引擎与本地缓存** | ~78 MB macOS IPSW / dyld 镜像（含 `AppleMediaServices`、`fairplayd` 等） | ✅ ~42 MB 独立 `CommerceKit` + 自包含 `libCoreADI.so` |
+| **IPA 修补 I/O 开销** | 重写归档条目 | ✅ `raw_copy_file` 原始压缩流零重压缩透传 |
+| **Apple ID 认证、2FA 与 `X-Apple-AMD`** | ✅ 支持 | ✅ 支持（内置过期 Token 自动重认证） |
+| **历史旧版本查询与断点续传** | ✅ 支持 | ✅ 支持（`version list`、`--version-id`、Range 续传） |
+| **凭证安全存储** | 原生系统钥匙串 | ✅ 原生系统钥匙串（macOS / Linux / Windows） |
+| **可复用核心库** | Go 仓库内部包 | ✅ 独立的异步 `ipatool-core` Crate（`tokio` + `rustls`） |
+| **功能定位** | 多平台包（含 macOS `.pkg`）+ MCP | 专注极致轻量、高性能的 iOS `.ipa` TUI & CLI |
 
 ## 功能特性
 
-- **交互式 TUI 模式**：直接运行 `ipatool` 即可打开搜索、资料库、下载和账号四个标签页。
-- **搜索到下载一体化**：在一个界面内浏览 App Store 搜索结果、查看应用详情、购买免费授权并加入下载队列。
-- **下载仪表板**：在下载标签页中实时追踪进度、失败、取消和已完成的项目。
-- **账号管理**：登录、处理 2FA、查看当前账号、撤销存储的凭证。
-- **会话自动恢复**：在购买和下载流程中，当已存储凭证可用时，自动刷新过期的 token。
-- **健壮的下载**：流式传输 IPA 文件并显示进度，CLI 模式支持 HTTP Range 断点续传。
-- **IPA 注入修补**：将购买元数据和 SINF 授权数据注入下载的压缩包中。
-- **签名登录与设备证明**：自动完成 Apple 的 SAP 握手与 Store ADI（`X-Apple-AMD`）设备预配——兼容 2026 年 11 月起强制启用的 `auth/v1/native` 认证体系。
-- **文本或 JSON 输出**：方便脚本和自动化使用。
+- **交互式 TUI 模式**：无参数运行 `ipatool`，即刻打开「搜索、资料库、下载、账号」四大标签页。
+- **原生级签名登录与设备证明**：自动完成 2026 年 11 月起强制要求的 Apple SAP 握手与 Store ADI（`X-Apple-AMD`）设备预配，且仓库与二进制不分发任何 Apple 版权文件。
+- **多区商店搜索**：支持按任意国家或地区代码（如 `--country CN`、`US`、`JP`）检索对应 App Store 目录。
+- **零重压缩 IPA 修补**：注入购买元数据（`iTunesMetadata.plist`）与 `SC_Info/*.sinf` 授权信息时直接透传原始 ZIP 压缩流，不对数 GB 应用主体做二次解压重编码。
+- **稳健的下载与会话恢复**：CLI 支持大文件流式传输与 HTTP Range 断点续传；已存凭证有效时遇到过期 Token 会自动刷新重试。
+- **自动化友好**：内置 `--format json` 结构化输出与 `--non-interactive` 无交互模式。
 
 ## 安装
 
@@ -61,33 +106,41 @@
 brew install Kosthi/tap/ipatool-rs
 ```
 
-### Cargo
-
-```bash
-cargo install ipatool-rs
-```
-
-### 预编译发布版本
-
-从 [GitHub Releases](https://github.com/Kosthi/ipatool-rs/releases) 页面下载最新文件。
+### 一键安装脚本（macOS / Linux / Windows）
 
 ```bash
 # macOS / Linux
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/Kosthi/ipatool-rs/releases/latest/download/ipatool-rs-installer.sh | sh
+```
 
+```powershell
 # Windows PowerShell
 powershell -ExecutionPolicy Bypass -c "irm https://github.com/Kosthi/ipatool-rs/releases/latest/download/ipatool-rs-installer.ps1 | iex"
 ```
 
-| 平台 | 文件 | 安装方式 |
-|------|------|----------|
-| Windows x64 | `ipatool-rs-x86_64-pc-windows-msvc.zip` | 解压后将 `ipatool.exe` 放入 PATH。 |
-| macOS Apple Silicon | `ipatool-rs-aarch64-apple-darwin.tar.xz` | 解压后将 `ipatool` 放入 PATH。 |
-| macOS Intel | `ipatool-rs-x86_64-apple-darwin.tar.xz` | 解压后将 `ipatool` 放入 PATH。 |
-| Linux x64 | `ipatool-rs-x86_64-unknown-linux-gnu.tar.xz` | 解压后将 `ipatool` 放入 PATH。 |
-| Linux ARM64 | `ipatool-rs-aarch64-unknown-linux-gnu.tar.xz` | 解压后将 `ipatool` 放入 PATH。 |
+### Cargo
 
-每个发布版本还包含各资产的 `.sha256` 校验文件和统一的 `sha256.sum`。
+```bash
+# 从源码编译安装
+cargo install ipatool-rs
+
+# 或通过 cargo-binstall 直接拉取预编译二进制
+cargo binstall ipatool-rs
+```
+
+### 预编译二进制包
+
+直接从 [GitHub Releases](https://github.com/Kosthi/ipatool-rs/releases) 下载对应平台压缩包：
+
+| 平台 | 发布文件 | 安装方法 |
+|------|----------|----------|
+| Windows x64 | `ipatool-rs-x86_64-pc-windows-msvc.zip` | 解压并将 `ipatool.exe` 放入 `PATH`。 |
+| macOS Apple Silicon | `ipatool-rs-aarch64-apple-darwin.tar.xz` | 解压并将 `ipatool` 放入 `PATH`。 |
+| macOS Intel | `ipatool-rs-x86_64-apple-darwin.tar.xz` | 解压并将 `ipatool` 放入 `PATH`。 |
+| Linux x64 | `ipatool-rs-x86_64-unknown-linux-gnu.tar.xz` | 解压并将 `ipatool` 放入 `PATH`。 |
+| Linux ARM64 | `ipatool-rs-aarch64-unknown-linux-gnu.tar.xz` | 解压并将 `ipatool` 放入 `PATH`。 |
+
+每次发布均附带单文件 `.sha256` 校验值与汇总的 `sha256.sum`。
 
 ### 从源码编译
 
@@ -96,25 +149,219 @@ git clone https://github.com/Kosthi/ipatool-rs.git
 cd ipatool-rs
 cargo build --release
 
-# 二进制文件位于 target/release/ipatool
+# 生成二进制位于 target/release/ipatool
 ```
 
-## 首次登录会下载约 50 MB
+## 使用说明
 
-Apple 要求登录和商店请求携带动作签名与 Store ADI 设备证明，而生成它们需要运行 Apple 自己的代码。首次
-`auth login` 时，ipatool-rs 会：
+### 交互式终端界面（TUI）
 
-- 对一个公开的 OS X 10.9 更新包发范围请求，只取其中约 33 MB（整包 1.27 GB），
-  从中提取 `CommerceKit`、`CommerceCore` 和 `CoreFP`；
-- 对官方 Android Apple Music 安装包发范围请求，只取其中约 2 MB（整包 142 MB），
-  提取 x86-64 版的 `libCoreADI.so` 和 `libstoreservicescore.so`；
-- 下载预编译的 [Unicorn](https://www.unicorn-engine.org/) 模拟器，在进程内运行
-  这些 x86-64 二进制，它们的外部调用由 Rust 接管。
+不带子命令直接运行即可启动 TUI：
 
-所有内容在执行前都会对照钉死的 SHA-256 校验，并缓存在 `~/.ipatool/cache/`（设备预配状态保存在 `~/.ipatool/adi/`），
-之后直接复用。删除 `~/.ipatool/cache/` 会触发重新下载资产。本工具不分发任何 Apple 代码。
+```bash
+ipatool
+```
 
-若登录报 `failed to establish a SAP signing session`，加 `--verbose` 查看具体原因；
-如果提示校验失败，通常是下载不完整，删掉 `~/.ipatool/cache/` 重试即可。
+界面基于 [ratatui](https://ratatui.rs/) 与 [crossterm](https://github.com/crossterm-rs/crossterm) 构建，通过键盘即可流畅完成登录、搜索、领免单许可、查看进度与取消下载。
 
-英文 README 中的 [How It Works](README.md#how-it-works) 有更详细的说明。
+#### 键盘快捷键
+
+| 范围 | 按键 | 操作 |
+|------|------|------|
+| **全局** | `q` / `Ctrl+C` | 退出程序 |
+| | `Tab` / `Shift+Tab` | 切换标签页 |
+| | `1`–`4` | 直接跳转到对应标签页 |
+| | `j` / `k` 或 `Up` / `Down` | 上下移动列表选中项 |
+| | `Esc` | 取消输入或关闭弹窗 |
+| **搜索页** | `/` 或 `s` | 聚焦搜索输入框 |
+| | `Enter` | 执行搜索 |
+| | `d` | 下载选中应用 |
+| | `p` | 获取选中应用的免费授权（Purchase） |
+| **下载页** | `x` | 取消选中的下载任务 |
+| | `c` | 清理已完成的下载记录 |
+| **账号页** | `l` | 登录 Apple ID |
+| | `r` | 退出登录并清除系统钥匙串凭证 |
+
+### 命令行模式（CLI）
+
+> [!NOTE]
+> **首次登录会一次性下载约 50 MB 组件。** Apple 要求登录与商店请求携带由官方原生代码生成的动作签名及 Store ADI 设备证明（详见[工作原理](#工作原理)）。这些组件仅在首次运行时通过 HTTP Range 请求拉取、经钉死的 SHA-256 校验后缓存在 `~/.ipatool/cache/`，后续运行直接复用。
+
+#### 1. 登录与管理 Apple ID
+
+```bash
+# 交互式登录（安全输入密码，按需提示输入 2FA 双重验证码）
+ipatool auth login --email your@apple.id
+
+# 直接传入密码与 2FA 验证码
+ipatool auth login --email your@apple.id --password 'password' --auth-code 123456
+
+# 查看当前登录账号与商店区域
+ipatool auth info
+
+# 退出登录并清除已存凭证
+ipatool auth revoke
+```
+
+#### 2. 搜索 App Store 应用
+
+```bash
+ipatool search "WeChat" --limit 10
+ipatool search "Telegram" --limit 5 --country US
+```
+
+#### 3. 获取免费授权并下载 IPA
+
+IPA 默认保存在当前目录下，命名格式为 `{bundle_id}_{version_id}_{version}.ipa`。加上 `--purchase` 可在账号尚未拥有该免费应用时自动领取授权后再下载。
+
+```bash
+# 下载最新版 IPA（未入库则自动获取免费授权）
+ipatool download -b com.tencent.xin --purchase
+
+# 指定保存路径
+ipatool download -b com.tencent.xin --purchase -o ~/Downloads/wechat.ipa
+
+# 通过数字 App ID 下载
+ipatool download -i 414478124 --purchase
+
+# 仅领取免费授权而不下载文件
+ipatool purchase -b com.tencent.xin
+```
+
+#### 4. 查询并下载历史旧版本（应用降级）
+
+```bash
+# 列出该应用所有可用的外部历史版本 ID
+ipatool version list -b com.tencent.xin
+
+# 查看指定版本 ID 对应的版本号元数据
+ipatool version meta -b com.tencent.xin --version-id 865432100
+
+# 下载指定的历史旧版本 IPA
+ipatool download -b com.tencent.xin --version-id 865432100
+```
+
+#### 全局参数
+
+```text
+--format <text|json>    输出格式（默认：text）
+--verbose               开启调试日志
+--non-interactive       禁用交互式输入提示（适用于脚本 / CI）
+```
+
+## 从 `majd/ipatool` 迁移
+
+`ipatool-rs` 保持了相近的命令结构，方便老用户和存量脚本平滑迁移：
+
+| 操作 | `majd/ipatool`（Go） | `ipatool-rs` |
+|------|----------------------|--------------|
+| 登录账号 | `ipatool auth login -e ...` | `ipatool auth login --email ...` |
+| 查看账号 | `ipatool auth info` | `ipatool auth info` |
+| 注销凭证 | `ipatool auth revoke` | `ipatool auth revoke` |
+| 搜索应用 | `ipatool search "term"` | `ipatool search "term" [--country US]` |
+| 获取免费授权 | `ipatool purchase -b <bundle_id>` | `ipatool purchase -b <bundle_id>` |
+| 下载最新版 IPA | `ipatool download -b <bundle_id> --purchase` | `ipatool download -b <bundle_id> --purchase` |
+| 列出历史版本 | `ipatool list-versions -b <bundle_id>` | `ipatool version list -b <bundle_id>` |
+| 查询版本详情 | `ipatool get-version-metadata ...` | `ipatool version meta -b <bundle_id> --version-id <id>` |
+| 交互式终端 UI | *不支持* | `ipatool` |
+
+## 工作原理
+
+1. **签名登录与设备预配（Auth & Device Proof）** —— 向 Apple `auth/v1/native` 接口提交凭证时，同时携带 `X-Apple-ActionSignature`（SAP）与商店域 `X-Apple-AMD` / `X-Apple-AMD-M` 设备证明，并在首次使用时自动完成 `otp/1.5/finish` 设备预配；完整处理 2FA、Pod 重定向、重试策略、系统钥匙串及 Cookie 持久化。
+
+   生成这两类证明必须执行 Apple 自身的签名逻辑。首次运行时，`ipatool-rs` 会：
+   - 对公开的 OS X 10.9 更新包发起 HTTP Range 请求，从 1.27 GB 中仅拉取约 33 MB 提取 `CommerceKit`、`CommerceCore` 与 `CoreFP`；
+   - 对官方 Android 版 Apple Music APK 发起 HTTP Range 请求，从 142 MB 中仅拉取约 2 MB 提取 x86-64 架构的 `libCoreADI.so` 与 `libstoreservicescore.so`；
+   - 下载预编译的 [Unicorn](https://www.unicorn-engine.org/) CPU 模拟器，在进程内直接仿真执行上述 x86-64 Mach-O 与 ELF 二进制，并由 Rust 原生接管其外部符号导入。
+
+   所有组件在执行前均强制比对代码中钉死的 SHA-256 摘要，并缓存至 `~/.ipatool/cache/`（ADI 设备状态保存在 `~/.ipatool/adi/`）。**本仓库及构建产物不包含、不分发任何 Apple 代码。**
+
+2. **搜索与查询（Search / Lookup）** —— 调用公开的 iTunes Search API 获取应用元数据及对应国家/地区的商店结果。
+3. **获取授权（Purchase）** —— 携带 Store AMD 请求头向 `buy.itunes.apple.com` 发送 `STDQ` 购买请求，并针对类 Apple Arcade 响应自动回退至 `GAME` 参数。
+4. **流式下载（Download）** —— 携带 Store AMD 请求头向 `volumeStoreDownloadProduct`（必要时回退至 `redownloadProduct` / `updateProduct`）获取签名 CDN 地址与 SINF 数据，随后流式拉取压缩包并支持断点续传。
+5. **注入修补（Patch）** —— 重新打包 ZIP，写入 `iTunesMetadata.plist` 与 `SC_Info/*.sinf`，使生成的 `.ipa` 可直接安装到该 Apple ID 授权的设备上。
+6. **交互界面（TUI）** —— 基于 `ratatui` + `crossterm` 将 `ipatool-core` 封装为全异步界面，后台协程独立处理搜索、认证、领授权与下载队列。
+
+## 项目结构
+
+```text
+ipatool-rs/
+|-- Cargo.toml                  # Workspace 根配置
+|-- media/                      # README Logo 与 TUI 演示资源
+`-- crates/
+    |-- ipatool-core/           # 核心库 Crate
+    |   `-- src/
+    |       |-- adi/            # Store ADI (X-Apple-AMD) 运行时与 ELF 加载器
+    |       |-- api/            # Apple Store 各接口封装
+    |       |-- client/         # HTTP 客户端、plist 解析、Cookie 存储
+    |       |-- model/          # Account、App、Platform、StoreFront 数据模型
+    |       |-- ipa/            # IPA 注入修补与 HTTP Range ZIP 读取器
+    |       |-- sap/            # SAP 签名运行时、Mach-O 加载器与 Unicorn 引擎
+    |       |-- error.rs        # 结构化错误定义
+    |       |-- credential.rs   # 原生系统钥匙串存储
+    |       `-- guid.rs         # 设备 GUID 生成
+    `-- ipatool-cli/            # 命令行与 TUI 二进制 Crate (`ipatool`)
+        `-- src/
+            |-- main.rs         # 程序入口与 clap 参数解析
+            |-- output.rs       # 文本 / JSON 格式化输出
+            |-- tui/            # 交互式 ratatui 终端界面
+            `-- commands/       # 各子命令实现
+```
+
+## 常见问题
+
+<details>
+<summary><strong>我的 Apple ID 密码会被明文保存在硬盘上吗？</strong></summary>
+<br>
+不会。登录成功后，<code>ipatool-rs</code> 只会将 Apple 签发的会话令牌（<code>password_token</code>）及非敏感账号信息存入操作系统原生钥匙串（macOS 钥匙串、Linux <code>libsecret</code> 或 Windows 凭据管理器），绝不写入明文文件。如果你通过交互式提示输入密码，明文密码完全不会落盘；仅当你在命令行显式传入 <code>--password</code> 时，钥匙串条目中才会保存密码以便无人值守脚本在会话过期时自动重登。
+</details>
+
+<details>
+<summary><strong>这个工具会绕过 DRM 或违反 Apple 服务条款吗？</strong></summary>
+<br>
+不会。<code>ipatool-rs</code> 仅下载你本人账号已购买或合法领取免费授权的应用，行为与使用 App Store 一致。下载的 IPA 依然保留绑定你 Apple ID 的 FairPlay DRM 保护，只能在登录并授权了该账号的设备上安装运行。具体合规要求请参阅你所在地区的 Apple 服务条款。
+</details>
+
+<details>
+<summary><strong>为什么 <code>ipatool-rs</code> 的内存与磁盘占用比同类客户端更低？</strong></summary>
+<br>
+不同于解包约 78 MB macOS IPSW 共享缓存镜像（<code>AppleMediaServices</code>、<code>fairplayd</code>、<code>adid</code> 等）并模拟 Objective-C 运行时的方案，<code>ipatool-rs</code> 直接在 Unicorn 中驱动自包含的紧凑 C 动态库（<code>CommerceKit</code>/<code>CoreFP</code> + 约 4 MB Android <code>libCoreADI.so</code>）。同时下载全程采用恒定低内存流式落盘，修补 IPA 时通过 <code>raw_copy_file</code> 原样透传 ZIP 压缩块，无需对大型应用包解压重编码。
+</details>
+
+<details>
+<summary><strong>为什么第一次登录要下载约 50 MB 数据？</strong></summary>
+<br>
+生成合法的 SAP 与 Store ADI 证明必须运行 Apple 官方签名库。首次登录时，<code>ipatool-rs</code> 会通过 HTTP Range 拉取约 35 MB 的 Apple 组件切片以及约 15 MB 的预编译 Unicorn 模拟器，全部通过钉死的 SHA-256 校验后缓存在 <code>~/.ipatool/cache/</code>。之后的每次运行都会直接秒开。
+</details>
+
+<details>
+<summary><strong>登录报错 "failed to establish a SAP signing session" 怎么办？</strong></summary>
+<br>
+请加上 <code>--verbose</code> 重新运行以查看具体报错原因。如果日志提示完整性校验（integrity verification）失败，通常是首次下载缓存时网络中断导致文件截断，删除 <code>~/.ipatool/cache/</code> 目录后重新执行 <code>ipatool auth login</code> 即可。若问题依旧，欢迎附带脱敏后的 <code>--verbose</code> 日志提交 Issue。
+</details>
+
+<details>
+<summary><strong>每次运行命令都要求输入 2FA 双重验证码？</strong></summary>
+<br>
+通常是因为已存储的会话令牌已过期，Apple 要求重新建立登录态。执行一次 <code>ipatool auth login</code> 刷新系统钥匙串中的凭证即可。在自动化脚本中运行时，请先确保会话有效再搭配 <code>--non-interactive</code> 使用。
+</details>
+
+<details>
+<summary><strong>支持哪些国家或地区的 App Store？</strong></summary>
+<br>
+支持 iTunes Search API 覆盖的所有国家/地区商店。搜索时可通过 <code>--country &lt;两位国家代码&gt;</code> 指定区域（如 <code>--country CN</code>、<code>--country US</code>、<code>--country JP</code>）；下载时会自动使用当前登录 Apple ID 所属的商店区域。
+</details>
+
+## Star 趋势
+
+<a href="https://www.star-history.com/?type=date&repos=Kosthi%2Fipatool-rs">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=Kosthi/ipatool-rs&type=date&theme=dark&legend=top-left" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=Kosthi/ipatool-rs&type=date&legend=top-left" />
+   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=Kosthi/ipatool-rs&type=date&legend=top-left" />
+ </picture>
+</a>
+
+## 开源协议
+
+基于 [MIT License](LICENSE) 发布。

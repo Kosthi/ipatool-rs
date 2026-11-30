@@ -1,58 +1,102 @@
 <p align="center">
-  <img src="media/logo.svg" alt="ipatool-rs" width="620">
+  <img src="media/logo.svg" alt="ipatool-rs logo" width="620">
+</p>
+
+<h1 align="center">ipatool-rs — App Store IPA Downloader TUI & CLI</h1>
+
+<p align="center">
+  Search, purchase, and download <strong>iOS App Store IPA files</strong> — including <strong>older app versions</strong> — straight from your terminal.<br>
+  A fast, low-memory Rust alternative to <a href="https://github.com/majd/ipatool">ipatool</a> featuring an interactive TUI, streaming downloads, and a lightweight <code>auth/v1/native</code> + <code>X-Apple-AMD</code> signing engine.
 </p>
 
 <p align="center">
-  A terminal UI and CLI for searching, purchasing, and downloading iOS App Store IPA files. Like ipatool, but rebuilt in Rust and adapted to Apple's current auth flow.
-</p>
-
-<p align="center">
+  <a href="https://crates.io/crates/ipatool-rs"><img src="https://img.shields.io/crates/v/ipatool-rs.svg?label=crates.io" alt="Crates.io"></a>
+  <a href="https://github.com/Kosthi/ipatool-rs/releases/latest"><img src="https://img.shields.io/github/v/release/Kosthi/ipatool-rs?label=Release" alt="Latest Release"></a>
+  <a href="https://github.com/Kosthi/ipatool-rs/releases"><img src="https://img.shields.io/github/downloads/Kosthi/ipatool-rs/total?label=Downloads" alt="GitHub Downloads"></a>
   <a href="https://github.com/Kosthi/ipatool-rs/actions/workflows/ci.yml"><img src="https://github.com/Kosthi/ipatool-rs/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2024_edition-orange.svg" alt="Rust 2024"></a>
   <a href="https://opensource.org/licenses/MIT"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
   <a href="https://star-history.com/#Kosthi/ipatool-rs&Date"><img src="https://img.shields.io/github/stars/Kosthi/ipatool-rs?style=flat&label=Stars" alt="GitHub Stars"></a>
 </p>
 
 <p align="center">
-  <a href="media/demo.svg"><img src="media/demo.svg" alt="ipatool-rs TUI demo" width="860"></a>
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="#installation">Installation</a> ·
+  <a href="#usage">Usage</a> ·
+  <a href="#migrating-from-majdipatool">Migrating from ipatool</a> ·
+  <a href="#how-it-works">How It Works</a> ·
+  <a href="#faq">FAQ</a> ·
+  <a href="README_zh.md">中文文档</a>
 </p>
 
-[English](README.md) | [中文](README_zh.md)
+<p align="center">
+  <a href="media/demo.svg"><img src="media/demo.svg" alt="ipatool-rs interactive TUI demo" width="860"></a>
+</p>
 
-## Why This Exists
+---
 
-The original Go [ipatool](https://github.com/majd/ipatool) and many forks broke after Apple changed authentication endpoints.
-`ipatool-rs` keeps the same practical goal: log in with an Apple ID, search the App Store, obtain free licenses, and download IPA files.
+## Quickstart
 
-This rewrite adds a keyboard-driven terminal UI, structured Rust models, clearer errors, streaming downloads, and retry/reauth flows for unstable App Store responses.
+Install `ipatool` and launch the interactive terminal UI — or grab an IPA in three commands:
 
-## Comparison
+```bash
+# 1. Install (macOS / Linux via Homebrew — see below for Windows, Cargo, and curl installers)
+brew install Kosthi/tap/ipatool-rs
 
-| Feature | [ipatool](https://github.com/majd/ipatool) (Go) | ipatool-rs (this project) |
-|---------|--------------------------------------------------|---------------------------|
-| Apple ID authentication | ❌ Broken since 2024 auth changes | ✅ Works with current endpoints |
-| Two-factor authentication | ❌ Broken | ✅ Supported |
-| Interactive TUI | ❌ CLI only | ✅ Full keyboard-driven TUI |
-| Download progress | ❌ None | ✅ Progress bar + streaming |
-| HTTP Range resume | ❌ No | ✅ Yes (CLI mode) |
-| Background download queue | ❌ No | ✅ TUI downloads tab |
-| Session auto-refresh | ❌ No | ✅ Re-auths on expired token |
-| Credential storage | File-based | ✅ OS keychain (macOS/Linux/Windows) |
-| Output formats | text | text + JSON |
-| Single binary | ✅ | ✅ |
-| Windows support | ✅ | ✅ |
+# 2a. Launch the interactive TUI (login, search, purchase, and download in one screen)
+ipatool
+
+# 2b. Or use the CLI directly
+ipatool auth login --email your@apple.id
+ipatool download -b com.tencent.xin --purchase
+```
+
+Need to **downgrade an iOS app to an older version**?
+
+```bash
+ipatool version list -b com.tencent.xin
+ipatool download -b com.tencent.xin --version-id 865432100
+```
+
+## Why `ipatool-rs`?
+
+While upstream Go [ipatool](https://github.com/majd/ipatool) has also been updated for Apple's newer Store authentication, `ipatool-rs` takes a **fundamentally lighter, Rust-native engineering approach** focused on **low memory usage, fast execution, tiny binary size, and an interactive terminal UI**:
+
+- **Lightweight C-ABI Signing vs. Full ObjC Runtime Emulation**: To satisfy Apple's `auth/v1/native` SAP and Store ADI (`X-Apple-AMD`) checks, upstream `ipatool` unpacks ~78 MB of macOS IPSW shared-cache images (`AppleMediaServices`, `adid`, `fairplayd`, `FairPlayIOKit`, etc.) and emulates an Objective-C/Swift runtime bridge on top of Go's GC heap. `ipatool-rs` instead drives self-contained C entry points (`CommerceKit`/`CoreFP` + ~4 MB Android `libCoreADI.so` with zero daemon, kernel, or ObjC runtime dependencies) inside Unicorn — cutting cached asset size nearly in half and keeping peak RAM usage minimal.
+- **Constant-Memory Streaming & Zero-Recompression Patching**: Downloads stream directly to disk in small chunks (`O(1)` memory whether an IPA is 50 MB or 4 GB) with HTTP `Range` resume. When injecting `iTunesMetadata.plist` and SINF DRM data, `ipatool-rs` copies existing ZIP entries as raw compressed streams (`raw_copy_file`) without decompressing and re-deflating the payload.
+- **~9× Smaller Distribution & Zero GC Overhead**: Prebuilt release archives are **~3 MB** (vs. **~25–27 MB** for upstream Go builds), compiled to native code with `rustls` (no OpenSSL dependency) and zero garbage-collector pauses.
+- **Interactive TUI + Concurrent Download Queue**: Beyond scriptable CLI subcommands, running `ipatool` launches a full keyboard-driven terminal UI (`ratatui`) to search, claim free licenses, and manage multiple background downloads in one session.
+
+### Common Use Cases
+
+- **Downgrade iOS apps**: List historical `version-id` builds from Apple's servers and download older `.ipa` releases without needing discontinued iTunes 12.6.5.
+- **Archive apps before delisting**: Keep local, patch-ready `.ipa` backups (with `iTunesMetadata.plist` and SINF injected) for devices authorized under your Apple ID.
+- **Interactive terminal workflow**: Browse App Store results, inspect app details, claim free licenses, and monitor concurrent downloads in a keyboard-driven TUI.
+- **Automation & CI pipelines**: Combine `--format json` and `--non-interactive` for low-overhead scripted metadata lookups and IPA retrieval.
+
+### Comparison
+
+| Aspect | [ipatool](https://github.com/majd/ipatool) (Go, v2.8+) | `ipatool-rs` (Rust) |
+|--------|--------------------------------------------------------|---------------------|
+| **Interactive TUI** | ❌ CLI only | ✅ Built-in keyboard-driven TUI + CLI |
+| **Background download queue** | ❌ Single CLI invocation | ✅ Concurrent queue in TUI Downloads tab |
+| **Release package size** | ~25–27 MB compressed | ✅ **~2.7–4.3 MB** compressed (~9× smaller) |
+| **Memory model** | Go GC + ObjC runtime bridge heap | ✅ Zero-GC Rust + direct C-ABI shims (`O(1)` streaming RAM) |
+| **Signing engine & cached assets** | ~78 MB macOS IPSW / dyld cache (`AppleMediaServices`, `fairplayd`, etc.) | ✅ ~42 MB standalone `CommerceKit` + self-contained `libCoreADI.so` |
+| **IPA patching I/O** | Rewrites archive entries | ✅ Zero-recompression `raw_copy_file` stream copy |
+| **Apple ID auth, 2FA & `X-Apple-AMD`** | ✅ Supported | ✅ Supported (with auto re-auth on expired token) |
+| **Historical versions & Range resume** | ✅ Supported | ✅ Supported (`version list`, `--version-id`, Range resume) |
+| **Credential storage** | Native OS keychain | ✅ Native OS keychain (macOS / Linux / Windows) |
+| **Reusable core library** | Go internal/pkg modules | ✅ Standalone async `ipatool-core` crate (`tokio` + `rustls`) |
+| **Scope** | Multi-platform packages (incl. macOS `.pkg`) + MCP | Focused, lightweight iOS `.ipa` TUI & CLI |
 
 ## Features
 
-- Interactive TUI mode: run `ipatool` to open tabs for Search, Library, Downloads, and Account.
-- Search-to-download workflow: browse App Store results, inspect app details, purchase free licenses, and queue downloads from one screen.
-- Download dashboard: track progress, failures, cancellation, and completed items in the Downloads tab.
-- Account management: log in, handle 2FA, view the active account, and revoke stored credentials.
-- Resilient sessions: refresh expired tokens during purchase and download flows when stored credentials are available.
-- Robust downloads: stream IPA files with progress display and HTTP Range resume support in CLI mode.
-- Patch-ready IPAs: inject purchase metadata and SINF authorization data into the downloaded archive.
-- Signed sign-in & device proof: performs Apple's SAP handshake and Store ADI (`X-Apple-AMD`) device provisioning required by `auth/v1/native` since November 2026.
-- Text or JSON output for scripts and automation.
+- **Interactive TUI mode**: Run `ipatool` with no arguments for Search, Library, Downloads, and Account tabs.
+- **Signed sign-in & device proof**: Performs Apple's SAP handshake and Store ADI (`X-Apple-AMD`) device provisioning required by `auth/v1/native` since November 2026 — without redistributing Apple binaries.
+- **Multi-storefront search**: Query App Store catalogs across any country code (`--country US`, `JP`, `CN`, etc.).
+- **Zero-recompression IPA patching**: Injects purchase metadata (`iTunesMetadata.plist`) and SINF authorization data by copying compressed ZIP streams directly without re-deflating the app payload.
+- **Resilient downloads & sessions**: Streams large IPA files with HTTP Range resume in CLI mode and automatic token refresh when stored credentials expire.
+- **Script-friendly CLI**: Structured `--format json` output and `--non-interactive` mode for headless environments.
 
 ## Installation
 
@@ -62,25 +106,31 @@ This rewrite adds a keyboard-driven terminal UI, structured Rust models, clearer
 brew install Kosthi/tap/ipatool-rs
 ```
 
-### Cargo
-
-```bash
-cargo install ipatool-rs
-```
-
-### Prebuilt Release Assets
-
-Download the latest files from the [GitHub Releases](https://github.com/Kosthi/ipatool-rs/releases) page.
-
-The release also includes `cargo-dist` installer scripts that install the `ipatool` binary into your Cargo bin directory.
+### One-Line Installer (macOS / Linux / Windows)
 
 ```bash
 # macOS / Linux
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/Kosthi/ipatool-rs/releases/latest/download/ipatool-rs-installer.sh | sh
+```
 
+```powershell
 # Windows PowerShell
 powershell -ExecutionPolicy Bypass -c "irm https://github.com/Kosthi/ipatool-rs/releases/latest/download/ipatool-rs-installer.ps1 | iex"
 ```
+
+### Cargo
+
+```bash
+# Install from source
+cargo install ipatool-rs
+
+# Or install prebuilt binary via cargo-binstall
+cargo binstall ipatool-rs
+```
+
+### Prebuilt Release Binaries
+
+Download archives directly from [GitHub Releases](https://github.com/Kosthi/ipatool-rs/releases):
 
 | Platform | Asset | Install |
 |----------|-------|---------|
@@ -90,7 +140,7 @@ powershell -ExecutionPolicy Bypass -c "irm https://github.com/Kosthi/ipatool-rs/
 | Linux x64 | `ipatool-rs-x86_64-unknown-linux-gnu.tar.xz` | Extract and place `ipatool` on your `PATH`. |
 | Linux ARM64 | `ipatool-rs-aarch64-unknown-linux-gnu.tar.xz` | Extract and place `ipatool` on your `PATH`. |
 
-Each release also includes per-asset `.sha256` files and a unified `sha256.sum`.
+Each release includes per-asset `.sha256` checksums and a unified `sha256.sum`.
 
 ### Build From Source
 
@@ -104,200 +154,203 @@ cargo build --release
 
 ## Usage
 
-### Terminal UI
+### Terminal UI (TUI)
 
-Launch the TUI by running `ipatool` without a subcommand.
+Launch the interactive TUI by running `ipatool` without subcommands:
 
 ```bash
 ipatool
 ```
 
-The UI is built with [ratatui](https://ratatui.rs/) and [crossterm](https://github.com/crossterm-rs/crossterm). It provides a fast keyboard workflow for login, search, purchase, download progress, and cancellation.
+Built with [ratatui](https://ratatui.rs/) and [crossterm](https://github.com/crossterm-rs/crossterm), the TUI lets you sign in, search the App Store, acquire free licenses, and manage concurrent downloads from the keyboard.
 
-### CLI
+#### Keyboard Controls
 
-Log in with your Apple ID. Two-factor authentication is supported.
+| Scope | Key | Action |
+|-------|-----|--------|
+| **Global** | `q` / `Ctrl+C` | Quit |
+| | `Tab` / `Shift+Tab` | Switch tabs |
+| | `1`–`4` | Jump directly to a tab |
+| | `j` / `k` or `Up` / `Down` | Navigate the current list |
+| | `Esc` | Cancel input or close popup |
+| **Search tab** | `/` or `s` | Focus the search bar |
+| | `Enter` | Run search |
+| | `d` | Download selected app |
+| | `p` | Purchase (obtain free license for) selected app |
+| **Downloads tab** | `x` | Cancel selected download |
+| | `c` | Clear finished downloads |
+| **Account tab** | `l` | Log in |
+| | `r` | Revoke stored credentials |
 
-> **First sign-in downloads ~50 MB.** Apple requires sign-in requests to carry
-> an action signature and a Store ADI device proof, and producing them means
-> running Apple's own code (see [How It Works](#how-it-works)). The pieces are
-> fetched once, verified against pinned SHA-256 digests, and cached under
-> `~/.ipatool/cache/`; later runs reuse them. Delete that directory to force a
-> re-download.
+### CLI Usage
+
+> [!NOTE]
+> **First sign-in downloads ~50 MB once.** Apple requires sign-in and store requests to carry an action signature and a Store ADI device proof generated by Apple's own code (see [How It Works](#how-it-works)). Those components are fetched once via HTTP range requests, verified against pinned SHA-256 digests, and cached under `~/.ipatool/cache/` for all subsequent runs.
+
+#### 1. Authenticate with Apple ID
 
 ```bash
-# Interactive login (prompts for a 2FA code if Apple requires one)
-ipatool auth login --email your@apple.id --password 'password'
+# Interactive login (prompts securely for password and 2FA code if needed)
+ipatool auth login --email your@apple.id
 
-# With 2FA code
+# Pass password / 2FA code directly
 ipatool auth login --email your@apple.id --password 'password' --auth-code 123456
 
-# Show current account
+# Inspect active session & storefront
 ipatool auth info
 
-# Log out and clear credentials
+# Log out and remove stored credentials
 ipatool auth revoke
 ```
 
-Search for apps on the App Store.
+#### 2. Search the App Store
 
 ```bash
 ipatool search "WeChat" --limit 10
 ipatool search "Telegram" --limit 5 --country US
 ```
 
-Obtain a free license for an app.
+#### 3. Obtain a Free License & Download IPAs
+
+By default, IPAs are saved in the current directory as `{bundle_id}_{version_id}_{version}.ipa`. Pass `--purchase` to automatically claim a free license if your account does not own the app yet.
 
 ```bash
+# Download latest IPA and auto-purchase free license if needed
+ipatool download -b com.tencent.xin --purchase
+
+# Custom output path
+ipatool download -b com.tencent.xin --purchase -o ~/Downloads/wechat.ipa
+
+# Download by numeric App ID
+ipatool download -i 414478124 --purchase
+
+# Obtain a free license without downloading
 ipatool purchase -b com.tencent.xin
 ```
 
-Download an IPA file. Use `--purchase` to automatically obtain the license before downloading.
-By default, the IPA is saved in the current working directory as `{bundle_id}_{app_id}_{version}.ipa`.
-Use `-o` to choose a different output path.
+#### 4. List & Download Older App Versions (Downgrade)
 
 ```bash
-# Download with auto-purchase
-ipatool download -b com.tencent.xin --purchase
-
-# Specify output path
-ipatool download -b com.tencent.xin --purchase -o ~/Downloads/wechat.ipa
-
-# Download by app ID
-ipatool download -i 414478124 --purchase
-
-# Download a specific version
-ipatool download -b com.tencent.xin --version-id 12345
-```
-
-List available versions and retrieve version metadata.
-
-```bash
-# List all versions
+# List all available external version IDs for an app
 ipatool version list -b com.tencent.xin
 
-# Get metadata for a specific version
-ipatool version meta -b com.tencent.xin --version-id 12345
+# Inspect version metadata (display version string, release info)
+ipatool version meta -b com.tencent.xin --version-id 865432100
+
+# Download that exact historical version
+ipatool download -b com.tencent.xin --version-id 865432100
 ```
 
-### Global Flags
+#### Global Flags
 
 ```text
 --format <text|json>    Output format (default: text)
 --verbose               Enable debug logging
---non-interactive       Disable interactive prompts
+--non-interactive       Disable interactive prompts (for scripts/CI)
 ```
 
-## Keyboard Controls
+## Migrating from `majd/ipatool`
 
-**Global**
+`ipatool-rs` keeps familiar CLI semantics so existing scripts require minimal changes:
 
-| Key | Action |
-|-----|--------|
-| `q` / `Ctrl+C` | Quit |
-| `Tab` / `Shift+Tab` | Switch tabs |
-| `1`-`4` | Jump to a tab |
-| `j/k` or `Up/Down` | Navigate the current list |
-| `Esc` | Cancel input or close a popup |
+| Task | `majd/ipatool` (Go) | `ipatool-rs` |
+|------|---------------------|--------------|
+| Sign in | `ipatool auth login -e ...` | `ipatool auth login --email ...` |
+| Account info | `ipatool auth info` | `ipatool auth info` |
+| Sign out | `ipatool auth revoke` | `ipatool auth revoke` |
+| Search apps | `ipatool search "term"` | `ipatool search "term" [--country US]` |
+| Purchase free license | `ipatool purchase -b <bundle_id>` | `ipatool purchase -b <bundle_id>` |
+| Download latest IPA | `ipatool download -b <bundle_id> --purchase` | `ipatool download -b <bundle_id> --purchase` |
+| List older versions | `ipatool list-versions -b <bundle_id>` | `ipatool version list -b <bundle_id>` |
+| Version metadata | `ipatool get-version-metadata ...` | `ipatool version meta -b <bundle_id> --version-id <id>` |
+| Interactive TUI | *Not available* | `ipatool` |
 
-**Search tab**
+## How It Works
 
-| Key | Action |
-|-----|--------|
-| `/` / `s` | Focus the search input |
-| `Enter` | Run search |
-| `d` | Download selected app |
-| `p` | Purchase selected app |
+1. **Auth & Device Proof** — Posts credentials to Apple's `auth/v1/native` endpoint with both an `X-Apple-ActionSignature` (SAP) and a Store-scoped `X-Apple-AMD` / `X-Apple-AMD-M` device proof, completing `otp/1.5/finish` provisioning automatically on first use. Handles 2FA, pod redirects, retry logic, OS keychain storage, and cookies.
 
-**Downloads tab**
+   Producing both proofs requires running Apple's own signing routines. On first use, `ipatool-rs`:
+   - HTTP range-reads a public OS X 10.9 update package (~33 MB of 1.27 GB) to extract `CommerceKit`, `CommerceCore`, and `CoreFP`;
+   - HTTP range-reads Apple's official Android Apple Music APK (~2 MB of 142 MB) to extract x86-64 `libCoreADI.so` and `libstoreservicescore.so`;
+   - Downloads a prebuilt [Unicorn](https://www.unicorn-engine.org/) CPU emulator and executes those x86-64 Mach-O and ELF binaries in-process with their external imports serviced directly from Rust.
 
-| Key | Action |
-|-----|--------|
-| `x` | Cancel selected download |
-| `c` | Clear finished downloads |
+   Every artifact is verified against pinned SHA-256 digests before execution and cached under `~/.ipatool/cache/` (with persistent ADI provisioning state under `~/.ipatool/adi/`). **No Apple code is redistributed with this repository or its binaries.**
 
-**Account tab**
-
-| Key | Action |
-|-----|--------|
-| `l` | Log in |
-| `r` | Revoke stored credentials |
+2. **Search / Lookup** — Queries the public iTunes Search API for app metadata and storefront-specific results.
+3. **Purchase** — Sends a buy request to `buy.itunes.apple.com` with Store AMD headers and `STDQ` pricing, falling back to `GAME` for Apple Arcade-style responses.
+4. **Download** — Requests the signed CDN URL and SINF DRM blobs from Apple's `volumeStoreDownloadProduct` endpoint with Store AMD headers, then streams the archive with HTTP Range resume support.
+5. **Patch** — Rebuilds the ZIP archive on the fly, injecting `iTunesMetadata.plist` and `SC_Info/*.sinf` so the resulting `.ipa` installs cleanly on any device authorized for your Apple ID.
+6. **TUI** — Wraps `ipatool-core` in an async `ratatui` + `crossterm` interface with non-blocking background workers for search, authentication, licensing, and queued downloads.
 
 ## Project Structure
 
 ```text
 ipatool-rs/
 |-- Cargo.toml                  # Workspace root
-|-- media/                      # README logo and demo assets
+|-- media/                      # README logo and TUI demo assets
 `-- crates/
-    |-- ipatool-core/           # Core library
+    |-- ipatool-core/           # Reusable library crate
     |   `-- src/
     |       |-- adi/            # Store ADI (X-Apple-AMD) runtime & ELF loader
-    |       |-- api/            # Apple API endpoints
+    |       |-- api/            # Apple Store API endpoints
     |       |-- client/         # HTTP client, plist parser, cookie jar
     |       |-- model/          # Account, App, Platform, StoreFront types
     |       |-- ipa/            # IPA patching & HTTP range ZIP reader
     |       |-- sap/            # SAP signing runtime, Mach-O loader & Unicorn engine
-    |       |-- error.rs        # Error hierarchy
-    |       |-- credential.rs   # Keychain storage
+    |       |-- error.rs        # Structured error hierarchy
+    |       |-- credential.rs   # Native OS keychain storage
     |       `-- guid.rs         # Device GUID generation
-    `-- ipatool-cli/            # CLI binary
+    `-- ipatool-cli/            # Binary crate (`ipatool`)
         `-- src/
-            |-- main.rs         # Entry point and clap parsing
-            |-- output.rs       # Text/JSON formatters
-            |-- tui/            # Interactive terminal UI
+            |-- main.rs         # CLI entry point & clap definitions
+            |-- output.rs       # Text / JSON formatters
+            |-- tui/            # Interactive ratatui terminal UI
             `-- commands/       # Subcommand handlers
 ```
 
-## How It Works
-
-1. **Auth & Device Proof** - Posts credentials to Apple's `auth/v1/native` endpoint with both an `X-Apple-ActionSignature` (SAP) and a Store-scoped `X-Apple-AMD` / `X-Apple-AMD-M` device proof, completing `otp/1.5/finish` provisioning automatically on first use. Handles 2FA, pod redirects, retry logic, keychain storage, and cookies.
-
-   Producing both proofs means running Apple's own code. On first use, ipatool-rs range-reads a public OS X 10.9 update package (~33 MB of 1.27 GB) for `CommerceKit`, `CommerceCore` and `CoreFP`, range-reads Apple's official Android Apple Music APK (~2 MB of 142 MB) for x86-64 `libCoreADI.so` and `libstoreservicescore.so`, downloads a prebuilt [Unicorn](https://www.unicorn-engine.org/) emulator, and runs those x86-64 binaries in-process with their imports serviced from Rust. Everything is verified against pinned SHA-256 digests before execution and cached under `~/.ipatool/cache/` (with persistent ADI state under `~/.ipatool/adi/`). No Apple code is redistributed with this tool.
-
-2. **Search/Lookup** - Queries the public iTunes Search API for app metadata and storefront-specific results.
-
-3. **Purchase** - Sends a buy request to `buy.itunes.apple.com` with Store AMD headers and STDQ pricing, falling back to GAME for Apple Arcade-style responses.
-
-4. **Download** - Fetches the download URL and DRM data from Apple's `volumeStoreDownloadProduct` endpoint with Store AMD headers, then streams the IPA.
-
-5. **Patch** - Rebuilds the ZIP, injecting `iTunesMetadata.plist` and SINF files so the IPA can be installed on an authorized device.
-
-6. **TUI** - Wraps the same core APIs in an async ratatui/crossterm interface with background tasks for search, login, purchase, and downloads.
-
 ## FAQ
 
-**Is my Apple ID password stored on disk?**
+<details>
+<summary><strong>Is my Apple ID password stored on disk?</strong></summary>
+<br>
+No. After a successful login, <code>ipatool-rs</code> stores a session <code>password_token</code> issued by Apple plus non-sensitive account metadata inside your OS keychain (macOS Keychain, Linux <code>libsecret</code>, or Windows Credential Manager) — never in a plain-text file. If you log in interactively, your password is never persisted; the keychain entry only stores a password when you explicitly pass <code>--password</code> on the CLI for unattended script re-authentication.
+</details>
 
-No. After a successful login, ipatool-rs stores only a `password_token` (a session token issued by Apple) plus non-sensitive account metadata. The token is saved in the OS keychain — macOS Keychain, libsecret on Linux, or Windows Credential Manager — not in a plain-text file. Your actual password is never persisted.
+<details>
+<summary><strong>Does this bypass DRM or violate Apple's Terms of Service?</strong></summary>
+<br>
+No. <code>ipatool-rs</code> downloads apps you have legitimately purchased or claimed a free license for, identical to downloading from the App Store. Downloaded IPAs retain FairPlay DRM tied to your Apple ID and will only install on devices authorized under that account. Review Apple's Terms of Service for your jurisdiction and use case.
+</details>
 
-**Why does ipatool-rs store the password at all for re-authentication?**
+<details>
+<summary><strong>How does <code>ipatool-rs</code> keep memory and disk usage lower than other Store clients?</strong></summary>
+<br>
+Instead of extracting ~78 MB of macOS IPSW shared-cache frameworks (<code>AppleMediaServices</code>, <code>fairplayd</code>, <code>adid</code>) and emulating an Objective-C runtime, <code>ipatool-rs</code> drives compact, self-contained C libraries (<code>CommerceKit</code>/<code>CoreFP</code> + ~4 MB Android <code>libCoreADI.so</code>) directly in Unicorn. Downloads stream straight to disk in constant memory, and IPA patching uses raw ZIP stream copying (<code>raw_copy_file</code>) without decompressing or re-encoding multi-gigabyte app payloads.
+</details>
 
-Some Apple Store operations (e.g. re-purchasing after a session expiry) require a full re-login, not just a token refresh. If you logged in interactively, ipatool-rs will prompt you again rather than storing the plain-text password. The `password` field in the keychain entry is only populated when you explicitly provide it via `--password` on the CLI, so re-auth can happen unattended in scripts.
+<details>
+<summary><strong>Why does the first login download ~50 MB?</strong></summary>
+<br>
+Generating valid SAP and Store ADI proofs requires executing Apple's own signing libraries. On first login, <code>ipatool-rs</code> range-reads ~35 MB of Apple packages plus a ~15 MB prebuilt Unicorn emulator, verifies every file against pinned SHA-256 hashes, and caches them in <code>~/.ipatool/cache/</code>. Subsequent runs start instantly.
+</details>
 
-**Does this violate Apple's Terms of Service?**
+<details>
+<summary><strong>Login fails with "failed to establish a SAP signing session". How do I fix it?</strong></summary>
+<br>
+Re-run the command with <code>--verbose</code> to inspect the root cause. If integrity verification failed (usually caused by an interrupted network download), remove <code>~/.ipatool/cache/</code> and run <code>ipatool auth login</code> again. If the issue persists, please open an issue with the <code>--verbose</code> output (redacting your email).
+</details>
 
-Downloading apps you have legitimately purchased or obtained a free license for is the same as using the App Store. This tool does not bypass DRM or enable piracy — downloaded IPAs still contain your account's DRM data and will only install on devices authorized under your Apple ID. Review Apple's terms for your specific use case.
+<details>
+<summary><strong>I get a 2FA prompt every time I run a command.</strong></summary>
+<br>
+Your stored session token has likely expired. Run <code>ipatool auth login</code> once to refresh credentials in your OS keychain. For automated scripts, pass <code>--non-interactive</code> after establishing a valid session.
+</details>
 
-**The original ipatool stopped working — is this a drop-in replacement?**
-
-The CLI commands are intentionally similar, but not identical. The main differences are: `auth login` instead of `ipatool auth`, the addition of `--purchase` on download, and the new TUI mode. See the Usage section above for the full reference.
-
-**I'm getting a 2FA prompt every time I run a command.**
-
-This usually means the stored token has expired and Apple is requiring a fresh login. Run `ipatool auth login` again. If you're running in a script, use `--non-interactive` and ensure your session is fresh before the run.
-
-**Why does the first login download tens of megabytes?**
-
-Apple requires sign-in and commerce requests to carry signatures and device proofs that only its own code can produce, so ipatool-rs fetches the Apple binaries that produce them (~35 MB total via HTTP range reads) plus the emulator that runs them (~15 MB). Everything is pinned by SHA-256 and cached under `~/.ipatool/cache/`, so this download happens once.
-
-**Login fails with "failed to establish a SAP signing session".**
-
-The signing session could not be set up. Re-run with `--verbose` for the underlying cause. If it mentions integrity verification, delete `~/.ipatool/cache/` and try again — a truncated download is the usual reason. If it persists, please open an issue with the verbose output.
-
-**Which countries/storefronts are supported?**
-
-All storefronts supported by the iTunes Search API. Use `--country <ISO-3166-1-alpha-2>` (e.g. `--country US`, `--country CN`) to target a specific store.
+<details>
+<summary><strong>Which App Store countries / storefronts are supported?</strong></summary>
+<br>
+All storefronts supported by the iTunes Search API. Pass <code>--country &lt;ISO-3166-1-alpha-2&gt;</code> (for example <code>--country US</code>, <code>--country JP</code>, <code>--country CN</code>) when searching. Downloads automatically use the storefront associated with your logged-in Apple ID.
+</details>
 
 ## Star History
 
@@ -311,4 +364,4 @@ All storefronts supported by the iTunes Search API. Use `--country <ISO-3166-1-a
 
 ## License
 
-[MIT](LICENSE)
+Released under the [MIT License](LICENSE).
