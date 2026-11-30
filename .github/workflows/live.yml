@@ -3,8 +3,9 @@ name: Live
 # The tests this runs are `--ignored` in CI's normal runs because they need
 # network access and download tens of megabytes. They are also the only thing
 # that checks the artifacts this tool depends on still exist and still match
-# their pinned digests — Apple's software-update package, the Unicorn builds on
-# PyPI and MSYS2, and Apple's SAP endpoints. None of that is under our control,
+# their pinned digests — Apple's OS X 10.9 software-update package, Apple's
+# Android Apple Music APK (`CoreADI`), the Unicorn builds on PyPI and MSYS2,
+# and Apple's SAP / Store ADI endpoints. None of that is under our control,
 # so it is checked on a schedule rather than left for a user to discover.
 on:
   schedule:
@@ -55,8 +56,9 @@ jobs:
               'failure usually means one of them moved or changed rather than a bug here:',
               '',
               '- Apple\'s OS X 10.9 update package (URL, or the offsets into it)',
+              '- Apple\'s Android Apple Music APK (`libCoreADI.so` / `libstoreservicescore.so` digests)',
               '- the Unicorn builds on PyPI / the unicorn-engine release / MSYS2',
-              '- Apple\'s SAP endpoints or the keys the bag advertises',
+              '- Apple\'s SAP or `auth/v1/native` Store ADI provisioning endpoints',
               '',
               'If a digest no longer matches, verify the new artifact by hand before',
               'repinning it — these are executed, not just read.',
