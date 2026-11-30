@@ -107,6 +107,13 @@ While upstream Go [ipatool](https://github.com/majd/ipatool) has also been updat
 brew install Kosthi/tap/ipatool-rs
 ```
 
+### Scoop (Windows)
+
+```powershell
+scoop bucket add kosthi https://github.com/Kosthi/scoop-bucket
+scoop install kosthi/ipatool-rs
+```
+
 ### One-Line Installer (macOS / Linux / Windows)
 
 ```bash

@@ -107,6 +107,13 @@ ipatool download -b com.tencent.xin --version-id 865432100
 brew install Kosthi/tap/ipatool-rs
 ```
 
+### Scoop（Windows）
+
+```powershell
+scoop bucket add kosthi https://github.com/Kosthi/scoop-bucket
+scoop install kosthi/ipatool-rs
+```
+
 ### 一键安装脚本（macOS / Linux / Windows）
 
 ```bash
