@@ -86,24 +86,144 @@ async fn try_get_download_info(
     account: &Account,
     external_version_id: Option<&str>,
 ) -> Result<DownloadItem, ClientError> {
-    let url = download_url(account, client.guid());
+    let dict = fetch_download_product_dict(client, app_id, account, external_version_id).await?;
+    download_item_from_response_dict(&dict)
+}
 
-    let mut body = plist::Dictionary::new();
-    body.insert(
-        "salableAdamId".into(),
-        plist::Value::String(app_id.to_string()),
+#[derive(Debug)]
+enum CommerceOutcome {
+    Dict(HashMap<String, plist::Value>),
+    EmptyHttp403,
+    EmptyHttp500,
+}
+
+/// Queries `volumeStoreDownloadProduct`, falling back to the bag's
+/// `redownloadProduct` and `updateProduct` endpoints when it returns an empty
+/// `songList` or `"No Longer Available"`.
+pub(crate) async fn fetch_download_product_dict(
+    client: &AppleClient,
+    app_id: i64,
+    account: &Account,
+    external_version_id: Option<&str>,
+) -> Result<HashMap<String, plist::Value>, ClientError> {
+    let volume_url = download_url(account, client.guid());
+    let mut dict = match send_commerce_download_request(
+        client,
+        &volume_url,
+        "externalVersionId",
+        app_id,
+        account,
+        external_version_id,
+    )
+    .await?
+    {
+        CommerceOutcome::Dict(d) => d,
+        CommerceOutcome::EmptyHttp403 => {
+            return Err(ClientError::UnexpectedResponse(
+                "empty response (HTTP 403 Forbidden)".into(),
+            ));
+        }
+        CommerceOutcome::EmptyHttp500 => {
+            return Err(ClientError::UnexpectedResponse(
+                "empty response (HTTP 500 Internal Server Error)".into(),
+            ));
+        }
+    };
+
+    if !is_empty_download_response(&dict) && !is_unavailable_download_response(&dict) {
+        return Ok(dict);
+    }
+
+    tracing::debug!(
+        app_id,
+        "volumeStoreDownloadProduct returned no items; falling back to redownloadProduct"
     );
+
+    let bag = crate::api::bag::fetch_bag(client).await?;
+    let Some(redownload_base) = bag.redownload_url else {
+        return Ok(dict);
+    };
+
+    let resolved_version = match external_version_id {
+        Some(vid) => Some(vid.to_string()),
+        None => lookup_latest_ios_external_version_id(client, app_id, account).await?,
+    };
+
+    let redownload_url = format!("{}?guid={}", redownload_base, client.guid());
+    let outcome = send_commerce_download_request(
+        client,
+        &redownload_url,
+        "appExtVrsId",
+        app_id,
+        account,
+        resolved_version.as_deref(),
+    )
+    .await?;
+
+    let needs_update_fallback = match &outcome {
+        CommerceOutcome::EmptyHttp403 | CommerceOutcome::EmptyHttp500 => true,
+        CommerceOutcome::Dict(d) => is_unavailable_download_response(d),
+    };
+
+    if needs_update_fallback
+        && let (Some(update_base), Some(ver)) = (&bag.update_url, resolved_version.as_deref())
+    {
+        tracing::debug!(app_id, ver, "falling back to updateProduct");
+        let update_url = format!("{}?guid={}", update_base, client.guid());
+        if let CommerceOutcome::Dict(mut update_dict) = send_commerce_download_request(
+            client,
+            &update_url,
+            "appExtVrsId",
+            app_id,
+            account,
+            Some(ver),
+        )
+        .await?
+        {
+            normalize_download_failure(&mut update_dict);
+            return Ok(update_dict);
+        }
+    }
+
+    match outcome {
+        CommerceOutcome::Dict(mut redownload_dict) => {
+            normalize_download_failure(&mut redownload_dict);
+            Ok(redownload_dict)
+        }
+        CommerceOutcome::EmptyHttp403 => {
+            normalize_download_failure(&mut dict);
+            Err(ClientError::UnexpectedResponse(
+                "redownload endpoint returned empty HTTP 403".into(),
+            ))
+        }
+        CommerceOutcome::EmptyHttp500 => {
+            normalize_download_failure(&mut dict);
+            Err(ClientError::UnexpectedResponse(
+                "redownload endpoint returned empty HTTP 500".into(),
+            ))
+        }
+    }
+}
+
+async fn send_commerce_download_request(
+    client: &AppleClient,
+    url: &str,
+    version_key: &str,
+    app_id: i64,
+    account: &Account,
+    external_version_id: Option<&str>,
+) -> Result<CommerceOutcome, ClientError> {
+    let mut body = plist::Dictionary::new();
+    body.insert("salableAdamId".into(), plist::Value::Integer(app_id.into()));
     body.insert(
         "guid".into(),
         plist::Value::String(client.guid().to_string()),
     );
     body.insert("creditDisplay".into(), plist::Value::String(String::new()));
+    body.insert("serialNumber".into(), plist::Value::String("0".into()));
 
     if let Some(vid) = external_version_id {
-        body.insert(
-            "externalVersionId".into(),
-            plist::Value::String(vid.to_string()),
-        );
+        body.insert(version_key.into(), plist::Value::String(vid.to_string()));
     }
 
     let mut body_bytes = Vec::new();
@@ -115,32 +235,354 @@ async fn try_get_download_info(
         dsid = %account.directory_services_id,
         store_front = %account.store_front,
         token_len = account.password_token.len(),
-        "download request"
+        version_key,
+        has_version = external_version_id.is_some(),
+        "sending commerce download request"
     );
 
-    let resp = client
-        .http()
-        .post(&url)
-        .header("Content-Type", "application/x-apple-plist")
-        .header("iCloud-DSID", &account.directory_services_id)
-        .header("X-Dsid", &account.directory_services_id)
-        .body(body_bytes)
-        .send()
+    let parsed_url = url::Url::parse(url)
+        .map_err(|e| ClientError::UnexpectedResponse(format!("download URL: {e}")))?;
+
+    send_commerce_request(
+        client,
+        &parsed_url,
+        &body_bytes,
+        "application/x-apple-plist",
+        None,
+        account,
+    )
+    .await
+}
+
+/// Sends a Store commerce `body` to `url` with the account's token and Store
+/// AMD proof, servicing any AMD provisioning action Apple requests.
+/// `user_agent` overrides the client's Configurator User-Agent.
+async fn send_commerce_request(
+    client: &AppleClient,
+    url: &url::Url,
+    body_bytes: &[u8],
+    content_type: &str,
+    user_agent: Option<&str>,
+    account: &Account,
+) -> Result<CommerceOutcome, ClientError> {
+    let mut provisioning_steps = 0u32;
+    let mut omit_amd_once = false;
+
+    loop {
+        let mut request = client
+            .http()
+            .post(url.as_str())
+            .header("Content-Type", content_type)
+            .header("iCloud-DSID", &account.directory_services_id)
+            .header("X-Dsid", &account.directory_services_id);
+        if let Some(user_agent) = user_agent {
+            request = request.header("User-Agent", user_agent);
+        }
+        if !account.password_token.is_empty() {
+            request = request.header("X-Token", &account.password_token);
+        }
+        if !account.store_front.is_empty() {
+            request = request.header("X-Apple-Store-Front", &account.store_front);
+        }
+
+        request = crate::adi::maybe_attach_headers(
+            client,
+            url,
+            request,
+            std::mem::take(&mut omit_amd_once),
+        )
         .await?;
 
-    let status = resp.status();
-    tracing::debug!(%status, "download response status");
+        let resp = request.body(body_bytes.to_vec()).send().await?;
 
-    let resp_body = resp.bytes().await?;
-    tracing::debug!(
-        len = resp_body.len(),
-        preview = %String::from_utf8_lossy(&resp_body[..resp_body.len().min(500)]),
-        "download response body"
-    );
-    let dict: HashMap<String, plist::Value> =
-        crate::client::plist_xml::parse_plist_response(&resp_body)?;
+        let status = resp.status();
+        tracing::debug!(%status, "download response status");
 
-    download_item_from_response_dict(&dict)
+        let challenge_header = resp
+            .headers()
+            .get(crate::adi::AMD_DATA_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(String::from);
+
+        if let Some(action) = resp
+            .headers()
+            .get(crate::adi::AMD_ACTION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(String::from)
+            && let crate::adi::AmdActionOutcome::Retry {
+                omit_amd_once: next_omit,
+            } = crate::adi::handle_amd_action(
+                client,
+                &action,
+                challenge_header.as_deref(),
+                &mut provisioning_steps,
+            )
+            .await?
+        {
+            omit_amd_once = next_omit;
+            continue;
+        }
+
+        let has_www_authenticate = resp
+            .headers()
+            .contains_key(reqwest::header::WWW_AUTHENTICATE);
+        let resp_body = resp.bytes().await?;
+        tracing::debug!(len = resp_body.len(), "download response body");
+        if status == reqwest::StatusCode::FORBIDDEN && resp_body.is_empty() && !has_www_authenticate
+        {
+            return Ok(CommerceOutcome::EmptyHttp403);
+        }
+        if status == reqwest::StatusCode::INTERNAL_SERVER_ERROR && resp_body.is_empty() {
+            return Ok(CommerceOutcome::EmptyHttp500);
+        }
+        if resp_body.is_empty() {
+            return Err(ClientError::UnexpectedResponse(format!(
+                "download endpoint returned empty response (HTTP {status})"
+            )));
+        }
+
+        let dict: HashMap<String, plist::Value> =
+            crate::client::plist_xml::parse_plist_response(&resp_body)?;
+
+        if let Some(action) = dict
+            .get("customerMessage")
+            .and_then(plist::Value::as_string)
+            .and_then(crate::adi::amd_action_from_customer_message)
+            && let crate::adi::AmdActionOutcome::Retry {
+                omit_amd_once: next_omit,
+            } = crate::adi::handle_amd_action(
+                client,
+                action,
+                challenge_header.as_deref(),
+                &mut provisioning_steps,
+            )
+            .await?
+        {
+            omit_amd_once = next_omit;
+            continue;
+        }
+
+        return Ok(CommerceOutcome::Dict(dict));
+    }
+}
+
+fn has_non_empty_song_list(dict: &HashMap<String, plist::Value>) -> bool {
+    match dict.get("songList") {
+        Some(plist::Value::Array(items)) => !items.is_empty(),
+        Some(plist::Value::Dictionary(map)) => !map.is_empty(),
+        _ => false,
+    }
+}
+
+fn is_empty_download_response(dict: &HashMap<String, plist::Value>) -> bool {
+    let failure_empty = dict
+        .get("failureType")
+        .and_then(plist::Value::as_string)
+        .is_none_or(str::is_empty)
+        && !matches!(dict.get("failureType"), Some(plist::Value::Integer(_)));
+    let msg_empty = dict
+        .get("customerMessage")
+        .and_then(plist::Value::as_string)
+        .is_none_or(str::is_empty);
+
+    failure_empty && msg_empty && !has_non_empty_song_list(dict)
+}
+
+fn is_unavailable_download_response(dict: &HashMap<String, plist::Value>) -> bool {
+    if has_non_empty_song_list(dict) {
+        return false;
+    }
+    let failure_empty = dict
+        .get("failureType")
+        .and_then(plist::Value::as_string)
+        .is_none_or(str::is_empty)
+        && !matches!(dict.get("failureType"), Some(plist::Value::Integer(_)));
+    if !failure_empty {
+        return false;
+    }
+    let msg = dict
+        .get("customerMessage")
+        .and_then(plist::Value::as_string)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    msg == "no longer available" || msg.ends_with(" no longer available")
+}
+
+fn normalize_download_failure(dict: &mut HashMap<String, plist::Value>) {
+    if !has_non_empty_song_list(dict)
+        && dict
+            .get("failureType")
+            .and_then(plist::Value::as_string)
+            .is_none_or(str::is_empty)
+        && !matches!(dict.get("failureType"), Some(plist::Value::Integer(_)))
+        && let Some(code) = dict
+            .get("metrics")
+            .and_then(plist::Value::as_dictionary)
+            .and_then(|m| m.get("messageCode"))
+            .and_then(metadata_value_to_string)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    {
+        dict.insert("failureType".into(), plist::Value::String(code));
+    }
+
+    if has_non_empty_song_list(dict) {
+        return;
+    }
+
+    let collapse = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+
+    let message = dict
+        .get("customerMessage")
+        .and_then(plist::Value::as_string)
+        .map(collapse)
+        .unwrap_or_default();
+
+    if message.eq_ignore_ascii_case("sign in to the itunes store")
+        || message.eq_ignore_ascii_case("sign-in required")
+    {
+        dict.insert("failureType".into(), plist::Value::String("2034".into()));
+        return;
+    }
+
+    if dict.contains_key("failureType")
+        && dict
+            .get("failureType")
+            .and_then(plist::Value::as_string)
+            .is_none_or(|s| !s.is_empty())
+    {
+        return;
+    }
+
+    const UNAVAILABLE: &str = "Redownload Unavailable with This Apple Account";
+    let dialog = dict.get("dialog").and_then(plist::Value::as_dictionary);
+    let dialog_msg = dialog
+        .and_then(|d| d.get("message"))
+        .and_then(plist::Value::as_string)
+        .map(collapse)
+        .unwrap_or_default();
+
+    if message == UNAVAILABLE || dialog_msg == UNAVAILABLE {
+        dict.insert("failureType".into(), plist::Value::String("9610".into()));
+    }
+}
+
+/// Resolves the current external version identifier for `app_id` in the
+/// account's storefront before querying `redownloadProduct` (which can omit
+/// items or serve a tvOS slice when called unpinned). Returns `Ok(None)` when
+/// the app is delisted (`404` on the App Store catalog) so delisted owned apps
+/// can still be redownloaded unpinned.
+async fn lookup_latest_ios_external_version_id(
+    client: &AppleClient,
+    app_id: i64,
+    account: &Account,
+) -> Result<Option<String>, ClientError> {
+    let cc = crate::model::storefront::country_code_from_store_front(&account.store_front)
+        .unwrap_or("US")
+        .to_ascii_lowercase();
+    let app_id_str = app_id.to_string();
+
+    for catalog in ["enterprisestore", "iphone", "ipad"] {
+        let mut lookup_url = url::Url::parse(
+            "https://uclient-api.itunes.apple.com/WebObjects/MZStorePlatform.woa/wa/lookup",
+        )
+        .expect("valid uclient lookup URL");
+        lookup_url
+            .query_pairs_mut()
+            .append_pair("version", "2")
+            .append_pair("id", &app_id_str)
+            .append_pair("p", "mdm-lockup")
+            .append_pair("caller", "MDM")
+            .append_pair("platform", catalog)
+            .append_pair("cc", &cc)
+            .append_pair("l", "en");
+
+        let resp = client.http().get(lookup_url).send().await?;
+        if !resp.status().is_success() {
+            continue;
+        }
+        let raw = resp.bytes().await?;
+        let Ok(json) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let Some(offers) = json
+            .get("results")
+            .and_then(|r| r.get(&app_id_str))
+            .and_then(|item| item.get("offers"))
+            .and_then(serde_json::Value::as_array)
+        else {
+            continue;
+        };
+        let Some(first_offer) = offers.first() else {
+            continue;
+        };
+
+        if let Some(ext_id) = first_offer
+            .get("version")
+            .and_then(|v| v.get("externalId"))
+            .and_then(json_scalar_to_string)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(Some(ext_id));
+        }
+
+        if let Some(buy_params) = first_offer
+            .get("buyParams")
+            .and_then(serde_json::Value::as_str)
+            && let Some((_, ext_id)) =
+                url::form_urlencoded::parse(buy_params.as_bytes()).find(|(k, _)| k == "appExtVrsId")
+            && !ext_id.is_empty()
+        {
+            return Ok(Some(ext_id.into_owned()));
+        }
+    }
+
+    // Fallback to the public App Store catalog API (covers Apple Arcade & detects 404 delisted apps).
+    let catalog_url =
+        format!("https://apps.apple.com/api/apps/v1/catalog/{cc}/apps/{app_id}?platform=iphone");
+    let resp = client.http().get(&catalog_url).send().await?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !resp.status().is_success() {
+        return Err(ClientError::UnexpectedResponse(format!(
+            "catalog version lookup returned HTTP {}",
+            resp.status()
+        )));
+    }
+    let raw = resp.bytes().await?;
+    let json: serde_json::Value = serde_json::from_slice(&raw)
+        .map_err(|e| ClientError::UnexpectedResponse(format!("catalog JSON: {e}")))?;
+    if let Some(ext_id) = json
+        .get("data")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|item| item.get("attributes"))
+        .and_then(|attr| attr.get("platformAttributes"))
+        .and_then(|pa| pa.get("ios"))
+        .and_then(|ios| ios.get("externalVersionId"))
+        .and_then(json_scalar_to_string)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(Some(ext_id));
+    }
+
+    Err(ClientError::UnexpectedResponse(format!(
+        "could not resolve latest externalVersionId for app {app_id} in storefront {cc}"
+    )))
+}
+
+fn json_scalar_to_string(v: &serde_json::Value) -> Option<String> {
+    match v {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
 }
 
 fn download_item_from_response_dict(
@@ -414,5 +856,37 @@ mod tests {
         let item: DownloadItem = plist::from_value(&plist::Value::Dictionary(item)).unwrap();
 
         assert_eq!(item.latest_external_version_id(), None);
+    }
+
+    #[test]
+    fn detects_empty_and_unavailable_volume_store_responses() {
+        let mut empty = HashMap::new();
+        empty.insert("songList".into(), plist::Value::Array(Vec::new()));
+        assert!(is_empty_download_response(&empty));
+        assert!(!is_unavailable_download_response(&empty));
+
+        let mut unavail = HashMap::new();
+        unavail.insert(
+            "customerMessage".into(),
+            plist::Value::String("Item is No Longer Available".into()),
+        );
+        assert!(is_unavailable_download_response(&unavail));
+        assert!(!is_empty_download_response(&unavail));
+    }
+
+    #[test]
+    fn normalizes_redownload_unavailable_dialog_to_license_not_found() {
+        let mut dialog = plist::Dictionary::new();
+        dialog.insert(
+            "message".into(),
+            plist::Value::String("Redownload Unavailable with This Apple Account".into()),
+        );
+        let mut dict = HashMap::new();
+        dict.insert("dialog".into(), plist::Value::Dictionary(dialog));
+
+        normalize_download_failure(&mut dict);
+
+        let err = download_item_from_response_dict(&dict).unwrap_err();
+        assert!(err.is_license_not_found());
     }
 }

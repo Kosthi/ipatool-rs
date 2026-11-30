@@ -31,6 +31,8 @@ pub async fn login(
 
     let mut attempt = 1u32;
     let mut redirects = 0u32;
+    let mut provisioning_steps = 0u32;
+    let mut omit_amd_once = false;
     let mut current_url = auth_url.clone();
 
     loop {
@@ -46,6 +48,10 @@ pub async fn login(
             .post(current_url.as_str())
             .header("Content-Type", "application/x-apple-plist")
             .timeout(AUTH_REQUEST_TIMEOUT);
+
+        request =
+            crate::adi::maybe_attach_headers(client, &current_url, request, omit_amd_once).await?;
+        omit_amd_once = false;
 
         // Apple signs the exact bytes it receives, so this has to happen after
         // the body is serialized and before it is sent.
@@ -84,11 +90,39 @@ pub async fn login(
             continue;
         }
 
-        let store_front = resp
-            .headers()
-            .get("x-set-apple-store-front")
-            .and_then(|v| v.to_str().ok())
+        let challenge_header =
+            header_str(resp.headers(), crate::adi::AMD_DATA_HEADER).map(String::from);
+
+        // Apple answers a sign-in from an unprovisioned machine with this header
+        // (`RP`, then `SP`) instead of a verdict on the credentials.
+        if let Some(action) =
+            header_str(resp.headers(), crate::adi::AMD_ACTION_HEADER).map(String::from)
+        {
+            tracing::debug!(
+                action,
+                data_len = challenge_header.as_ref().map_or(0, String::len),
+                "device provisioning requested"
+            );
+            if let crate::adi::AmdActionOutcome::Retry {
+                omit_amd_once: next_omit,
+            } = crate::adi::handle_amd_action(
+                client,
+                &action,
+                challenge_header.as_deref(),
+                &mut provisioning_steps,
+            )
+            .await?
+            {
+                omit_amd_once = next_omit;
+                continue;
+            }
+        }
+
+        let store_front = header_str(resp.headers(), "x-set-apple-store-front")
+            .or_else(|| header_str(resp.headers(), "x-apple-request-store-front"))
             .map(String::from);
+
+        let header_dsid = dsid_from_headers(resp.headers());
 
         let pod = resp
             .headers()
@@ -97,12 +131,6 @@ pub async fn login(
             .map(String::from);
 
         let resp_body = resp.bytes().await?;
-
-        tracing::debug!(
-            len = resp_body.len(),
-            preview = %String::from_utf8_lossy(&resp_body[..resp_body.len().min(500)]),
-            "auth response body"
-        );
 
         if resp_body.is_empty() {
             // Apple's application tier drops unsigned sign-in requests with a
@@ -119,7 +147,48 @@ pub async fn login(
         }
 
         let dict: HashMap<String, plist::Value> =
-            crate::client::plist_xml::parse_plist_response(&resp_body)?;
+            match crate::client::plist_xml::parse_plist_response(&resp_body) {
+                Ok(dict) => dict,
+                Err(_) if !status.is_success() => {
+                    return Err(ClientError::UnexpectedResponse(format!(
+                        "auth endpoint returned HTTP {status} with non-plist body"
+                    )));
+                }
+                Err(e) => return Err(e),
+            };
+
+        tracing::debug!(
+            len = resp_body.len(),
+            failure_type = dict
+                .get("failureType")
+                .and_then(|v| v.as_string())
+                .unwrap_or(""),
+            customer_message = dict
+                .get("customerMessage")
+                .and_then(|v| v.as_string())
+                .unwrap_or(""),
+            has_password_token = dict.contains_key("passwordToken"),
+            "parsed auth response"
+        );
+
+        // The same request is sometimes reported in the body rather than a header.
+        if let Some(action) = dict
+            .get("customerMessage")
+            .and_then(plist::Value::as_string)
+            .and_then(crate::adi::amd_action_from_customer_message)
+            && let crate::adi::AmdActionOutcome::Retry {
+                omit_amd_once: next_omit,
+            } = crate::adi::handle_amd_action(
+                client,
+                action,
+                challenge_header.as_deref(),
+                &mut provisioning_steps,
+            )
+            .await?
+        {
+            omit_amd_once = next_omit;
+            continue;
+        }
 
         if let Some(err) = StoreError::from_plist_dict(&dict) {
             if err.is_retryable() && attempt < MAX_ATTEMPTS {
@@ -128,6 +197,18 @@ pub async fn login(
                 continue;
             }
             return Err(ClientError::Store(err));
+        }
+
+        if let Some(dialog_msg) = dialog_error_message(&dict)
+            && dict
+                .get("passwordToken")
+                .and_then(|v| v.as_string())
+                .is_none()
+        {
+            return Err(ClientError::Store(StoreError::Unknown {
+                code: "dialog".into(),
+                message: dialog_msg,
+            }));
         }
 
         let password_token = dict
@@ -146,11 +227,13 @@ pub async fn login(
                 _ => String::new(),
             })
             .filter(|s| !s.is_empty())
+            // `auth/v1/native` leaves it out of the body.
+            .or(header_dsid)
             .ok_or_else(|| ClientError::UnexpectedResponse("missing dsPersonId".into()))?;
 
-        let name = dict
-            .get("accountInfo")
-            .and_then(|v| v.as_dictionary())
+        let account_info = dict.get("accountInfo").and_then(|v| v.as_dictionary());
+
+        let name = account_info
             .and_then(|d| d.get("address"))
             .and_then(|v| v.as_dictionary())
             .and_then(|d| {
@@ -160,10 +243,16 @@ pub async fn login(
             })
             .unwrap_or_default();
 
+        let resolved_email = account_info
+            .and_then(|d| d.get("appleId"))
+            .and_then(|v| v.as_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(email);
+
         let sf = store_front.unwrap_or_default();
 
         return Ok(Account {
-            email: email.to_string(),
+            email: resolved_email.to_string(),
             password_token,
             directory_services_id: ds_person_id,
             name,
@@ -171,6 +260,61 @@ pub async fn login(
             pod,
             password: None,
         });
+    }
+}
+
+fn header_str<'a>(headers: &'a reqwest::header::HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+}
+
+/// The account's DSID as Apple exposes it outside the body: an `X-Dsid`
+/// header, or the suffix of the `mz_at0-<dsid>` / `mz_at_ssl-<dsid>` cookies.
+fn dsid_from_headers(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    if let Some(dsid) = header_str(headers, "x-dsid") {
+        return Some(dsid.to_string());
+    }
+
+    headers
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|cookie| {
+            let name = cookie.split_once('=')?.0.trim();
+            let dsid = name
+                .strip_prefix("mz_at0-")
+                .or_else(|| name.strip_prefix("mz_at_ssl-"))?;
+            (!dsid.is_empty() && dsid.bytes().all(|b| b.is_ascii_digit())).then(|| dsid.to_string())
+        })
+}
+
+fn dialog_error_message(dict: &HashMap<String, plist::Value>) -> Option<String> {
+    let dialog = dict.get("dialog")?.as_dictionary()?;
+    let message = dialog
+        .get("message")
+        .and_then(|v| v.as_string())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            dict.get("customerMessage")
+                .and_then(|v| v.as_string())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let explanation = dialog
+        .get("explanation")
+        .and_then(|v| v.as_string())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match (message, explanation) {
+        (Some(m), Some(e)) if m != e => Some(format!("{m}: {e}")),
+        (Some(m), _) => Some(m.to_string()),
+        (None, Some(e)) => Some(e.to_string()),
+        (None, None) => None,
     }
 }
 
@@ -188,4 +332,74 @@ fn build_auth_plist(email: &str, password: &str, guid: &str, attempt: u32) -> pl
     dict.insert("rmp".into(), plist::Value::String("0".into()));
     dict.insert("why".into(), plist::Value::String("signIn".into()));
     dict
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::{dialog_error_message, dsid_from_headers};
+    use crate::error::StoreError;
+    use reqwest::header::{HeaderMap, HeaderValue};
+
+    fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (k, v) in pairs {
+            map.append(*k, HeaderValue::from_static(v));
+        }
+        map
+    }
+
+    #[test]
+    fn dsid_prefers_the_header() {
+        let h = headers(&[("x-dsid", "111"), ("set-cookie", "mz_at0-222=x; path=/")]);
+        assert_eq!(dsid_from_headers(&h).as_deref(), Some("111"));
+    }
+
+    #[test]
+    fn dsid_falls_back_to_cookie_names() {
+        let h = headers(&[
+            ("set-cookie", "mz_at0_fr-333=x; path=/"),
+            ("set-cookie", "mz_at_ssl-16530326235=y; path=/; secure"),
+        ]);
+        assert_eq!(dsid_from_headers(&h).as_deref(), Some("16530326235"));
+    }
+
+    #[test]
+    fn dsid_ignores_unrelated_cookies() {
+        let h = headers(&[("set-cookie", "mz_at0-abc=x"), ("set-cookie", "itspod=36")]);
+        assert_eq!(dsid_from_headers(&h), None);
+    }
+
+    #[test]
+    fn bad_login_without_failure_type_maps_to_auth_code_required() {
+        let mut dict = HashMap::new();
+        dict.insert(
+            "customerMessage".into(),
+            plist::Value::String("MZFinance.BadLogin.Configurator_message".into()),
+        );
+        assert!(matches!(
+            StoreError::from_plist_dict(&dict),
+            Some(StoreError::AuthCodeRequired)
+        ));
+    }
+
+    #[test]
+    fn extracts_dialog_message_and_explanation() {
+        let mut dialog = plist::Dictionary::new();
+        dialog.insert(
+            "message".into(),
+            plist::Value::String("Verification Required".into()),
+        );
+        dialog.insert(
+            "explanation".into(),
+            plist::Value::String("Sign in on a trusted device.".into()),
+        );
+        let mut dict = HashMap::new();
+        dict.insert("dialog".into(), plist::Value::Dictionary(dialog));
+        assert_eq!(
+            dialog_error_message(&dict).as_deref(),
+            Some("Verification Required: Sign in on a trusted device.")
+        );
+    }
 }

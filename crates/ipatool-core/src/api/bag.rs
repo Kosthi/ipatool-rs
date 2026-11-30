@@ -10,16 +10,30 @@ use crate::sap::SapConfig;
 const BAG_URL: &str = "https://init.itunes.apple.com/bag.xml?ix=5";
 const BAG_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The only sign-in action Apple's bag advertises.
+/// The sign-in action the bag advertises to older Configurator User-Agents.
 pub const AUTH_PATH: &str = "/WebObjects/MZFinance.woa/wa/authenticate";
 
 const AUTH_HOST: &str = "buy.itunes.apple.com";
 /// Account-specific pods, e.g. `p14-buy.itunes.apple.com`.
 const AUTH_POD_SUFFIX: &str = "-buy.itunes.apple.com";
 
+/// The sign-in endpoint the bag advertises to current User-Agents. It takes the
+/// same SAP-signed body as `MZFinance`, and is backed by `MZAuth`.
+const NATIVE_AUTH_HOST: &str = "auth.itunes.apple.com";
+pub const NATIVE_AUTH_PATH: &str = "/auth/v1/native";
+/// The bag hands this variant out when no User-Agent is sent.
+const NATIVE_FAST_AUTH_PATH: &str = "/auth/v1/native/fast";
+
+const DOWNLOAD_DISPATCH_HOST: &str = "downloaddispatch.itunes.apple.com";
+const REDOWNLOAD_PATH: &str = "/r/redownload";
+const UPDATE_PRODUCT_PATH: &str = "/up/updateProduct";
+
 #[derive(Debug, Clone)]
 pub struct BagConfig {
     pub auth_endpoint: Url,
+    pub amd_finish_url: Url,
+    pub redownload_url: Option<Url>,
+    pub update_url: Option<Url>,
     pub sap: SapConfig,
 }
 
@@ -43,12 +57,33 @@ pub async fn fetch_bag(client: &AppleClient) -> Result<BagConfig, ClientError> {
     let inner: HashMap<String, plist::Value> =
         plist::from_bytes(bag_data).map_err(ClientError::PlistDe)?;
 
-    parse_bag(&inner)
+    let config = parse_bag(&inner)?;
+    client
+        .set_amd_finish_url(config.amd_finish_url.clone())
+        .await;
+    Ok(config)
 }
 
 fn parse_bag(inner: &HashMap<String, plist::Value>) -> Result<BagConfig, ClientError> {
     let auth_endpoint = bag_url(inner, "authenticateAccount")?;
     validate_auth_endpoint(&auth_endpoint)?;
+
+    let amd_finish_url = match inner
+        .get("amd-finish-provisioning")
+        .and_then(plist::Value::as_string)
+    {
+        Some(raw) => Url::parse(raw).map_err(|e| {
+            ClientError::UnexpectedResponse(format!(
+                "bag: invalid amd-finish-provisioning URL: {e}"
+            ))
+        })?,
+        None => Url::parse(crate::adi::DEFAULT_FINISH_PROVISIONING_URL)
+            .expect("valid default AMD finish URL"),
+    };
+    crate::adi::validate_finish_url(&amd_finish_url)?;
+
+    let redownload_url = optional_dispatch_url(inner, "redownloadProduct", REDOWNLOAD_PATH)?;
+    let update_url = optional_dispatch_url(inner, "updateProduct", UPDATE_PRODUCT_PATH)?;
 
     // Apple publishes the version as a string.
     let version_str = inner
@@ -69,7 +104,48 @@ fn parse_bag(inner: &HashMap<String, plist::Value>) -> Result<BagConfig, ClientE
     };
     sap.validate()?;
 
-    Ok(BagConfig { auth_endpoint, sap })
+    Ok(BagConfig {
+        auth_endpoint,
+        amd_finish_url,
+        redownload_url,
+        update_url,
+        sap,
+    })
+}
+
+fn optional_dispatch_url(
+    inner: &HashMap<String, plist::Value>,
+    key: &str,
+    expected_path: &str,
+) -> Result<Option<Url>, ClientError> {
+    let Some(raw) = inner
+        .get(key)
+        .and_then(plist::Value::as_string)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+
+    let url = Url::parse(raw)
+        .map_err(|e| ClientError::UnexpectedResponse(format!("bag: invalid {key} URL: {e}")))?;
+    if url.scheme() != "https"
+        || !url
+            .host_str()
+            .unwrap_or_default()
+            .eq_ignore_ascii_case(DOWNLOAD_DISPATCH_HOST)
+        || url.path() != expected_path
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.port().is_some_and(|p| p != 443)
+    {
+        return Err(ClientError::UnexpectedResponse(format!(
+            "bag: invalid {key} endpoint {url}"
+        )));
+    }
+    Ok(Some(url))
 }
 
 fn bag_url(inner: &HashMap<String, plist::Value>, key: &str) -> Result<Url, ClientError> {
@@ -93,13 +169,18 @@ pub fn validate_auth_endpoint(url: &Url) -> Result<(), ClientError> {
     }
 
     let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
-    if host != AUTH_HOST && !host.ends_with(AUTH_POD_SUFFIX) {
+    let path = url.path().trim_end_matches('/');
+    let path_ok = if host == NATIVE_AUTH_HOST {
+        path == NATIVE_AUTH_PATH || path == NATIVE_FAST_AUTH_PATH
+    } else if host == AUTH_HOST || host.ends_with(AUTH_POD_SUFFIX) {
+        path == AUTH_PATH
+    } else {
         return Err(ClientError::UnexpectedResponse(format!(
             "unsupported authentication endpoint {url}: unexpected host"
         )));
-    }
+    };
 
-    if url.path().trim_end_matches('/') != AUTH_PATH {
+    if !path_ok {
         return Err(ClientError::UnexpectedResponse(format!(
             "unsupported authentication endpoint {url}: unexpected path"
         )));
@@ -116,14 +197,12 @@ mod tests {
         Url::parse(s).unwrap()
     }
 
-    /// Mirrors what init.itunes.apple.com returns today.
+    /// Mirrors what init.itunes.apple.com returns today for our User-Agent.
     fn current_bag() -> HashMap<String, plist::Value> {
         HashMap::from([
             (
                 "authenticateAccount".to_string(),
-                plist::Value::String(
-                    "https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate".into(),
-                ),
+                plist::Value::String("https://auth.itunes.apple.com/auth/v1/native".into()),
             ),
             (
                 "sign-sap-setup".to_string(),
@@ -148,7 +227,7 @@ mod tests {
 
         assert_eq!(
             config.auth_endpoint.as_str(),
-            "https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate"
+            "https://auth.itunes.apple.com/auth/v1/native"
         );
         assert_eq!(
             config.sap.setup_url.as_str(),
@@ -185,13 +264,31 @@ mod tests {
         );
     }
 
-    /// The endpoint the previous fix targeted. Apple lists it under
-    /// `sign-sap-request` too, so it needs a signature just the same and is no
-    /// longer a fallback worth having.
     #[test]
-    fn rejects_native_fast_endpoint() {
+    fn accepts_native_endpoints() {
+        for u in [
+            "https://auth.itunes.apple.com/auth/v1/native",
+            "https://auth.itunes.apple.com/auth/v1/native/",
+            "https://auth.itunes.apple.com/auth/v1/native/fast/",
+        ] {
+            assert!(validate_auth_endpoint(&url(u)).is_ok(), "{u}");
+        }
+    }
+
+    /// Each host only serves its own action: the paths are not interchangeable.
+    #[test]
+    fn rejects_mismatched_host_and_path() {
         assert!(
-            validate_auth_endpoint(&url("https://auth.itunes.apple.com/auth/v1/native/fast/"))
+            validate_auth_endpoint(&url(
+                "https://auth.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate"
+            ))
+            .is_err()
+        );
+        assert!(
+            validate_auth_endpoint(&url("https://buy.itunes.apple.com/auth/v1/native")).is_err()
+        );
+        assert!(
+            validate_auth_endpoint(&url("https://auth.itunes.apple.com/auth/v1/otp/1.5/finish"))
                 .is_err()
         );
     }

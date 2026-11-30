@@ -220,6 +220,54 @@ pub async fn read_remote_info_plist(
     })
 }
 
+/// Reads a specific set of named entries from a remote ZIP archive using HTTP
+/// range requests, avoiding a download of the entire archive.
+pub(crate) async fn read_remote_entries(
+    client: &reqwest::Client,
+    url: &str,
+    wanted: &[&str],
+    max_entry_size: u64,
+) -> Result<std::collections::HashMap<String, Vec<u8>>, ClientError> {
+    let remote = RemoteZip::new(client, url).await?;
+    let central_directory = remote.read_central_directory().await?;
+
+    let mut matched = std::collections::HashMap::with_capacity(wanted.len());
+    let mut pos = 0;
+    while pos < central_directory.len() && matched.len() < wanted.len() {
+        let (name, entry, next) = parse_central_directory_entry(&central_directory, pos)?;
+        if wanted.contains(&name.as_str()) {
+            matched.insert(name, entry);
+        }
+        pos = next;
+    }
+
+    for &name in wanted {
+        if !matched.contains_key(name) {
+            return Err(zip_error(format!("archive is missing {name}")));
+        }
+    }
+
+    let mut out = std::collections::HashMap::with_capacity(matched.len());
+    for (name, entry) in matched {
+        if entry.uncompressed_size > max_entry_size || entry.compressed_size > max_entry_size {
+            return Err(zip_error(format!(
+                "{name} exceeds size limit ({} bytes)",
+                entry.uncompressed_size.max(entry.compressed_size)
+            )));
+        }
+
+        let local_header = remote.read_range(entry.local_header_offset, 30).await?;
+        let data_offset = local_file_data_offset(&local_header, entry.local_header_offset)?;
+        let compressed = remote
+            .read_range(data_offset, entry.compressed_size)
+            .await?;
+        let bytes = decompress_entry(&entry, &compressed)?;
+        out.insert(name, bytes);
+    }
+
+    Ok(out)
+}
+
 fn find_eocd_in_tail(tail: &[u8], tail_start: u64) -> Result<EndOfCentralDirectory, ClientError> {
     if tail.len() < EOCD_MIN_SIZE {
         return Err(zip_error(
