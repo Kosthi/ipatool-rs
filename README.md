@@ -119,14 +119,17 @@ curl --proto '=https' --tlsv1.2 -LsSf https://github.com/Kosthi/ipatool-rs/relea
 powershell -ExecutionPolicy Bypass -c "irm https://github.com/Kosthi/ipatool-rs/releases/latest/download/ipatool-rs-installer.ps1 | iex"
 ```
 
-### Cargo
+### Cargo / mise
 
 ```bash
-# Install from source
+# Install from source via Cargo
 cargo install ipatool-rs
 
-# Or install prebuilt binary via cargo-binstall
+# Install prebuilt binary via cargo-binstall
 cargo binstall ipatool-rs
+
+# Or install prebuilt binary via mise (ubi backend)
+mise use -g "ubi:Kosthi/ipatool-rs[exe=ipatool]"
 ```
 
 ### Prebuilt Release Binaries

@@ -119,14 +119,17 @@ curl --proto '=https' --tlsv1.2 -LsSf https://github.com/Kosthi/ipatool-rs/relea
 powershell -ExecutionPolicy Bypass -c "irm https://github.com/Kosthi/ipatool-rs/releases/latest/download/ipatool-rs-installer.ps1 | iex"
 ```
 
-### Cargo
+### Cargo / mise
 
 ```bash
 # 从源码编译安装
 cargo install ipatool-rs
 
-# 或通过 cargo-binstall 直接拉取预编译二进制
+# 通过 cargo-binstall 直接拉取预编译二进制
 cargo binstall ipatool-rs
+
+# 或通过 mise（ubi 后端）拉取预编译二进制
+mise use -g "ubi:Kosthi/ipatool-rs[exe=ipatool]"
 ```
 
 ### 预编译二进制包
