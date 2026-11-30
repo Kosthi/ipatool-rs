@@ -81,6 +81,8 @@ jobs:
           key: ${{ matrix.target }}
       - name: Install cross
         if: ${{ matrix.cross }}
+        env:
+          RUSTFLAGS: ""
         run: cargo install cross --git https://github.com/cross-rs/cross
       - name: Build with cargo
         if: ${{ !matrix.cross }}
