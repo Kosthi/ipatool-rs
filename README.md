@@ -25,6 +25,7 @@
   <a href="#migrating-from-majdipatool">Migrating from ipatool</a> ·
   <a href="#how-it-works">How It Works</a> ·
   <a href="#faq">FAQ</a> ·
+  <a href="https://github.com/Kosthi/ipatool-rs/discussions">Discussions</a> ·
   <a href="README_zh.md">中文文档</a>
 </p>
 

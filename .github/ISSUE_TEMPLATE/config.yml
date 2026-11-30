@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Q&A / Usage & App Downgrade Help (使用咨询与旧版降级求助)
+    url: https://github.com/Kosthi/ipatool-rs/discussions/categories/q-a
+    about: Ask questions about Apple ID login, 2FA, finding version-id, or downloading older IPA versions.
+  - name: Ideas & General Discussions (功能讨论与交流)
+    url: https://github.com/Kosthi/ipatool-rs/discussions
+    about: Share ideas, workflows, sideloading tips, or general feedback with the community.
