@@ -230,14 +230,48 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn data_dir() -> std::path::PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    std::path::PathBuf::from(home).join(".ipatool")
+fn non_empty_path(val: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    val.filter(|s| !s.is_empty()).map(PathBuf::from)
+}
+
+fn home_dir_from_env(
+    home: Option<std::ffi::OsString>,
+    userprofile: Option<std::ffi::OsString>,
+    homedrive: Option<std::ffi::OsString>,
+    homepath: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    if let Some(p) = non_empty_path(home) {
+        return Some(p);
+    }
+    if let Some(p) = non_empty_path(userprofile) {
+        return Some(p);
+    }
+    if let (Some(drive), Some(path)) = (
+        homedrive.filter(|s| !s.is_empty()),
+        homepath.filter(|s| !s.is_empty()),
+    ) {
+        let mut combined = drive;
+        combined.push(path);
+        return Some(PathBuf::from(combined));
+    }
+    None
+}
+
+pub(crate) fn data_dir() -> PathBuf {
+    home_dir_from_env(
+        std::env::var_os("HOME"),
+        std::env::var_os("USERPROFILE"),
+        std::env::var_os("HOMEDRIVE"),
+        std::env::var_os("HOMEPATH"),
+    )
+    .or_else(std::env::home_dir)
+    .unwrap_or_else(|| PathBuf::from("."))
+    .join(".ipatool")
 }
 
 /// Where the SAP runtime keeps its downloads. Separate from the data directory
 /// because it holds tens of megabytes that are reproducible from the network.
-pub(crate) fn cache_dir() -> std::path::PathBuf {
+pub(crate) fn cache_dir() -> PathBuf {
     data_dir().join("cache")
 }
 
@@ -245,4 +279,60 @@ fn load_account() -> Result<ipatool_core::model::Account> {
     credential::load_account()
         .context("failed to load credentials")?
         .context("not logged in, run `ipatool auth login` first")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    use super::home_dir_from_env;
+
+    #[test]
+    fn prefers_home_when_present() {
+        let dir = home_dir_from_env(
+            Some(OsString::from("/Users/alice")),
+            Some(OsString::from(r"C:\Users\alice")),
+            None,
+            None,
+        );
+        assert_eq!(dir, Some(PathBuf::from("/Users/alice")));
+    }
+
+    #[test]
+    fn falls_back_to_userprofile_when_home_unset_or_empty() {
+        assert_eq!(
+            home_dir_from_env(None, Some(OsString::from(r"C:\Users\bob")), None, None),
+            Some(PathBuf::from(r"C:\Users\bob"))
+        );
+        assert_eq!(
+            home_dir_from_env(
+                Some(OsString::new()),
+                Some(OsString::from(r"C:\Users\bob")),
+                None,
+                None,
+            ),
+            Some(PathBuf::from(r"C:\Users\bob"))
+        );
+    }
+
+    #[test]
+    fn falls_back_to_homedrive_and_homepath() {
+        let dir = home_dir_from_env(
+            None,
+            None,
+            Some(OsString::from("D:")),
+            Some(OsString::from(r"\Users\carol")),
+        );
+        assert_eq!(dir, Some(PathBuf::from(r"D:\Users\carol")));
+    }
+
+    #[test]
+    fn returns_none_when_all_env_vars_missing() {
+        assert_eq!(home_dir_from_env(None, None, None, None), None);
+        assert_eq!(
+            home_dir_from_env(None, None, Some(OsString::from("C:")), None),
+            None
+        );
+    }
 }
