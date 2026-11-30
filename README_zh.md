@@ -29,7 +29,7 @@
 </p>
 
 <p align="center">
-  <a href="media/demo.svg"><img src="media/demo.svg" alt="ipatool-rs 交互式 TUI 演示" width="860"></a>
+  <a href="media/demo.gif"><img src="media/demo.gif" alt="ipatool-rs 实机 TUI 与 CLI 演示" width="860"></a>
 </p>
 
 ---
