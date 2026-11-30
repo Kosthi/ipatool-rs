@@ -1,44 +1,128 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 260" role="img" aria-labelledby="title desc">
-  <title id="title">ipatool-rs</title>
-  <desc id="desc">A dark terminal-inspired logo for ipatool-rs.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="logoTitle logoDesc">
+  <title id="logoTitle">ipatool-rs</title>
+  <desc id="logoDesc">macOS/iOS squircle icon combining an interactive terminal window with a luminous App Store IPA download gem.</desc>
   <defs>
-    <linearGradient id="panel" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#0c1728"/>
-      <stop offset="1" stop-color="#101a2b"/>
-    </linearGradient>
-    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#58f3b3"/>
-      <stop offset="0.52" stop-color="#46c7ff"/>
-      <stop offset="1" stop-color="#8aa4ff"/>
-    </linearGradient>
-    <filter id="shadow" x="-10%" y="-20%" width="120%" height="150%">
-      <feDropShadow dx="0" dy="18" stdDeviation="18" flood-color="#000814" flood-opacity="0.35"/>
+    <clipPath id="outerClip"><path d="M474.0,250.0L473.8,317.5L473.2,340.8L472.2,357.9L470.8,371.9L468.9,383.8L466.7,394.2L464.0,403.5L460.9,411.8L457.4,419.3L453.3,426.1L448.8,432.2L443.8,437.8L438.2,442.8L432.1,447.3L425.3,451.4L417.8,454.9L409.5,458.0L400.2,460.7L389.8,462.9L377.9,464.8L363.9,466.2L346.8,467.2L323.5,467.8L256.0,468.0L188.5,467.8L165.2,467.2L148.1,466.2L134.1,464.8L122.2,462.9L111.8,460.7L102.5,458.0L94.2,454.9L86.7,451.4L79.9,447.3L73.8,442.8L68.2,437.8L63.2,432.2L58.7,426.1L54.6,419.3L51.1,411.8L48.0,403.5L45.3,394.2L43.1,383.8L41.2,371.9L39.8,357.9L38.8,340.8L38.2,317.5L38.0,250.0L38.2,182.5L38.8,159.2L39.8,142.1L41.2,128.1L43.1,116.2L45.3,105.8L48.0,96.5L51.1,88.2L54.6,80.7L58.7,73.9L63.2,67.8L68.2,62.2L73.8,57.2L79.9,52.7L86.7,48.6L94.2,45.1L102.5,42.0L111.8,39.3L122.2,37.1L134.1,35.2L148.1,33.8L165.2,32.8L188.5,32.2L256.0,32.0L323.5,32.2L346.8,32.8L363.9,33.8L377.9,35.2L389.8,37.1L400.2,39.3L409.5,42.0L417.8,45.1L425.3,48.6L432.1,52.7L438.2,57.2L443.8,62.2L448.8,67.8L453.3,73.9L457.4,80.7L460.9,88.2L464.0,96.5L466.7,105.8L468.9,116.2L470.8,128.1L472.2,142.1L473.2,159.2L473.8,182.5Z"/></clipPath>
+    <clipPath id="gemClip"><path d="M416.0,298.0L415.9,332.8L415.4,345.4L414.7,354.6L413.6,362.1L412.3,368.5L410.6,374.0L408.6,378.9L406.3,383.3L403.6,387.1L400.6,390.6L397.1,393.6L393.3,396.3L388.9,398.6L384.0,400.6L378.5,402.3L372.1,403.6L364.6,404.7L355.4,405.4L342.8,405.9L308.0,406.0L273.2,405.9L260.6,405.4L251.4,404.7L243.9,403.6L237.5,402.3L232.0,400.6L227.1,398.6L222.7,396.3L218.9,393.6L215.4,390.6L212.4,387.1L209.7,383.3L207.4,378.9L205.4,374.0L203.7,368.5L202.4,362.1L201.3,354.6L200.6,345.4L200.1,332.8L200.0,298.0L200.1,263.2L200.6,250.6L201.3,241.4L202.4,233.9L203.7,227.5L205.4,222.0L207.4,217.1L209.7,212.7L212.4,208.9L215.4,205.4L218.9,202.4L222.7,199.7L227.1,197.4L232.0,195.4L237.5,193.7L243.9,192.4L251.4,191.3L260.6,190.6L273.2,190.1L308.0,190.0L342.8,190.1L355.4,190.6L364.6,191.3L372.1,192.4L378.5,193.7L384.0,195.4L388.9,197.4L393.3,199.7L397.1,202.4L400.6,205.4L403.6,208.9L406.3,212.7L408.6,217.1L410.6,222.0L412.3,227.5L413.6,233.9L414.7,241.4L415.4,250.6L415.9,263.2Z"/></clipPath>
+
+    <filter id="iconShadow" x="-12%" y="-10%" width="124%" height="128%">
+      <feDropShadow dx="0" dy="14" stdDeviation="15" flood-color="#020814" flood-opacity="0.38"/>
     </filter>
+    <filter id="termShadow" x="-20%" y="-20%" width="145%" height="145%">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#01050d" flood-opacity="0.62"/>
+    </filter>
+    <filter id="gemShadow" x="-28%" y="-24%" width="156%" height="156%">
+      <feDropShadow dx="-8" dy="16" stdDeviation="18" flood-color="#010612" flood-opacity="0.68"/>
+      <feDropShadow dx="0" dy="4" stdDeviation="9" flood-color="#2ec3ff" flood-opacity="0.20"/>
+    </filter>
+
+    <linearGradient id="canvasBg" x1="56" y1="32" x2="456" y2="468" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#152a4a"/>
+      <stop offset="46%" stop-color="#0a1528"/>
+      <stop offset="100%" stop-color="#050a14"/>
+    </linearGradient>
+    <radialGradient id="mintBloom" cx="148" cy="128" r="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#58f3b3" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#58f3b3" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="cyanBloom" cx="352" cy="342" r="248" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#46c7ff" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#6d8bff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="outerRim" x1="58" y1="34" x2="454" y2="466" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7ef7c8" stop-opacity="0.62"/>
+      <stop offset="44%" stop-color="#46c7ff" stop-opacity="0.30"/>
+      <stop offset="100%" stop-color="#8aa4ff" stop-opacity="0.14"/>
+    </linearGradient>
+
+    <linearGradient id="termBody" x1="90" y1="96" x2="356" y2="330" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#182f52" stop-opacity="0.96"/>
+      <stop offset="100%" stop-color="#0b1628" stop-opacity="0.97"/>
+    </linearGradient>
+    <linearGradient id="termHeader" x1="90" y1="96" x2="356" y2="152" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#223d66" stop-opacity="0.68"/>
+      <stop offset="100%" stop-color="#132542" stop-opacity="0.36"/>
+    </linearGradient>
+    <linearGradient id="termStroke" x1="90" y1="96" x2="356" y2="330" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7ef7c8" stop-opacity="0.68"/>
+      <stop offset="50%" stop-color="#46c7ff" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#294166" stop-opacity="0.22"/>
+    </linearGradient>
+
+    <linearGradient id="gemFill" x1="204" y1="192" x2="412" y2="404" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#62f7bc"/>
+      <stop offset="46%" stop-color="#2dc2ff"/>
+      <stop offset="100%" stop-color="#6682ff"/>
+    </linearGradient>
+    <radialGradient id="gemSheen" cx="262" cy="218" r="146" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.42"/>
+      <stop offset="56%" stop-color="#ffffff" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="gemRim" x1="202" y1="190" x2="414" y2="406" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.76"/>
+      <stop offset="52%" stop-color="#ffffff" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#142850" stop-opacity="0.26"/>
+    </linearGradient>
   </defs>
 
-  <rect x="24" y="24" width="932" height="212" rx="34" fill="url(#panel)" filter="url(#shadow)"/>
-  <rect x="37" y="37" width="906" height="186" rx="26" fill="none" stroke="#22324d" stroke-width="2"/>
+  <path d="M474.0,250.0L473.8,317.5L473.2,340.8L472.2,357.9L470.8,371.9L468.9,383.8L466.7,394.2L464.0,403.5L460.9,411.8L457.4,419.3L453.3,426.1L448.8,432.2L443.8,437.8L438.2,442.8L432.1,447.3L425.3,451.4L417.8,454.9L409.5,458.0L400.2,460.7L389.8,462.9L377.9,464.8L363.9,466.2L346.8,467.2L323.5,467.8L256.0,468.0L188.5,467.8L165.2,467.2L148.1,466.2L134.1,464.8L122.2,462.9L111.8,460.7L102.5,458.0L94.2,454.9L86.7,451.4L79.9,447.3L73.8,442.8L68.2,437.8L63.2,432.2L58.7,426.1L54.6,419.3L51.1,411.8L48.0,403.5L45.3,394.2L43.1,383.8L41.2,371.9L39.8,357.9L38.8,340.8L38.2,317.5L38.0,250.0L38.2,182.5L38.8,159.2L39.8,142.1L41.2,128.1L43.1,116.2L45.3,105.8L48.0,96.5L51.1,88.2L54.6,80.7L58.7,73.9L63.2,67.8L68.2,62.2L73.8,57.2L79.9,52.7L86.7,48.6L94.2,45.1L102.5,42.0L111.8,39.3L122.2,37.1L134.1,35.2L148.1,33.8L165.2,32.8L188.5,32.2L256.0,32.0L323.5,32.2L346.8,32.8L363.9,33.8L377.9,35.2L389.8,37.1L400.2,39.3L409.5,42.0L417.8,45.1L425.3,48.6L432.1,52.7L438.2,57.2L443.8,62.2L448.8,67.8L453.3,73.9L457.4,80.7L460.9,88.2L464.0,96.5L466.7,105.8L468.9,116.2L470.8,128.1L472.2,142.1L473.2,159.2L473.8,182.5Z" fill="url(#canvasBg)" filter="url(#iconShadow)"/>
 
-  <g transform="translate(76 57)">
-    <rect width="112" height="146" rx="24" fill="#111e31" stroke="url(#accent)" stroke-width="4"/>
-    <rect x="16" y="20" width="80" height="104" rx="12" fill="#07111f" stroke="#293c5c"/>
-    <circle cx="56" cy="134" r="5" fill="#58f3b3"/>
-    <text x="28" y="55" fill="#58f3b3" font-size="18" font-family="SFMono-Regular,Consolas,Liberation Mono,monospace">$</text>
-    <rect x="48" y="42" width="31" height="6" rx="3" fill="#46c7ff"/>
-    <rect x="28" y="70" width="51" height="6" rx="3" fill="#8aa4ff" opacity="0.85"/>
-    <rect x="28" y="88" width="36" height="6" rx="3" fill="#58f3b3" opacity="0.85"/>
-  </g>
+  <g clip-path="url(#outerClip)">
+    <rect width="512" height="512" fill="url(#mintBloom)"/>
+    <rect width="512" height="512" fill="url(#cyanBloom)"/>
 
-  <g font-family="SFMono-Regular,Consolas,Liberation Mono,monospace">
-    <text x="228" y="128" font-size="84" font-weight="800" fill="#eef5ff" letter-spacing="1">ipatool</text>
-    <text x="628" y="128" font-size="84" font-weight="800" fill="url(#accent)" letter-spacing="1">-rs</text>
-    <text x="232" y="168" font-size="25" fill="#9fb1c8">App Store IPA downloads in your terminal</text>
-    <g transform="translate(232 189)">
-      <rect width="303" height="30" rx="15" fill="#07111f" stroke="#22324d"/>
-      <text x="18" y="21" font-size="16" fill="#58f3b3">ipatool</text>
-      <text x="92" y="21" font-size="16" fill="#8aa4ff">search</text>
-      <text x="160" y="21" font-size="16" fill="#e8f0ff">download</text>
-      <rect x="270" y="9" width="12" height="12" rx="2" fill="#46c7ff"/>
+    <g stroke="#54cbff" stroke-opacity="0.06" stroke-width="1.25" fill="none">
+      <line x1="136" y1="32" x2="136" y2="468"/>
+      <line x1="256" y1="32" x2="256" y2="468"/>
+      <line x1="376" y1="32" x2="376" y2="468"/>
+      <line x1="38" y1="130" x2="474" y2="130"/>
+      <line x1="38" y1="250" x2="474" y2="250"/>
+      <line x1="38" y1="370" x2="474" y2="370"/>
+      <circle cx="256" cy="250" r="162"/>
+    </g>
+
+    <g filter="url(#termShadow)">
+      <rect x="90" y="96" width="268" height="234" rx="38" fill="url(#termBody)"/>
+      <path d="M90 134Q90 96 128 96L320 96Q358 96 358 134L358 152L90 152Z" fill="url(#termHeader)"/>
+      <rect x="90" y="96" width="268" height="234" rx="38" fill="none" stroke="url(#termStroke)" stroke-width="2.5"/>
+
+      <circle cx="127" cy="125" r="7" fill="#ff6b81"/>
+      <circle cx="151" cy="125" r="7" fill="#ffd166"/>
+      <circle cx="175" cy="125" r="7" fill="#58f3b3"/>
+      <line x1="92" y1="152" x2="356" y2="152" stroke="#365482" stroke-opacity="0.55" stroke-width="1.5"/>
+
+      <path d="M120 190L152 216L120 242" fill="none" stroke="#58f3b3" stroke-width="15" stroke-linecap="round" stroke-linejoin="round"/>
+      <rect x="163" y="231" width="27" height="13" rx="6.5" fill="#46c7ff"/>
+
+      <rect x="118" y="270" width="64" height="10" rx="5" fill="#8aa4ff" fill-opacity="0.52"/>
+      <rect x="118" y="292" width="44" height="10" rx="5" fill="#58f3b3" fill-opacity="0.38"/>
+    </g>
+
+    <g filter="url(#gemShadow)">
+      <path d="M416.0,298.0L415.9,332.8L415.4,345.4L414.7,354.6L413.6,362.1L412.3,368.5L410.6,374.0L408.6,378.9L406.3,383.3L403.6,387.1L400.6,390.6L397.1,393.6L393.3,396.3L388.9,398.6L384.0,400.6L378.5,402.3L372.1,403.6L364.6,404.7L355.4,405.4L342.8,405.9L308.0,406.0L273.2,405.9L260.6,405.4L251.4,404.7L243.9,403.6L237.5,402.3L232.0,400.6L227.1,398.6L222.7,396.3L218.9,393.6L215.4,390.6L212.4,387.1L209.7,383.3L207.4,378.9L205.4,374.0L203.7,368.5L202.4,362.1L201.3,354.6L200.6,345.4L200.1,332.8L200.0,298.0L200.1,263.2L200.6,250.6L201.3,241.4L202.4,233.9L203.7,227.5L205.4,222.0L207.4,217.1L209.7,212.7L212.4,208.9L215.4,205.4L218.9,202.4L222.7,199.7L227.1,197.4L232.0,195.4L237.5,193.7L243.9,192.4L251.4,191.3L260.6,190.6L273.2,190.1L308.0,190.0L342.8,190.1L355.4,190.6L364.6,191.3L372.1,192.4L378.5,193.7L384.0,195.4L388.9,197.4L393.3,199.7L397.1,202.4L400.6,205.4L403.6,208.9L406.3,212.7L408.6,217.1L410.6,222.0L412.3,227.5L413.6,233.9L414.7,241.4L415.4,250.6L415.9,263.2Z" fill="url(#gemFill)"/>
+      <g clip-path="url(#gemClip)">
+        <rect x="184" y="174" width="250" height="250" fill="url(#gemSheen)"/>
+        <g stroke="#ffffff" stroke-opacity="0.16" stroke-width="1.6" fill="none">
+          <circle cx="308" cy="298" r="76"/>
+          <circle cx="308" cy="298" r="48" stroke-opacity="0.10"/>
+          <line x1="222" y1="212" x2="394" y2="384" stroke-opacity="0.10"/>
+          <line x1="394" y1="212" x2="222" y2="384" stroke-opacity="0.10"/>
+        </g>
+      </g>
+      <path d="M414.6,298.0L414.5,332.4L414.0,344.7L413.3,353.8L412.2,361.3L410.9,367.6L409.3,373.0L407.3,377.9L405.0,382.2L402.4,386.0L399.4,389.4L396.0,392.4L392.2,395.0L387.9,397.3L383.0,399.3L377.6,400.9L371.3,402.2L363.8,403.3L354.7,404.0L342.4,404.5L308.0,404.6L273.6,404.5L261.3,404.0L252.2,403.3L244.7,402.2L238.4,400.9L233.0,399.3L228.1,397.3L223.8,395.0L220.0,392.4L216.6,389.4L213.6,386.0L211.0,382.2L208.7,377.9L206.7,373.0L205.1,367.6L203.8,361.3L202.7,353.8L202.0,344.7L201.5,332.4L201.4,298.0L201.5,263.6L202.0,251.3L202.7,242.2L203.8,234.7L205.1,228.4L206.7,223.0L208.7,218.1L211.0,213.8L213.6,210.0L216.6,206.6L220.0,203.6L223.8,201.0L228.1,198.7L233.0,196.7L238.4,195.1L244.7,193.8L252.2,192.7L261.3,192.0L273.6,191.5L308.0,191.4L342.4,191.5L354.7,192.0L363.8,192.7L371.3,193.8L377.6,195.1L383.0,196.7L387.9,198.7L392.2,201.0L396.0,203.6L399.4,206.6L402.4,210.0L405.0,213.8L407.3,218.1L409.3,223.0L410.9,228.4L412.2,234.7L413.3,242.2L414.0,251.3L414.5,263.6Z" fill="none" stroke="url(#gemRim)" stroke-width="2.4"/>
+
+      <g transform="translate(0, 4)">
+        <line x1="308" y1="234" x2="308" y2="312" stroke="#06152d" stroke-opacity="0.20" stroke-width="23" stroke-linecap="round"/>
+        <path d="M272 278L308 315L344 278" fill="none" stroke="#06152d" stroke-opacity="0.20" stroke-width="23" stroke-linecap="round" stroke-linejoin="round"/>
+        <rect x="267" y="338" width="82" height="16" rx="8" fill="#06152d" fill-opacity="0.20"/>
+      </g>
+
+      <line x1="308" y1="234" x2="308" y2="312" stroke="#ffffff" stroke-width="22" stroke-linecap="round"/>
+      <path d="M272 278L308 315L344 278" fill="none" stroke="#ffffff" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>
+      <rect x="267" y="338" width="82" height="16" rx="8" fill="#ffffff" fill-opacity="0.96"/>
     </g>
   </g>
+
+  <path d="M472.5,250.0L472.3,317.0L471.7,340.2L470.7,357.2L469.3,371.1L467.5,382.9L465.3,393.2L462.6,402.4L459.5,410.7L456.0,418.1L452.0,424.9L447.5,431.0L442.5,436.5L437.0,441.5L430.9,446.0L424.1,450.0L416.7,453.5L408.4,456.6L399.2,459.3L388.9,461.5L377.1,463.3L363.2,464.7L346.2,465.7L323.0,466.3L256.0,466.5L189.0,466.3L165.8,465.7L148.8,464.7L134.9,463.3L123.1,461.5L112.8,459.3L103.6,456.6L95.3,453.5L87.9,450.0L81.1,446.0L75.0,441.5L69.5,436.5L64.5,431.0L60.0,424.9L56.0,418.1L52.5,410.7L49.4,402.4L46.7,393.2L44.5,382.9L42.7,371.1L41.3,357.2L40.3,340.2L39.7,317.0L39.5,250.0L39.7,183.0L40.3,159.8L41.3,142.8L42.7,128.9L44.5,117.1L46.7,106.8L49.4,97.6L52.5,89.3L56.0,81.9L60.0,75.1L64.5,69.0L69.5,63.5L75.0,58.5L81.1,54.0L87.9,50.0L95.3,46.5L103.6,43.4L112.8,40.7L123.1,38.5L134.9,36.7L148.8,35.3L165.8,34.3L189.0,33.7L256.0,33.5L323.0,33.7L346.2,34.3L363.2,35.3L377.1,36.7L388.9,38.5L399.2,40.7L408.4,43.4L416.7,46.5L424.1,50.0L430.9,54.0L437.0,58.5L442.5,63.5L447.5,69.0L452.0,75.1L456.0,81.9L459.5,89.3L462.6,97.6L465.3,106.8L467.5,117.1L469.3,128.9L470.7,142.8L471.7,159.8L472.3,183.0Z" fill="none" stroke="url(#outerRim)" stroke-width="2.5"/>
 </svg>

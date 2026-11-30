@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="media/logo.svg" alt="ipatool-rs logo" width="620">
+  <img src="media/logo.svg" alt="ipatool-rs logo" width="136">
 </p>
 
 <h1 align="center">ipatool-rs — App Store IPA Downloader TUI & CLI</h1>
