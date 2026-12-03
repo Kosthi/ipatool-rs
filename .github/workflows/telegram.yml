@@ -1,0 +1,51 @@
+# Announces each published release in the Telegram group's Releases topic.
+#
+# The Release workflow creates releases with GITHUB_TOKEN, which does not fire
+# `release` events, so this listens for the Release workflow to finish instead.
+#
+# Setup (Settings → Secrets and variables → Actions):
+#   secret   TELEGRAM_BOT_TOKEN  token of a bot that is an admin of the group
+#   variable TELEGRAM_CHAT_ID    optional, defaults to @ipatool_rs
+#   variable TELEGRAM_TOPIC_ID   message_thread_id of the Releases topic
+
+name: Telegram
+
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to announce (empty = latest)"
+        required: false
+        default: ""
+      dry_run:
+        description: "Print the message instead of sending it"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  announce:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Post release to Telegram
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.workflow_run.head_branch }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ vars.TELEGRAM_CHAT_ID }}
+          TELEGRAM_TOPIC_ID: ${{ vars.TELEGRAM_TOPIC_ID }}
+        run: python3 .github/scripts/telegram_release.py
