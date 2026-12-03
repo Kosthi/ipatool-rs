@@ -49,4 +49,4 @@ Use the [bug report template](.github/ISSUE_TEMPLATE/bug_report.yml). Always inc
 
 ## Questions
 
-Open a [GitHub Discussion](https://github.com/Kosthi/ipatool-rs/discussions) for usage questions or ideas that aren't ready to be issues.
+Open a [GitHub Discussion](https://github.com/Kosthi/ipatool-rs/discussions) for usage questions or ideas that aren't ready to be issues, or ask in the [Telegram group](https://t.me/ipatool_rs).

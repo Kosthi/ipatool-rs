@@ -15,6 +15,7 @@
   <a href="https://github.com/Kosthi/ipatool-rs/releases"><img src="https://img.shields.io/github/downloads/Kosthi/ipatool-rs/total?label=Downloads" alt="GitHub Downloads"></a>
   <a href="https://github.com/Kosthi/ipatool-rs/actions/workflows/ci.yml"><img src="https://github.com/Kosthi/ipatool-rs/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://opensource.org/licenses/MIT"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
+  <a href="https://t.me/ipatool_rs"><img src="https://img.shields.io/badge/Telegram-Join%20Chat-26A5E4?logo=telegram&logoColor=white" alt="Telegram Group"></a>
   <a href="https://star-history.com/#Kosthi/ipatool-rs&Date"><img src="https://img.shields.io/github/stars/Kosthi/ipatool-rs?style=flat&label=Stars" alt="GitHub Stars"></a>
 </p>
 
@@ -26,6 +27,7 @@
   <a href="#工作原理">工作原理</a> ·
   <a href="#常见问题">常见问题</a> ·
   <a href="https://github.com/Kosthi/ipatool-rs/discussions">讨论区</a> ·
+  <a href="https://t.me/ipatool_rs">Telegram 群</a> ·
   <a href="README.md">English</a>
 </p>
 
@@ -362,6 +364,12 @@ ipatool-rs/
 <br>
 支持 iTunes Search API 覆盖的所有国家/地区商店。搜索时可通过 <code>--country &lt;两位国家代码&gt;</code> 指定区域（如 <code>--country CN</code>、<code>--country US</code>、<code>--country JP</code>）；下载时会自动使用当前登录 Apple ID 所属的商店区域。
 </details>
+
+## 社区交流
+
+- **Telegram 群** — 加入 [@ipatool_rs](https://t.me/ipatool_rs)，中文 / English 分区答疑，并第一时间收到版本发布通知。
+- **[GitHub 讨论区](https://github.com/Kosthi/ipatool-rs/discussions)** — 使用咨询、功能建议与旧版降级经验分享。
+- **[Issues](https://github.com/Kosthi/ipatool-rs/issues/new/choose)** — 可复现的 Bug 反馈（请附上 `--verbose` 输出，并隐去 Apple ID 邮箱）。
 
 ## Star 趋势
 

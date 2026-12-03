@@ -15,6 +15,7 @@
   <a href="https://github.com/Kosthi/ipatool-rs/releases"><img src="https://img.shields.io/github/downloads/Kosthi/ipatool-rs/total?label=Downloads" alt="GitHub Downloads"></a>
   <a href="https://github.com/Kosthi/ipatool-rs/actions/workflows/ci.yml"><img src="https://github.com/Kosthi/ipatool-rs/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://opensource.org/licenses/MIT"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
+  <a href="https://t.me/ipatool_rs"><img src="https://img.shields.io/badge/Telegram-Join%20Chat-26A5E4?logo=telegram&logoColor=white" alt="Telegram Group"></a>
   <a href="https://star-history.com/#Kosthi/ipatool-rs&Date"><img src="https://img.shields.io/github/stars/Kosthi/ipatool-rs?style=flat&label=Stars" alt="GitHub Stars"></a>
 </p>
 
@@ -26,6 +27,7 @@
   <a href="#how-it-works">How It Works</a> ·
   <a href="#faq">FAQ</a> ·
   <a href="https://github.com/Kosthi/ipatool-rs/discussions">Discussions</a> ·
+  <a href="https://t.me/ipatool_rs">Telegram</a> ·
   <a href="README_zh.md">中文文档</a>
 </p>
 
@@ -362,6 +364,12 @@ Your stored session token has likely expired. Run <code>ipatool auth login</code
 <br>
 All storefronts supported by the iTunes Search API. Pass <code>--country &lt;ISO-3166-1-alpha-2&gt;</code> (for example <code>--country US</code>, <code>--country JP</code>, <code>--country CN</code>) when searching. Downloads automatically use the storefront associated with your logged-in Apple ID.
 </details>
+
+## Community
+
+- **Telegram** — join [@ipatool_rs](https://t.me/ipatool_rs) for quick help (English & 中文 topics) and release announcements.
+- **[Discussions](https://github.com/Kosthi/ipatool-rs/discussions)** — usage questions, ideas, and downgrade workflows.
+- **[Issues](https://github.com/Kosthi/ipatool-rs/issues/new/choose)** — reproducible bugs (please attach `--verbose` output with your Apple ID email redacted).
 
 ## Star History
 

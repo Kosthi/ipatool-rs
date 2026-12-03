@@ -6,3 +6,6 @@ contact_links:
   - name: Ideas & General Discussions (功能讨论与交流)
     url: https://github.com/Kosthi/ipatool-rs/discussions
     about: Share ideas, workflows, sideloading tips, or general feedback with the community.
+  - name: Telegram Group (Telegram 交流群)
+    url: https://t.me/ipatool_rs
+    about: Chat with other users in English or Chinese and get release announcements.
