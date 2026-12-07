@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use ratatui::widgets::{ListState, TableState};
@@ -11,6 +12,7 @@ use ipatool_core::model::storefront::country_code_from_store_front;
 use ipatool_core::model::{Account, App, Platform};
 
 use super::action::Action;
+use super::ota::OtaUiState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
@@ -46,6 +48,7 @@ pub enum InputMode {
     LoginPassword,
     LoginAuthCode,
     Popup(String),
+    OtaInstall,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,10 +78,13 @@ impl std::fmt::Display for DownloadStage {
 
 pub struct DownloadTask {
     pub id: usize,
+    pub app_id: i64,
     pub app_name: String,
     pub stage: DownloadStage,
     pub progress: u64,
     pub total: u64,
+    pub output_path: Option<PathBuf>,
+    pub auto_install: bool,
     pub error: Option<String>,
     pub cancel_token: CancellationToken,
 }
@@ -109,6 +115,9 @@ pub struct App_ {
     pub login_error: Option<String>,
 
     pub client: Arc<Mutex<AppleClient>>,
+
+    pub ota_session: Option<(usize, OtaUiState)>,
+    pub next_ota_session_id: usize,
 
     pub status_message: String,
 }
@@ -157,6 +166,9 @@ impl App_ {
             login_error: None,
 
             client,
+
+            ota_session: None,
+            next_ota_session_id: 0,
 
             status_message: String::new(),
         }

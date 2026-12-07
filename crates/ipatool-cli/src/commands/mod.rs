@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod download;
+pub mod install;
 pub mod purchase;
 pub mod search;
 pub mod version;

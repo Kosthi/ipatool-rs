@@ -88,6 +88,7 @@ ipatool download -b com.tencent.xin --version-id 865432100
 | **IPA 修补 I/O 开销** | 重写归档条目 | ✅ `raw_copy_file` 原始压缩流零重压缩透传 |
 | **Apple ID 认证、2FA 与 `X-Apple-AMD`** | ✅ 支持 | ✅ 支持（内置过期 Token 自动重认证） |
 | **历史旧版本查询与断点续传** | ✅ 支持 | ✅ 支持（`version list`、`--version-id`、Range 续传） |
+| **局域网扫码无线安装（OTA）** | ❌ 不支持 | ✅ 内置单端口 HTTP/HTTPS `itms-services://` 服务与终端二维码（`ipatool install` / TUI 按 `i`） |
 | **凭证安全存储** | 原生系统钥匙串 | ✅ 原生系统钥匙串（macOS / Linux / Windows） |
 | **可复用核心库** | Go 仓库内部包 | ✅ 独立的异步 `ipatool-core` Crate（`tokio` + `rustls`） |
 | **功能定位** | 多平台包（含 macOS `.pkg`）+ MCP | 专注极致轻量、高性能的 iOS `.ipa` TUI & CLI |
@@ -99,6 +100,7 @@ ipatool download -b com.tencent.xin --version-id 865432100
 - **多区商店搜索**：支持按任意国家或地区代码（如 `--country CN`、`US`、`JP`）检索对应 App Store 目录。
 - **零重压缩 IPA 修补**：注入购买元数据（`iTunesMetadata.plist`）与 `SC_Info/*.sinf` 授权信息时直接透传原始 ZIP 压缩流，不对数 GB 应用主体做二次解压重编码。
 - **稳健的下载与会话恢复**：CLI 支持大文件流式传输与 HTTP Range 断点续传；已存凭证有效时遇到过期 Token 会自动刷新重试。
+- **局域网二维码无线安装（OTA）**：内置单端口 HTTP+HTTPS 自签名 `itms-services://` 服务，在 TUI 下载完成项按 `i` 或运行 `ipatool install <app.ipa>` 即可直接在终端渲染二维码，iPhone / iPad 相机一扫即可隔空无线安装（引导页支持中英双语自动识别与切换）。
 - **自动化友好**：内置 `--format json` 结构化输出与 `--non-interactive` 无交互模式。
 
 ## 安装
@@ -190,7 +192,8 @@ ipatool
 | | `Enter` | 执行搜索 |
 | | `d` | 下载选中应用 |
 | | `p` | 获取选中应用的免费授权（Purchase） |
-| **下载页** | `x` | 取消选中的下载任务 |
+| **下载页** | `i` | 打开已完成下载项的局域网扫码无线安装弹窗（按 `n` 切换网卡 IP） |
+| | `x` | 取消选中的下载任务 |
 | | `c` | 清理已完成的下载记录 |
 | **账号页** | `l` | 登录 Apple ID |
 | | `r` | 退出登录并清除系统钥匙串凭证 |
@@ -254,6 +257,21 @@ ipatool version meta -b com.tencent.xin --version-id 865432100
 ipatool download -b com.tencent.xin --version-id 865432100
 ```
 
+#### 5. 局域网二维码无线安装（OTA）
+
+无需数据线或第三方助手，直接将已修补的 `.ipa` 通过同一局域网隔空安装到 iPhone / iPad（目标设备的 App Store 需已登录过下载该 IPA 所用的 Apple ID）：
+
+```bash
+# 启动本地 OTA 服务并在终端渲染二维码
+ipatool install ./com.example.app_865432100_1.2.3.ipa
+
+# 首次传输完成后自动退出，或手动指定局域网 IP / 端口
+ipatool install ./app.ipa --once
+ipatool install ./app.ipa --host 192.168.1.50 --port 8443
+```
+
+使用 iPhone 原生相机扫描终端二维码即可打开中英双语引导页；首次在同一设备上按提示信任一次本地持久根证书（`~/.ipatool/ota/`）后，后续扫码即可自动弹出系统安装确认框。
+
 #### 全局参数
 
 ```text
@@ -276,6 +294,7 @@ ipatool download -b com.tencent.xin --version-id 865432100
 | 下载最新版 IPA | `ipatool download -b <bundle_id> --purchase` | `ipatool download -b <bundle_id> --purchase` |
 | 列出历史版本 | `ipatool list-versions -b <bundle_id>` | `ipatool version list -b <bundle_id>` |
 | 查询版本详情 | `ipatool get-version-metadata ...` | `ipatool version meta -b <bundle_id> --version-id <id>` |
+| 局域网扫码无线安装 | *不支持* | `ipatool install <file.ipa>`（或 TUI 按 `i`） |
 | 交互式终端 UI | *不支持* | `ipatool` |
 
 ## 工作原理
@@ -308,7 +327,8 @@ ipatool-rs/
     |       |-- api/            # Apple Store 各接口封装
     |       |-- client/         # HTTP 客户端、plist 解析、Cookie 存储
     |       |-- model/          # Account、App、Platform、StoreFront 数据模型
-    |       |-- ipa/            # IPA 注入修补与 HTTP Range ZIP 读取器
+    |       |-- ipa/            # IPA 元数据解析、注入修补与 HTTP Range ZIP 读取器
+    |       |-- ota/            # 单端口 HTTP+HTTPS OTA 服务、本地根证书与移动端引导页
     |       |-- sap/            # SAP 签名运行时、Mach-O 加载器与 Unicorn 引擎
     |       |-- error.rs        # 结构化错误定义
     |       |-- credential.rs   # 原生系统钥匙串存储

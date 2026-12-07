@@ -2,6 +2,7 @@ pub mod action;
 pub mod app;
 pub mod event;
 pub mod handler;
+pub mod ota;
 pub mod tabs;
 pub mod theme;
 
@@ -173,54 +174,9 @@ async fn process_action(app: &mut App_, action: Action) {
             bundle_id,
             app_name,
             app_id,
+            auto_install,
         } => {
-            if app.account.is_none() {
-                app.status_message = "Login required to download".to_string();
-                return;
-            }
-
-            let cancel_token = CancellationToken::new();
-            let id = app.next_download_id;
-            app.next_download_id += 1;
-            app.downloads.push(app::DownloadTask {
-                id,
-                app_name: app_name.clone(),
-                stage: DownloadStage::Queued,
-                progress: 0,
-                total: 0,
-                error: None,
-                cancel_token: cancel_token.clone(),
-            });
-            app.download_list_state
-                .select(Some(app.downloads.len() - 1));
-            app.status_message = format!("Queued {app_name} — see Downloads tab");
-
-            let client = Arc::clone(&app.client);
-            let tx = app.action_tx.clone();
-            let account = app.account.clone().unwrap();
-            let semaphore = Arc::clone(&app.download_semaphore);
-
-            tokio::spawn(async move {
-                let _permit = match semaphore.acquire().await {
-                    Ok(p) => p,
-                    Err(_) => return,
-                };
-                if cancel_token.is_cancelled() {
-                    tx.send(Action::DownloadCancelled(id)).ok();
-                    return;
-                }
-                run_download_task(
-                    client,
-                    app_id,
-                    bundle_id,
-                    app_name,
-                    account,
-                    tx,
-                    id,
-                    cancel_token,
-                )
-                .await;
-            });
+            enqueue_download(app, bundle_id, app_name, app_id, auto_install);
         }
         Action::DownloadProgress {
             id,
@@ -234,9 +190,15 @@ async fn process_action(app: &mut App_, action: Action) {
                 dl.total = total;
             }
         }
-        Action::DownloadComplete(id) => {
+        Action::DownloadComplete { id, path } => {
+            let mut should_install = false;
             if let Some(dl) = app.download_by_id_mut(id) {
                 dl.stage = DownloadStage::Complete;
+                dl.output_path = Some(path.clone());
+                should_install = dl.auto_install;
+            }
+            if should_install {
+                spawn_ota_install(app, path);
             }
         }
         Action::DownloadError { id, error } => {
@@ -270,6 +232,131 @@ async fn process_action(app: &mut App_, action: Action) {
         Action::ClearFinishedDownloads => {
             app.clear_finished_downloads();
             app.status_message = "Cleared finished downloads".to_string();
+        }
+        Action::InstallSelectedFromSearch => {
+            let Some(selected) = app.selected_app().cloned() else {
+                return;
+            };
+
+            // 1. Reuse a completed download in this session if the IPA still exists on disk
+            if let Some(existing_path) = app
+                .downloads
+                .iter()
+                .rev()
+                .find(|d| d.app_id == selected.id && d.stage == DownloadStage::Complete)
+                .and_then(|d| d.output_path.clone())
+                .filter(|p| p.is_file())
+            {
+                spawn_ota_install(app, existing_path);
+                return;
+            }
+
+            // 2. Check if the default filename already exists on disk
+            if let Some(ref ver) = selected.version {
+                let candidate = PathBuf::from(format!(
+                    "{}_{}_{}.ipa",
+                    selected.bundle_id, selected.id, ver
+                ));
+                if candidate.is_file() {
+                    spawn_ota_install(app, candidate);
+                    return;
+                }
+            }
+
+            // 3. If an active download is already running for this app, mark it for auto-install
+            if let Some(active_dl) = app.downloads.iter_mut().find(|d| {
+                d.app_id == selected.id
+                    && matches!(
+                        d.stage,
+                        DownloadStage::Queued
+                            | DownloadStage::Purchasing
+                            | DownloadStage::Downloading
+                            | DownloadStage::Patching
+                    )
+            }) {
+                active_dl.auto_install = true;
+                app.status_message = format!(
+                    "OTA QR code will open automatically once {} finishes downloading",
+                    selected.name
+                );
+                return;
+            }
+
+            // 4. Otherwise download and auto-open OTA QR code upon completion
+            enqueue_download(app, selected.bundle_id, selected.name, selected.id, true);
+        }
+        Action::InstallSelectedFromDownloads => {
+            let Some(idx) = app.download_list_state.selected() else {
+                return;
+            };
+            let Some(dl) = app.downloads.get_mut(idx) else {
+                return;
+            };
+
+            match dl.stage {
+                DownloadStage::Complete => {
+                    if let Some(path) = dl.output_path.clone()
+                        && path.is_file()
+                    {
+                        spawn_ota_install(app, path);
+                    } else {
+                        app.status_message = "Downloaded IPA file no longer exists on disk".into();
+                    }
+                }
+                DownloadStage::Queued
+                | DownloadStage::Purchasing
+                | DownloadStage::Downloading
+                | DownloadStage::Patching => {
+                    dl.auto_install = true;
+                    app.status_message = format!(
+                        "OTA QR code will open automatically once {} finishes",
+                        dl.app_name
+                    );
+                }
+                DownloadStage::Failed | DownloadStage::Cancelled => {
+                    app.status_message = "Select a completed download to install".into();
+                }
+            }
+        }
+        Action::StartOtaInstall(path) => {
+            spawn_ota_install(app, path);
+        }
+        Action::OtaStarted { session_id, state } => {
+            let url = state.info().landing_url.clone();
+            let name = state.info().metadata.display_name.clone();
+            app.ota_session = Some((session_id, *state));
+            app.input_mode = InputMode::OtaInstall;
+            app.status_message = format!("OTA ready for {name}: {url}");
+        }
+        Action::OtaEvent { session_id, event } => {
+            if let Some((active_id, ref mut state)) = app.ota_session
+                && active_id == session_id
+            {
+                state.apply_event(event);
+            }
+        }
+        Action::OtaError(err) => {
+            app.status_message = format!("OTA error: {err}");
+            app.input_mode =
+                InputMode::Popup(format!("Failed to start wireless OTA server:\n{err}"));
+        }
+        Action::CycleOtaInterface => {
+            if let Some((_, ref mut state)) = app.ota_session
+                && state.cycle_interface()
+            {
+                let url = state.active_landing_url();
+                let iface = state.active_interface_name().unwrap_or("lan").to_string();
+                app.status_message = format!("Switched OTA interface to [{iface}]: {url}");
+            }
+        }
+        Action::CloseOtaModal => {
+            if let Some((_, state)) = app.ota_session.take() {
+                state.server.shutdown();
+            }
+            if app.input_mode == InputMode::OtaInstall {
+                app.input_mode = InputMode::Normal;
+            }
+            app.status_message = "Closed wireless OTA server".to_string();
         }
         Action::SubmitLogin => {
             let email = app.login_email.value().to_string();
@@ -478,6 +565,10 @@ fn ui(f: &mut ratatui::Frame, app: &mut App_) {
 
     if let InputMode::Popup(ref msg) = app.input_mode {
         render_popup(f, msg);
+    } else if app.input_mode == InputMode::OtaInstall
+        && let Some((_, ref state)) = app.ota_session
+    {
+        ota::render_ota_modal(f, state);
     }
 }
 
@@ -523,6 +614,7 @@ fn render_status_bar(f: &mut ratatui::Frame, app: &App_, area: Rect) {
                 ("/", "search"),
                 ("j/k", "nav"),
                 ("d", "download"),
+                ("i", "install"),
                 ("p", "purchase"),
                 ("Tab", "next"),
             ],
@@ -530,6 +622,7 @@ fn render_status_bar(f: &mut ratatui::Frame, app: &App_, area: Rect) {
             ActiveTab::Downloads => &[
                 ("q", "quit"),
                 ("j/k", "nav"),
+                ("i", "install"),
                 ("x", "cancel"),
                 ("c", "clear"),
                 ("Tab", "next"),
@@ -544,6 +637,17 @@ fn render_status_bar(f: &mut ratatui::Frame, app: &App_, area: Rect) {
         InputMode::LoginPassword => &[("Enter", "submit"), ("Up/Down", "field"), ("Esc", "cancel")],
         InputMode::LoginAuthCode => &[("Enter", "submit"), ("Up/Down", "field"), ("Esc", "cancel")],
         InputMode::Popup(_) => &[("Esc", "close")],
+        InputMode::OtaInstall => {
+            if app
+                .ota_session
+                .as_ref()
+                .is_some_and(|(_, st)| st.can_switch_interface())
+            {
+                &[("n", "switch IP"), ("Esc/q/i", "close")]
+            } else {
+                &[("Esc/q/i", "close")]
+            }
+        }
     };
 
     let mut spans = vec![Span::styled(
@@ -679,11 +783,117 @@ async fn run_download_task(
     }
 
     std::fs::remove_file(&tmp_path).ok();
-    tx.send(Action::DownloadComplete(id)).ok();
+    tx.send(Action::DownloadComplete { id, path: dest }).ok();
     tx.send(Action::StatusMessage(format!(
-        "Download complete: {filename}"
+        "Download complete: {filename} (press i on Downloads tab to wireless install)"
     )))
     .ok();
+}
+
+fn enqueue_download(
+    app: &mut App_,
+    bundle_id: String,
+    app_name: String,
+    app_id: i64,
+    auto_install: bool,
+) {
+    if app.account.is_none() {
+        app.status_message = if auto_install {
+            "Login required to download & install".to_string()
+        } else {
+            "Login required to download".to_string()
+        };
+        return;
+    }
+
+    let cancel_token = CancellationToken::new();
+    let id = app.next_download_id;
+    app.next_download_id += 1;
+    app.downloads.push(app::DownloadTask {
+        id,
+        app_id,
+        app_name: app_name.clone(),
+        stage: DownloadStage::Queued,
+        progress: 0,
+        total: 0,
+        output_path: None,
+        auto_install,
+        error: None,
+        cancel_token: cancel_token.clone(),
+    });
+    app.download_list_state
+        .select(Some(app.downloads.len() - 1));
+    app.status_message = if auto_install {
+        format!("Downloading {app_name} — OTA QR code will open when ready")
+    } else {
+        format!("Queued {app_name} — see Downloads tab")
+    };
+
+    let client = Arc::clone(&app.client);
+    let tx = app.action_tx.clone();
+    let account = app.account.clone().unwrap();
+    let semaphore = Arc::clone(&app.download_semaphore);
+
+    tokio::spawn(async move {
+        let _permit = match semaphore.acquire().await {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+        if cancel_token.is_cancelled() {
+            tx.send(Action::DownloadCancelled(id)).ok();
+            return;
+        }
+        run_download_task(
+            client,
+            app_id,
+            bundle_id,
+            app_name,
+            account,
+            tx,
+            id,
+            cancel_token,
+        )
+        .await;
+    });
+}
+
+fn spawn_ota_install(app: &mut App_, ipa_path: PathBuf) {
+    if let Some((_, prev)) = app.ota_session.take() {
+        prev.server.shutdown();
+    }
+
+    let session_id = app.next_ota_session_id;
+    app.next_ota_session_id += 1;
+    app.status_message = format!("Starting wireless OTA server for {}...", ipa_path.display());
+
+    let ca_dir = data_dir().join("ota");
+    let tx = app.action_tx.clone();
+
+    tokio::spawn(async move {
+        let cfg = ipatool_core::ota::OtaServerConfig::new(ipa_path, ca_dir);
+        match ipatool_core::ota::OtaServer::start(cfg).await {
+            Ok((server, mut event_rx)) => match ota::OtaUiState::new(server) {
+                Ok(state) => {
+                    tx.send(Action::OtaStarted {
+                        session_id,
+                        state: Box::new(state),
+                    })
+                    .ok();
+                    while let Some(event) = event_rx.recv().await {
+                        if tx.send(Action::OtaEvent { session_id, event }).is_err() {
+                            break;
+                        }
+                    }
+                }
+                Err(e) => {
+                    tx.send(Action::OtaError(e)).ok();
+                }
+            },
+            Err(e) => {
+                tx.send(Action::OtaError(e.to_string())).ok();
+            }
+        }
+    });
 }
 
 async fn acquire_download_item(

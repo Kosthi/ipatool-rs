@@ -1,0 +1,1149 @@
+use std::convert::Infallible;
+use std::io::SeekFrom;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use futures_util::stream;
+use http::header::{
+    ACCEPT_LANGUAGE, ACCEPT_RANGES, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
+    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HOST, RANGE,
+    USER_AGENT, VARY,
+};
+use http::{Method, Request, Response, StatusCode};
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Empty, Full, StreamBody};
+use hyper::body::{Frame as BodyFrame, Incoming};
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio_rustls::TlsAcceptor;
+use tokio_util::sync::CancellationToken;
+
+use crate::error::IpaError;
+use crate::ipa::info::{IpaMetadata, inspect_ipa};
+
+use super::ca::OtaCa;
+use super::landing::{LandingPageParams, detect_landing_lang, render_landing_html};
+use super::manifest::{build_itms_services_url, build_manifest_plist};
+
+const DEFAULT_PREFERRED_PORT: u16 = 8443;
+const STREAM_CHUNK_SIZE: usize = 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OtaEvent {
+    LandingVisited {
+        user_agent: Option<String>,
+    },
+    CaDownloaded,
+    HttpsVerified,
+    ManifestRequested,
+    TransferStarted {
+        total: u64,
+    },
+    TransferProgress {
+        sent: u64,
+        total: u64,
+        bytes_per_sec: u64,
+    },
+    TransferComplete {
+        total: u64,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct OtaServerConfig {
+    pub ipa_path: PathBuf,
+    pub ca_dir: PathBuf,
+    pub host: Option<String>,
+    pub bind_ip: IpAddr,
+    pub port: Option<u16>,
+}
+
+impl OtaServerConfig {
+    pub fn new(ipa_path: PathBuf, ca_dir: PathBuf) -> Self {
+        Self {
+            ipa_path,
+            ca_dir,
+            host: None,
+            bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            port: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LanCandidate {
+    pub interface: String,
+    pub ip: IpAddr,
+}
+
+#[derive(Debug, Clone)]
+pub struct OtaSessionInfo {
+    pub ipa_path: PathBuf,
+    pub metadata: IpaMetadata,
+    pub host: String,
+    pub interface: Option<String>,
+    pub candidates: Vec<LanCandidate>,
+    pub port: u16,
+    pub token: String,
+    pub landing_url: String,
+    pub ca_cert_url: String,
+    pub manifest_url: String,
+    pub ipa_url: String,
+    pub itms_url: String,
+    pub ca_fingerprint: String,
+    pub ca_cert_path: Option<PathBuf>,
+}
+
+impl OtaSessionInfo {
+    pub fn landing_url_for_host(&self, host: &str) -> String {
+        let authority = format_authority(host, self.port);
+        format!("http://{authority}/{}", self.token)
+    }
+}
+
+#[derive(Debug)]
+pub struct OtaServer {
+    info: OtaSessionInfo,
+    cancel_token: CancellationToken,
+}
+
+impl OtaServer {
+    pub async fn start(
+        config: OtaServerConfig,
+    ) -> Result<(Self, UnboundedReceiver<OtaEvent>), IpaError> {
+        let metadata = inspect_ipa(&config.ipa_path)?;
+
+        let (host, interface, candidates, san_hosts) = match config.host {
+            Some(h) if !h.trim().is_empty() => {
+                let explicit = h.trim().to_string();
+                let cands = if let Ok(ip) = explicit.parse::<IpAddr>() {
+                    vec![LanCandidate {
+                        interface: "custom".into(),
+                        ip,
+                    }]
+                } else {
+                    Vec::new()
+                };
+                (explicit.clone(), None, cands, vec![explicit])
+            }
+            _ => {
+                let detected = detect_lan_candidates()?;
+                let primary = &detected[0];
+                let host_str = primary.ip.to_string();
+                let iface = Some(primary.interface.clone());
+                let sans: Vec<String> = detected.iter().map(|c| c.ip.to_string()).collect();
+                (host_str, iface, detected, sans)
+            }
+        };
+
+        let ca = OtaCa::load_or_create(&config.ca_dir)?;
+        let tls_config = ca.build_tls_server_config_for_hosts(&san_hosts)?;
+        let tls_acceptor = TlsAcceptor::from(tls_config);
+
+        let listener = bind_listener(config.bind_ip, config.port).await?;
+        let local_port = listener.local_addr()?.port();
+
+        let token = generate_session_token()?;
+        let default_authority = format_authority(&host, local_port);
+
+        let landing_url = format!("http://{default_authority}/{token}");
+        let ca_cert_url = format!("http://{default_authority}/{token}/ca.cer");
+        let manifest_url = format!("https://{default_authority}/{token}/manifest.plist");
+        let ipa_url = format!("https://{default_authority}/{token}/app.ipa");
+        let itms_url = build_itms_services_url(&manifest_url);
+
+        let ca_der = Bytes::from(ca.ca_der().to_vec());
+        let ca_fingerprint = ca.fingerprint_sha256().to_string();
+
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let cancel_token = CancellationToken::new();
+
+        let info = OtaSessionInfo {
+            ipa_path: config.ipa_path.clone(),
+            metadata: metadata.clone(),
+            host,
+            interface,
+            candidates,
+            port: local_port,
+            token: token.clone(),
+            landing_url,
+            ca_cert_url,
+            manifest_url,
+            ipa_url,
+            itms_url,
+            ca_fingerprint: ca_fingerprint.clone(),
+            ca_cert_path: ca.cert_path().map(PathBuf::from),
+        };
+
+        let shared = Arc::new(ServerState {
+            ipa_path: config.ipa_path,
+            metadata,
+            file_size: info.metadata.file_size,
+            default_authority,
+            local_port,
+            token,
+            ca_der,
+            ca_fingerprint,
+            event_tx,
+            tracker: Mutex::new(TransferTracker::default()),
+        });
+
+        let loop_cancel = cancel_token.clone();
+        tokio::spawn(async move {
+            run_accept_loop(listener, tls_acceptor, shared, loop_cancel).await;
+        });
+
+        Ok((Self { info, cancel_token }, event_rx))
+    }
+
+    pub fn info(&self) -> &OtaSessionInfo {
+        &self.info
+    }
+
+    pub fn shutdown(&self) {
+        self.cancel_token.cancel();
+    }
+}
+
+impl Drop for OtaServer {
+    fn drop(&mut self) {
+        self.cancel_token.cancel();
+    }
+}
+
+struct ServerState {
+    ipa_path: PathBuf,
+    metadata: IpaMetadata,
+    file_size: u64,
+    default_authority: String,
+    local_port: u16,
+    token: String,
+    ca_der: Bytes,
+    ca_fingerprint: String,
+    event_tx: UnboundedSender<OtaEvent>,
+    tracker: Mutex<TransferTracker>,
+}
+
+#[derive(Default)]
+struct TransferTracker {
+    max_offset: u64,
+    completed: bool,
+    started_at: Option<Instant>,
+    bytes_transferred_in_session: u64,
+    last_emit: Option<Instant>,
+}
+
+async fn bind_listener(bind_ip: IpAddr, port: Option<u16>) -> Result<TcpListener, IpaError> {
+    match port {
+        Some(explicit_port) => {
+            Ok(TcpListener::bind(SocketAddr::new(bind_ip, explicit_port)).await?)
+        }
+        None => match TcpListener::bind(SocketAddr::new(bind_ip, DEFAULT_PREFERRED_PORT)).await {
+            Ok(listener) => Ok(listener),
+            Err(_) => Ok(TcpListener::bind(SocketAddr::new(bind_ip, 0)).await?),
+        },
+    }
+}
+
+async fn run_accept_loop(
+    listener: TcpListener,
+    tls_acceptor: TlsAcceptor,
+    state: Arc<ServerState>,
+    cancel_token: CancellationToken,
+) {
+    loop {
+        tokio::select! {
+            _ = cancel_token.cancelled() => break,
+            accepted = listener.accept() => {
+                let Ok((stream, _peer)) = accepted else {
+                    continue;
+                };
+                let _ = stream.set_nodelay(true);
+                let acceptor = tls_acceptor.clone();
+                let state = Arc::clone(&state);
+                let conn_cancel = cancel_token.clone();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = conn_cancel.cancelled() => {}
+                        _ = handle_connection(stream, acceptor, state) => {}
+                    }
+                });
+            }
+        }
+    }
+}
+
+async fn handle_connection(
+    stream: TcpStream,
+    tls_acceptor: TlsAcceptor,
+    state: Arc<ServerState>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut first_byte = [0u8; 1];
+    let n = tokio::time::timeout(Duration::from_secs(10), stream.peek(&mut first_byte)).await??;
+    if n == 0 {
+        return Ok(());
+    }
+
+    // 0x16 is TLS Record ContentType::Handshake (ClientHello)
+    if first_byte[0] == 0x16 {
+        let tls_stream = tls_acceptor.accept(stream).await?;
+        let service = service_fn(move |req| {
+            let st = Arc::clone(&state);
+            async move { handle_http_request(req, st, true).await }
+        });
+        hyper::server::conn::http1::Builder::new()
+            .serve_connection(TokioIo::new(tls_stream), service)
+            .await?;
+    } else {
+        let service = service_fn(move |req| {
+            let st = Arc::clone(&state);
+            async move { handle_http_request(req, st, false).await }
+        });
+        hyper::server::conn::http1::Builder::new()
+            .serve_connection(TokioIo::new(stream), service)
+            .await?;
+    }
+
+    Ok(())
+}
+
+type OtaBody = BoxBody<Bytes, std::io::Error>;
+
+fn full_body(bytes: Bytes) -> OtaBody {
+    Full::new(bytes)
+        .map_err(|never: Infallible| match never {})
+        .boxed()
+}
+
+fn empty_body() -> OtaBody {
+    Empty::<Bytes>::new()
+        .map_err(|never: Infallible| match never {})
+        .boxed()
+}
+
+async fn handle_http_request(
+    req: Request<Incoming>,
+    state: Arc<ServerState>,
+    is_tls: bool,
+) -> Result<Response<OtaBody>, Infallible> {
+    let path = req.uri().path();
+    let method = req.method().clone();
+
+    let prefix = format!("/{}", state.token);
+    let Some(subpath) = path.strip_prefix(&prefix) else {
+        return Ok(not_found_response());
+    };
+
+    match (method, subpath) {
+        (Method::GET, "" | "/") => {
+            let ua = req
+                .headers()
+                .get(USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .map(String::from);
+            let _ = state
+                .event_tx
+                .send(OtaEvent::LandingVisited { user_agent: ua });
+
+            let accept_lang = req
+                .headers()
+                .get(ACCEPT_LANGUAGE)
+                .and_then(|v| v.to_str().ok());
+            let lang = detect_landing_lang(req.uri().query(), accept_lang);
+            let authority = resolve_request_authority(&req, &state);
+            let token = &state.token;
+            let https_ping_url = format!("https://{authority}/{token}/ping");
+            let manifest_url = format!("https://{authority}/{token}/manifest.plist");
+            let itms_url = build_itms_services_url(&manifest_url);
+            let ca_cert_rel_path = format!("/{token}/ca.cer");
+            let html = render_landing_html(&LandingPageParams {
+                meta: &state.metadata,
+                https_ping_url: &https_ping_url,
+                ca_cert_url: &ca_cert_rel_path,
+                itms_url: &itms_url,
+                ca_fingerprint: &state.ca_fingerprint,
+                lang,
+            });
+
+            Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "text/html; charset=utf-8")
+                .header(CACHE_CONTROL, "no-store")
+                .header(VARY, "Accept-Language")
+                .body(full_body(Bytes::from(html)))
+                .unwrap())
+        }
+        (Method::GET, "/ca.cer") => {
+            let _ = state.event_tx.send(OtaEvent::CaDownloaded);
+            Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/x-x509-ca-cert")
+                .header(
+                    CONTENT_DISPOSITION,
+                    "inline; filename=\"ipatool-ota-ca.cer\"",
+                )
+                .header(CONTENT_LENGTH, state.ca_der.len())
+                .header(CACHE_CONTROL, "no-store")
+                .body(full_body(state.ca_der.clone()))
+                .unwrap())
+        }
+        (Method::OPTIONS, "/ping") => Ok(Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .header(ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .header(ACCESS_CONTROL_ALLOW_METHODS, "GET, OPTIONS")
+            .header(CACHE_CONTROL, "no-store")
+            .body(empty_body())
+            .unwrap()),
+        (Method::GET, "/ping") => {
+            if is_tls {
+                let _ = state.event_tx.send(OtaEvent::HttpsVerified);
+            }
+            Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+                .header(ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header(CACHE_CONTROL, "no-store")
+                .body(full_body(Bytes::from_static(b"ok")))
+                .unwrap())
+        }
+        (Method::GET, "/manifest.plist") => {
+            let _ = state.event_tx.send(OtaEvent::ManifestRequested);
+            let authority = resolve_request_authority(&req, &state);
+            let ipa_url = format!("https://{authority}/{}/app.ipa", state.token);
+            let Ok(xml) = build_manifest_plist(&ipa_url, &state.metadata) else {
+                return Ok(Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .body(empty_body())
+                    .unwrap());
+            };
+            Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "text/xml; charset=utf-8")
+                .header(CONTENT_LENGTH, xml.len())
+                .header(CACHE_CONTROL, "no-store")
+                .body(full_body(Bytes::from(xml)))
+                .unwrap())
+        }
+        (Method::HEAD, "/app.ipa") => Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/octet-stream")
+            .header(ACCEPT_RANGES, "bytes")
+            .header(CONTENT_LENGTH, state.file_size)
+            .body(empty_body())
+            .unwrap()),
+        (Method::GET, "/app.ipa") => Ok(serve_ipa_stream(&req, state).await),
+        _ => Ok(not_found_response()),
+    }
+}
+
+async fn serve_ipa_stream(req: &Request<Incoming>, state: Arc<ServerState>) -> Response<OtaBody> {
+    let total = state.file_size;
+    if total == 0 {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/octet-stream")
+            .header(CONTENT_LENGTH, 0)
+            .body(empty_body())
+            .unwrap();
+    }
+
+    let range_header = req.headers().get(RANGE).and_then(|v| v.to_str().ok());
+    let (status, start, end, is_partial) =
+        match range_header.and_then(|h| parse_byte_range(h, total)) {
+            Some(RangeParse::Satisfiable(s, e)) => (StatusCode::PARTIAL_CONTENT, s, e, true),
+            Some(RangeParse::Unsatisfiable) => {
+                return Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(CONTENT_RANGE, format!("bytes */{total}"))
+                    .body(empty_body())
+                    .unwrap();
+            }
+            None => (StatusCode::OK, 0, total - 1, false),
+        };
+
+    let mut file = match tokio::fs::File::open(&state.ipa_path).await {
+        Ok(f) => f,
+        Err(_) => {
+            return Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .body(empty_body())
+                .unwrap();
+        }
+    };
+
+    if start > 0 && file.seek(SeekFrom::Start(start)).await.is_err() {
+        return Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .body(empty_body())
+            .unwrap();
+    }
+
+    let length = end - start + 1;
+
+    {
+        let mut tracker = state.tracker.lock().unwrap();
+        if tracker.completed && start == 0 {
+            *tracker = TransferTracker::default();
+        }
+        if tracker.started_at.is_none() {
+            tracker.started_at = Some(Instant::now());
+            let _ = state.event_tx.send(OtaEvent::TransferStarted { total });
+        }
+    }
+
+    let stream_state = StreamReadState {
+        file,
+        remaining: length,
+        current_offset: start,
+        server_state: state,
+    };
+
+    let byte_stream = stream::unfold(stream_state, |mut st| async move {
+        if st.remaining == 0 {
+            return None;
+        }
+        let to_read = (st.remaining as usize).min(STREAM_CHUNK_SIZE);
+        let mut buf = vec![0u8; to_read];
+        match st.file.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                st.remaining -= n as u64;
+                st.current_offset += n as u64;
+                record_chunk_progress(
+                    &st.server_state,
+                    n as u64,
+                    st.current_offset,
+                    st.remaining == 0,
+                );
+                Some((Ok(BodyFrame::data(Bytes::from(buf))), st))
+            }
+            Err(e) => Some((Err(e), st)),
+        }
+    });
+
+    let body = StreamBody::new(byte_stream).boxed();
+    let mut builder = Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, "application/octet-stream")
+        .header(ACCEPT_RANGES, "bytes")
+        .header(CONTENT_LENGTH, length);
+
+    if is_partial {
+        builder = builder.header(CONTENT_RANGE, format!("bytes {start}-{end}/{total}"));
+    }
+
+    builder.body(body).unwrap()
+}
+
+struct StreamReadState {
+    file: tokio::fs::File,
+    remaining: u64,
+    current_offset: u64,
+    server_state: Arc<ServerState>,
+}
+
+fn record_chunk_progress(
+    state: &ServerState,
+    chunk_len: u64,
+    new_offset: u64,
+    stream_finished: bool,
+) {
+    let mut tracker = state.tracker.lock().unwrap();
+    tracker.bytes_transferred_in_session = tracker
+        .bytes_transferred_in_session
+        .saturating_add(chunk_len);
+    if new_offset > tracker.max_offset {
+        tracker.max_offset = new_offset;
+    }
+
+    let now = Instant::now();
+    let elapsed = tracker
+        .started_at
+        .map(|s| now.duration_since(s).as_secs_f64())
+        .unwrap_or(0.0);
+    let bytes_per_sec = if elapsed >= 0.05 {
+        (tracker.bytes_transferred_in_session as f64 / elapsed) as u64
+    } else {
+        0
+    };
+
+    let should_emit_progress = stream_finished
+        || tracker
+            .last_emit
+            .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(80));
+
+    if should_emit_progress {
+        tracker.last_emit = Some(now);
+        let _ = state.event_tx.send(OtaEvent::TransferProgress {
+            sent: tracker.max_offset.min(state.file_size),
+            total: state.file_size,
+            bytes_per_sec,
+        });
+    }
+
+    if !tracker.completed && tracker.max_offset >= state.file_size {
+        tracker.completed = true;
+        let _ = state.event_tx.send(OtaEvent::TransferComplete {
+            total: state.file_size,
+        });
+    }
+}
+
+enum RangeParse {
+    Satisfiable(u64, u64),
+    Unsatisfiable,
+}
+
+fn parse_byte_range(header: &str, total: u64) -> Option<RangeParse> {
+    let spec = header.trim().strip_prefix("bytes=")?;
+    // Per RFC 9110, fall back to 200 OK if multiple ranges are requested
+    if spec.contains(',') {
+        return None;
+    }
+    let (start_str, end_str) = spec.split_once('-')?;
+    let start_str = start_str.trim();
+    let end_str = end_str.trim();
+
+    if start_str.is_empty() {
+        // Suffix byte-range-spec: bytes=-500
+        let suffix_len: u64 = end_str.parse().ok()?;
+        if suffix_len == 0 || total == 0 {
+            return Some(RangeParse::Unsatisfiable);
+        }
+        let start = total.saturating_sub(suffix_len);
+        Some(RangeParse::Satisfiable(start, total - 1))
+    } else {
+        let start: u64 = start_str.parse().ok()?;
+        if start >= total {
+            return Some(RangeParse::Unsatisfiable);
+        }
+        let end = if end_str.is_empty() {
+            total - 1
+        } else {
+            let parsed_end: u64 = end_str.parse().ok()?;
+            if parsed_end < start {
+                return None;
+            }
+            parsed_end.min(total - 1)
+        };
+        Some(RangeParse::Satisfiable(start, end))
+    }
+}
+
+fn not_found_response() -> Response<OtaBody> {
+    Response::builder()
+        .status(StatusCode::NOT_FOUND)
+        .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(full_body(Bytes::from_static(b"not found")))
+        .unwrap()
+}
+
+fn resolve_request_authority(req: &Request<Incoming>, state: &ServerState) -> String {
+    let Some(raw_host) = req.headers().get(HOST).and_then(|v| v.to_str().ok()) else {
+        return state.default_authority.clone();
+    };
+    let trimmed = raw_host.trim();
+    if trimmed.is_empty()
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-' | '[' | ']'))
+    {
+        return state.default_authority.clone();
+    }
+    // Ensure port is attached if client sent bare Host without :port
+    if trimmed.starts_with('[') {
+        if trimmed.contains("]:") {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}:{}", state.local_port)
+        }
+    } else if trimmed.contains(':') {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}:{}", state.local_port)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RawIpv4Iface {
+    name: String,
+    ip: Ipv4Addr,
+    netmask: Ipv4Addr,
+    has_broadcast: bool,
+}
+
+pub fn detect_lan_ip() -> Result<IpAddr, IpaError> {
+    let candidates = detect_lan_candidates()?;
+    Ok(candidates[0].ip)
+}
+
+pub fn detect_lan_candidates() -> Result<Vec<LanCandidate>, IpaError> {
+    if let Ok(ifaces) = if_addrs::get_if_addrs() {
+        let raw: Vec<RawIpv4Iface> = ifaces
+            .into_iter()
+            .filter_map(|iface| match iface.addr {
+                if_addrs::IfAddr::V4(v4) => Some(RawIpv4Iface {
+                    name: iface.name,
+                    ip: v4.ip,
+                    netmask: v4.netmask,
+                    has_broadcast: v4.broadcast.is_some(),
+                }),
+                if_addrs::IfAddr::V6(_) => None,
+            })
+            .collect();
+
+        let ranked = rank_ipv4_interfaces(&raw);
+        if !ranked.is_empty() {
+            return Ok(ranked);
+        }
+    }
+
+    // Fallback to UDP routing probe only if interface enumeration returned nothing,
+    // still filtering out proxy Fake-IP / benchmark ranges.
+    let probes = [
+        "192.168.1.1:80",
+        "192.168.0.1:80",
+        "10.0.0.1:80",
+        "172.16.0.1:80",
+        "8.8.8.8:80",
+    ];
+
+    for target in probes {
+        if let Ok(socket) = UdpSocket::bind("0.0.0.0:0")
+            && socket.connect(target).is_ok()
+            && let Ok(local_addr) = socket.local_addr()
+        {
+            let ip = local_addr.ip();
+            if is_usable_lan_ip(ip) {
+                return Ok(vec![LanCandidate {
+                    interface: "auto".into(),
+                    ip,
+                }]);
+            }
+        }
+    }
+
+    Err(IpaError::Other(
+        "could not auto-detect physical LAN IP address; pass --host <YOUR_LAN_IP> explicitly"
+            .into(),
+    ))
+}
+
+fn is_usable_lan_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => !is_excluded_ipv4(v4),
+        IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unspecified(),
+    }
+}
+
+fn is_excluded_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        // RFC 2544 benchmark block (198.18.0.0/15): used as Fake-IP / TUN gateway by
+        // Surge, Clash, Mihomo, Sing-box, Shadowrocket, Quantumult X, Loon, Stash
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+        // TEST-NET blocks (RFC 5737)
+        || (o[0] == 192 && o[1] == 0 && o[2] == 2)
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+}
+
+fn is_cgnat_or_tailscale(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    // 100.64.0.0/10 (RFC 6598, used by Tailscale)
+    o[0] == 100 && (64..=127).contains(&o[1])
+}
+
+fn rank_ipv4_interfaces(ifaces: &[RawIpv4Iface]) -> Vec<LanCandidate> {
+    let mut scored: Vec<(i32, LanCandidate, bool)> = Vec::new();
+
+    for iface in ifaces {
+        if is_excluded_ipv4(iface.ip) {
+            continue;
+        }
+        let lower = iface.name.to_ascii_lowercase();
+        // Hard-exclude macOS internal Apple Wireless Direct / Continuity / tunnel pseudo-devices
+        if lower.starts_with("awdl")
+            || lower.starts_with("llw")
+            || lower.starts_with("anpi")
+            || lower.starts_with("gif")
+            || lower.starts_with("stf")
+            || lower == "ap1"
+            || lower.starts_with("lo")
+        {
+            continue;
+        }
+
+        let score = score_ipv4_interface(&lower, iface.ip, iface.netmask, iface.has_broadcast);
+        let is_tailscale = is_cgnat_or_tailscale(iface.ip);
+        scored.push((
+            score,
+            LanCandidate {
+                interface: iface.name.clone(),
+                ip: IpAddr::V4(iface.ip),
+            },
+            is_tailscale,
+        ));
+    }
+
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.interface.cmp(&b.1.interface))
+            .then_with(|| a.1.ip.to_string().cmp(&b.1.ip.to_string()))
+    });
+
+    let has_positive_physical = scored.iter().any(|(score, _, _)| *score > 0);
+    let mut out: Vec<LanCandidate> = Vec::new();
+
+    for (score, cand, is_tailscale) in scored {
+        // When a real physical LAN interface exists, hide negative-score virtual/TUN/Docker
+        // adapters except optional Tailscale/CGNAT addresses (useful via `n` switcher).
+        if has_positive_physical && score <= 0 && !is_tailscale {
+            continue;
+        }
+        if !out.iter().any(|existing| existing.ip == cand.ip) {
+            out.push(cand);
+        }
+    }
+
+    out
+}
+
+fn score_ipv4_interface(
+    lower_name: &str,
+    ip: Ipv4Addr,
+    netmask: Ipv4Addr,
+    has_broadcast: bool,
+) -> i32 {
+    let mut score = 0i32;
+
+    let virtual_prefixes = [
+        "utun",
+        "tun",
+        "tap",
+        "wintun",
+        "ppp",
+        "wg",
+        "wireguard",
+        "clash",
+        "mihomo",
+        "surge",
+        "sing",
+        "meta",
+        "vpn",
+        "docker",
+        "veth",
+        "br-",
+        "virbr",
+        "vmnet",
+        "vbox",
+        "wsl",
+        "vethernet",
+        "hyper-v",
+        "bridge",
+    ];
+    if virtual_prefixes
+        .iter()
+        .any(|p| lower_name.starts_with(p) || lower_name.contains(p))
+    {
+        score -= 500;
+    }
+
+    if matches!(lower_name, "en0" | "eth0" | "wlan0" | "wi-fi" | "wifi") {
+        score += 120;
+    } else if lower_name.starts_with("en")
+        || lower_name.starts_with("eth")
+        || lower_name.starts_with("wl")
+        || lower_name.contains("ethernet")
+    {
+        score += 90;
+    }
+
+    if has_broadcast {
+        score += 60;
+    }
+
+    let prefix_len = u32::from(netmask).leading_ones();
+    if (16..=27).contains(&prefix_len) {
+        score += 40;
+    } else if prefix_len >= 30 {
+        // /30, /31, /32 are point-to-point tunnel masks
+        score -= 120;
+    }
+
+    let o = ip.octets();
+    if o[0] == 192 && o[1] == 168 {
+        score += 35;
+    } else if o[0] == 10 {
+        score += 30;
+    } else if o[0] == 172 && (16..=31).contains(&o[1]) {
+        score += 25;
+    } else if is_cgnat_or_tailscale(ip) {
+        score -= 40;
+    }
+
+    score
+}
+
+fn generate_session_token() -> Result<String, IpaError> {
+    const ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
+    let mut random = [0u8; 6];
+    getrandom::fill(&mut random)
+        .map_err(|e| IpaError::Other(format!("failed to generate random token: {e}")))?;
+    Ok(random
+        .iter()
+        .map(|&b| ALPHABET[(b as usize) % ALPHABET.len()] as char)
+        .collect())
+}
+
+fn format_authority(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use super::*;
+
+    fn create_sample_ipa(path: &std::path::Path, payload_size: usize) -> Vec<u8> {
+        let file = std::fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+
+        let mut info = plist::Dictionary::new();
+        info.insert(
+            "CFBundleIdentifier".into(),
+            plist::Value::String("com.example.otatest".into()),
+        );
+        info.insert(
+            "CFBundleShortVersionString".into(),
+            plist::Value::String("3.1.0".into()),
+        );
+        info.insert(
+            "CFBundleDisplayName".into(),
+            plist::Value::String("OTA Test App".into()),
+        );
+
+        let mut info_bytes = Vec::new();
+        plist::to_writer_binary(&mut info_bytes, &info).unwrap();
+
+        zip.start_file("Payload/OtaTest.app/Info.plist", opts)
+            .unwrap();
+        zip.write_all(&info_bytes).unwrap();
+
+        zip.start_file("Payload/OtaTest.app/OtaTest", opts).unwrap();
+        let binary_data: Vec<u8> = (0..payload_size).map(|i| (i % 251) as u8).collect();
+        zip.write_all(&binary_data).unwrap();
+        zip.finish().unwrap();
+
+        std::fs::read(path).unwrap()
+    }
+
+    #[tokio::test]
+    async fn serves_http_landing_ca_and_https_manifest_and_ranged_ipa_on_single_port() {
+        let base_dir =
+            std::env::temp_dir().join(format!("ipatool_ota_srv_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base_dir);
+        std::fs::create_dir_all(&base_dir).unwrap();
+
+        let ipa_path = base_dir.join("test.ipa");
+        let expected_ipa_bytes = create_sample_ipa(&ipa_path, 150 * 1024);
+
+        let mut cfg = OtaServerConfig::new(ipa_path.clone(), base_dir.join("ca"));
+        cfg.host = Some("127.0.0.1".into());
+        cfg.bind_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        cfg.port = Some(0);
+
+        let (server, mut rx) = OtaServer::start(cfg).await.unwrap();
+        let info = server.info().clone();
+
+        // 1. Plain HTTP client fetches landing page (default English + Accept-Language Chinese) and Root CA DER
+        let plain_client = reqwest::Client::new();
+        let landing_resp = plain_client.get(&info.landing_url).send().await.unwrap();
+        assert_eq!(landing_resp.status(), reqwest::StatusCode::OK);
+        let html = landing_resp.text().await.unwrap();
+        assert!(html.contains("OTA Test App"));
+        assert!(html.contains("com.example.otatest"));
+        assert!(html.contains(r#"<html lang="en" data-lang="en">"#));
+
+        let zh_landing = plain_client
+            .get(&info.landing_url)
+            .header("Accept-Language", "zh-CN,zh-Hans;q=0.9,en;q=0.8")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(zh_landing.contains(r#"<html lang="zh-CN" data-lang="zh">"#));
+
+        let ca_resp = plain_client.get(&info.ca_cert_url).send().await.unwrap();
+        assert_eq!(ca_resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            ca_resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("application/x-x509-ca-cert")
+        );
+        let ca_der = ca_resp.bytes().await.unwrap();
+
+        // Wrong token must 404
+        let bad_resp = plain_client
+            .get(format!("http://127.0.0.1:{}/wrongtoken", info.port))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), reqwest::StatusCode::NOT_FOUND);
+
+        // 2. Build an HTTPS client trusting ONLY the downloaded CA certificate (simulating iOS!)
+        let root_cert = reqwest::Certificate::from_der(&ca_der).unwrap();
+        let tls_client = reqwest::Client::builder()
+            .add_root_certificate(root_cert)
+            .build()
+            .unwrap();
+
+        // HTTPS ping on the EXACT SAME PORT
+        let ping_url = format!("https://127.0.0.1:{}/{}/ping", info.port, info.token);
+        let ping_resp = tls_client.get(&ping_url).send().await.unwrap();
+        assert_eq!(ping_resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(ping_resp.text().await.unwrap(), "ok");
+
+        // HTTPS manifest.plist
+        let manifest_resp = tls_client.get(&info.manifest_url).send().await.unwrap();
+        assert_eq!(manifest_resp.status(), reqwest::StatusCode::OK);
+        let manifest_bytes = manifest_resp.bytes().await.unwrap();
+        let manifest_dict: plist::Dictionary = plist::from_bytes(&manifest_bytes).unwrap();
+        assert!(manifest_dict.contains_key("items"));
+
+        // HTTPS HEAD /app.ipa
+        let head_resp = tls_client.head(&info.ipa_url).send().await.unwrap();
+        assert_eq!(head_resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            head_resp
+                .headers()
+                .get("accept-ranges")
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes")
+        );
+
+        // HTTPS Partial Range GET /app.ipa (first 100 bytes)
+        let part_resp = tls_client
+            .get(&info.ipa_url)
+            .header("Range", "bytes=0-99")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(part_resp.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+        let part_bytes = part_resp.bytes().await.unwrap();
+        assert_eq!(&part_bytes[..], &expected_ipa_bytes[..100]);
+
+        // HTTPS Remaining Range GET /app.ipa (100..end)
+        let rest_resp = tls_client
+            .get(&info.ipa_url)
+            .header("Range", "bytes=100-")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rest_resp.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+        let rest_bytes = rest_resp.bytes().await.unwrap();
+        assert_eq!(&rest_bytes[..], &expected_ipa_bytes[100..]);
+
+        // Verify all lifecycle events arrived
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, OtaEvent::LandingVisited { .. }))
+        );
+        assert!(events.contains(&OtaEvent::CaDownloaded));
+        assert!(events.contains(&OtaEvent::HttpsVerified));
+        assert!(events.contains(&OtaEvent::ManifestRequested));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, OtaEvent::TransferProgress { .. }))
+        );
+        assert!(events.contains(&OtaEvent::TransferComplete {
+            total: expected_ipa_bytes.len() as u64,
+        }));
+
+        server.shutdown();
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn filters_proxy_tun_fake_ip_and_prefers_physical_wifi_lan() {
+        let ifaces = vec![
+            RawIpv4Iface {
+                name: "lo0".into(),
+                ip: Ipv4Addr::new(127, 0, 0, 1),
+                netmask: Ipv4Addr::new(255, 0, 0, 0),
+                has_broadcast: false,
+            },
+            RawIpv4Iface {
+                name: "utun6".into(),
+                // Surge / Clash / Sing-box TUN Fake-IP gateway
+                ip: Ipv4Addr::new(198, 18, 0, 1),
+                netmask: Ipv4Addr::new(255, 255, 255, 252),
+                has_broadcast: false,
+            },
+            RawIpv4Iface {
+                name: "utun7".into(),
+                // Sing-box / Mihomo RFC1918 point-to-point TUN
+                ip: Ipv4Addr::new(172, 19, 0, 1),
+                netmask: Ipv4Addr::new(255, 255, 255, 252),
+                has_broadcast: false,
+            },
+            RawIpv4Iface {
+                name: "utun8".into(),
+                // Tailscale CGNAT
+                ip: Ipv4Addr::new(100, 81, 157, 17),
+                netmask: Ipv4Addr::new(255, 255, 255, 255),
+                has_broadcast: false,
+            },
+            RawIpv4Iface {
+                name: "en0".into(),
+                // Physical Wi-Fi LAN
+                ip: Ipv4Addr::new(192, 168, 0, 113),
+                netmask: Ipv4Addr::new(255, 255, 255, 0),
+                has_broadcast: true,
+            },
+        ];
+
+        let ranked = rank_ipv4_interfaces(&ifaces);
+        assert_eq!(
+            ranked,
+            vec![
+                LanCandidate {
+                    interface: "en0".into(),
+                    ip: IpAddr::V4(Ipv4Addr::new(192, 168, 0, 113)),
+                },
+                LanCandidate {
+                    interface: "utun8".into(),
+                    ip: IpAddr::V4(Ipv4Addr::new(100, 81, 157, 17)),
+                },
+            ]
+        );
+    }
+}

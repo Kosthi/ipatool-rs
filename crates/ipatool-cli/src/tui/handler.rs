@@ -9,6 +9,11 @@ pub fn handle_key(app: &mut App_, key: KeyEvent) {
         return;
     }
 
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        app.action_tx.send(Action::Quit).ok();
+        return;
+    }
+
     if let InputMode::Popup(_) = &app.input_mode {
         match key.code {
             KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {
@@ -19,8 +24,16 @@ pub fn handle_key(app: &mut App_, key: KeyEvent) {
         return;
     }
 
-    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-        app.action_tx.send(Action::Quit).ok();
+    if app.input_mode == InputMode::OtaInstall {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('i') => {
+                app.action_tx.send(Action::CloseOtaModal).ok();
+            }
+            KeyCode::Char('n') => {
+                app.action_tx.send(Action::CycleOtaInterface).ok();
+            }
+            _ => {}
+        }
         return;
     }
 
@@ -30,7 +43,7 @@ pub fn handle_key(app: &mut App_, key: KeyEvent) {
         InputMode::LoginPassword => handle_login_password(app, key),
         InputMode::LoginAuthCode => handle_login_auth_code(app, key),
         InputMode::Normal => handle_normal(app, key),
-        InputMode::Popup(_) => unreachable!(),
+        InputMode::Popup(_) | InputMode::OtaInstall => unreachable!(),
     }
 }
 
@@ -124,8 +137,14 @@ fn handle_search_normal(app: &mut App_, key: KeyEvent) {
                         bundle_id: selected.bundle_id.clone(),
                         app_name: selected.name.clone(),
                         app_id: selected.id,
+                        auto_install: false,
                     })
                     .ok();
+            }
+        }
+        KeyCode::Char('i') => {
+            if app.selected_app().is_some() {
+                app.action_tx.send(Action::InstallSelectedFromSearch).ok();
             }
         }
         KeyCode::Char('p') => {
@@ -162,6 +181,13 @@ fn handle_downloads_normal(app: &mut App_, key: KeyEvent) {
                 }
             });
             app.download_list_state.select(Some(i));
+        }
+        KeyCode::Char('i') => {
+            if app.download_list_state.selected().is_some() {
+                app.action_tx
+                    .send(Action::InstallSelectedFromDownloads)
+                    .ok();
+            }
         }
         KeyCode::Char('x') => {
             if let Some(idx) = app.download_list_state.selected()
@@ -324,6 +350,8 @@ mod tests {
             login_auth_code: Input::default(),
             login_error: None,
             client: Arc::new(Mutex::new(client)),
+            ota_session: None,
+            next_ota_session_id: 0,
             status_message: String::new(),
         };
 
@@ -390,5 +418,29 @@ mod tests {
 
         handle_key(&mut app, key(KeyCode::Up, KeyEventKind::Press));
         assert_eq!(app.input_mode, InputMode::LoginEmail);
+    }
+
+    #[test]
+    fn i_key_triggers_ota_install_and_closes_ota_modal() {
+        let (mut app, mut action_rx) = test_app_with_rx();
+        app.search_results.push(ipatool_core::model::App {
+            id: 42,
+            bundle_id: "com.example.demo".into(),
+            name: "Demo".into(),
+            version: Some("1.0".into()),
+            price: 0.0,
+            extra: std::collections::HashMap::new(),
+        });
+        app.search_table_state.select(Some(0));
+
+        handle_key(&mut app, key(KeyCode::Char('i'), KeyEventKind::Press));
+        assert!(matches!(
+            action_rx.try_recv(),
+            Ok(Action::InstallSelectedFromSearch)
+        ));
+
+        app.input_mode = InputMode::OtaInstall;
+        handle_key(&mut app, key(KeyCode::Char('i'), KeyEventKind::Press));
+        assert!(matches!(action_rx.try_recv(), Ok(Action::CloseOtaModal)));
     }
 }

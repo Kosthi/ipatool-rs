@@ -88,6 +88,7 @@ While upstream Go [ipatool](https://github.com/majd/ipatool) has also been updat
 | **IPA patching I/O** | Rewrites archive entries | ✅ Zero-recompression `raw_copy_file` stream copy |
 | **Apple ID auth, 2FA & `X-Apple-AMD`** | ✅ Supported | ✅ Supported (with auto re-auth on expired token) |
 | **Historical versions & Range resume** | ✅ Supported | ✅ Supported (`version list`, `--version-id`, Range resume) |
+| **Wireless LAN QR OTA install** | ❌ Not available | ✅ Built-in single-port HTTP/HTTPS `itms-services://` server + terminal QR code (`ipatool install` / TUI `i`) |
 | **Credential storage** | Native OS keychain | ✅ Native OS keychain (macOS / Linux / Windows) |
 | **Reusable core library** | Go internal/pkg modules | ✅ Standalone async `ipatool-core` crate (`tokio` + `rustls`) |
 | **Scope** | Multi-platform packages (incl. macOS `.pkg`) + MCP | Focused, lightweight iOS `.ipa` TUI & CLI |
@@ -99,6 +100,7 @@ While upstream Go [ipatool](https://github.com/majd/ipatool) has also been updat
 - **Multi-storefront search**: Query App Store catalogs across any country code (`--country US`, `JP`, `CN`, etc.).
 - **Zero-recompression IPA patching**: Injects purchase metadata (`iTunesMetadata.plist`) and SINF authorization data by copying compressed ZIP streams directly without re-deflating the app payload.
 - **Resilient downloads & sessions**: Streams large IPA files with HTTP Range resume in CLI mode and automatic token refresh when stored credentials expire.
+- **Wireless LAN QR OTA install**: Spin up a local single-port HTTP/HTTPS `itms-services://` server and render a scannable QR code directly in `ratatui` (press `i` on a finished download) or via `ipatool install <app.ipa>` to install IPAs onto an iPhone/iPad over Wi-Fi without cables.
 - **Script-friendly CLI**: Structured `--format json` output and `--non-interactive` mode for headless environments.
 
 ## Installation
@@ -190,7 +192,8 @@ Built with [ratatui](https://ratatui.rs/) and [crossterm](https://github.com/cro
 | | `Enter` | Run search |
 | | `d` | Download selected app |
 | | `p` | Purchase (obtain free license for) selected app |
-| **Downloads tab** | `x` | Cancel selected download |
+| **Downloads tab** | `i` | Open wireless LAN QR code OTA installer for finished download (`n` switches network interface) |
+| | `x` | Cancel selected download |
 | | `c` | Clear finished downloads |
 | **Account tab** | `l` | Log in |
 | | `r` | Revoke stored credentials |
@@ -254,6 +257,21 @@ ipatool version meta -b com.tencent.xin --version-id 865432100
 ipatool download -b com.tencent.xin --version-id 865432100
 ```
 
+#### 5. Wireless LAN QR Code Install (OTA)
+
+Install any patched `.ipa` directly onto an iPhone or iPad on the same Wi-Fi network — no USB cable or third-party sideloader required (the target device's App Store must be signed in with the Apple ID that downloaded the IPA):
+
+```bash
+# Start local OTA server and render QR code in terminal
+ipatool install ./com.example.app_865432100_1.2.3.ipa
+
+# Auto-exit after the first completed transfer, or override advertised LAN IP / port
+ipatool install ./app.ipa --once
+ipatool install ./app.ipa --host 192.168.1.50 --port 8443
+```
+
+Scan the terminal QR code with the iPhone Camera app. On first use, the bilingual (English/Chinese) mobile guide walks through trusting a persistent local Root CA (`~/.ipatool/ota/`); subsequent scans trigger the iOS install prompt immediately.
+
 #### Global Flags
 
 ```text
@@ -276,6 +294,7 @@ ipatool download -b com.tencent.xin --version-id 865432100
 | Download latest IPA | `ipatool download -b <bundle_id> --purchase` | `ipatool download -b <bundle_id> --purchase` |
 | List older versions | `ipatool list-versions -b <bundle_id>` | `ipatool version list -b <bundle_id>` |
 | Version metadata | `ipatool get-version-metadata ...` | `ipatool version meta -b <bundle_id> --version-id <id>` |
+| Wireless QR OTA install | *Not available* | `ipatool install <file.ipa>` (or `i` in TUI) |
 | Interactive TUI | *Not available* | `ipatool` |
 
 ## How It Works
@@ -308,7 +327,8 @@ ipatool-rs/
     |       |-- api/            # Apple Store API endpoints
     |       |-- client/         # HTTP client, plist parser, cookie jar
     |       |-- model/          # Account, App, Platform, StoreFront types
-    |       |-- ipa/            # IPA patching & HTTP range ZIP reader
+    |       |-- ipa/            # IPA metadata inspection, patching & HTTP range ZIP reader
+    |       |-- ota/            # Single-port HTTP+HTTPS OTA server, local CA & mobile guide
     |       |-- sap/            # SAP signing runtime, Mach-O loader & Unicorn engine
     |       |-- error.rs        # Structured error hierarchy
     |       |-- credential.rs   # Native OS keychain storage
