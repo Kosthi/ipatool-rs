@@ -1,3 +1,4 @@
+use ipatool_core::credential::StoreLocation;
 use ipatool_core::model::{Account, App};
 
 use super::app::{ActiveTab, DownloadStage};
@@ -36,7 +37,10 @@ pub enum Action {
     ClearFinishedDownloads,
 
     SubmitLogin,
-    LoginSuccess(Account),
+    LoginSuccess {
+        account: Account,
+        location: StoreLocation,
+    },
     LoginError(String),
     Logout,
     AccountRefreshed(Account),

@@ -150,8 +150,8 @@ pub enum IpaError {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Zip(#[from] zip::result::ZipError),
-    #[error(transparent)]
-    Keyring(#[from] keyring::Error),
+    #[error("credential store error: {0}")]
+    Credential(String),
     #[error("app not found: {0}")]
     AppNotFound(String),
     #[error("no MAC address available")]

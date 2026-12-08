@@ -24,6 +24,7 @@ use tokio::sync::Mutex;
 use tokio::sync::mpsc;
 
 use ipatool_core::client::AppleClient;
+use ipatool_core::credential::StoreLocation;
 
 use tokio_util::sync::CancellationToken;
 
@@ -331,16 +332,19 @@ async fn process_action(app: &mut App_, action: Action) {
                 match account {
                     Ok(mut account) => {
                         account.password = Some(password);
-                        if let Err(e) = ipatool_core::credential::store_account(&account) {
-                            tx.send(Action::LoginError(format!("save failed: {e}")))
-                                .ok();
-                            return;
-                        }
+                        let location = match ipatool_core::credential::store_account(&account) {
+                            Ok(location) => location,
+                            Err(e) => {
+                                tx.send(Action::LoginError(format!("save failed: {e}")))
+                                    .ok();
+                                return;
+                            }
+                        };
                         {
                             let mut c = client.lock().await;
                             c.set_account(account.clone());
                         }
-                        tx.send(Action::LoginSuccess(account)).ok();
+                        tx.send(Action::LoginSuccess { account, location }).ok();
                     }
                     Err(e)
                         if matches!(
@@ -358,7 +362,7 @@ async fn process_action(app: &mut App_, action: Action) {
                 }
             });
         }
-        Action::LoginSuccess(account) => {
+        Action::LoginSuccess { account, location } => {
             if let Some(country) =
                 ipatool_core::model::storefront::country_code_from_store_front(&account.store_front)
             {
@@ -367,7 +371,12 @@ async fn process_action(app: &mut App_, action: Action) {
             app.account = Some(account);
             app.login_password.clear();
             app.login_auth_code = tui_input::Input::default();
-            app.status_message = "Logged in successfully".to_string();
+            app.status_message = match location {
+                StoreLocation::Native => "Logged in successfully".to_string(),
+                StoreLocation::File(path) => {
+                    format!("Logged in (saved in plain text to {})", path.display())
+                }
+            };
         }
         Action::LoginError(err) => {
             if app.login_auth_code.value().trim().is_empty() {

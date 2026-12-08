@@ -326,7 +326,8 @@ ipatool-rs/
 <details>
 <summary><strong>Is my Apple ID password stored on disk?</strong></summary>
 <br>
-No. After a successful login, <code>ipatool-rs</code> stores a session <code>password_token</code> issued by Apple plus non-sensitive account metadata inside your OS keychain (macOS Keychain, Linux <code>libsecret</code>, or Windows Credential Manager) — never in a plain-text file. If you log in interactively, your password is never persisted; the keychain entry only stores a password when you explicitly pass <code>--password</code> on the CLI for unattended script re-authentication.
+Only when the OS keychain is unavailable. After a successful login, <code>ipatool-rs</code> saves the session <code>password_token</code> issued by Apple, your account metadata, and your password in the OS keychain (macOS Keychain, Linux Secret Service / <code>libsecret</code>, or Windows Credential Manager). The password is kept so an expired session can be renewed automatically, which unattended downloads rely on.<br><br>
+If the keychain is unavailable or fails (for example, a headless Linux server without Secret Service, a locked keyring over SSH, or a Windows SSH session), <code>ipatool-rs</code> saves the same data, password included, in plain text to <code>~/.ipatool/credentials.json</code>, created with mode <code>0600</code> so only your user can read it; <code>ipatool auth login</code> tells you when this happens. Set <code>IPATOOL_CREDENTIAL_STORE=file</code> to always use the file. <code>ipatool auth revoke</code> deletes it.
 </details>
 
 <details>

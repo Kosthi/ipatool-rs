@@ -326,7 +326,8 @@ ipatool-rs/
 <details>
 <summary><strong>我的 Apple ID 密码会被明文保存在硬盘上吗？</strong></summary>
 <br>
-不会。登录成功后，<code>ipatool-rs</code> 只会将 Apple 签发的会话令牌（<code>password_token</code>）及非敏感账号信息存入操作系统原生钥匙串（macOS 钥匙串、Linux <code>libsecret</code> 或 Windows 凭据管理器），绝不写入明文文件。如果你通过交互式提示输入密码，明文密码完全不会落盘；仅当你在命令行显式传入 <code>--password</code> 时，钥匙串条目中才会保存密码以便无人值守脚本在会话过期时自动重登。
+仅在系统钥匙串不可用时才会。登录成功后，<code>ipatool-rs</code> 会把 Apple 签发的会话令牌（<code>password_token</code>）、账号信息和你的密码存入操作系统钥匙串（macOS 钥匙串、Linux Secret Service / <code>libsecret</code> 或 Windows 凭据管理器）。保存密码是为了在会话过期时自动重新登录，无人值守下载依赖这一点。<br><br>
+如果钥匙串不可用或操作失败（例如没有 Secret Service 的无图形界面 Linux 服务器、通过 SSH 访问已锁定的钥匙环，或 Windows 的 SSH 会话），<code>ipatool-rs</code> 会把同样的数据（包括密码）以明文存到 <code>~/.ipatool/credentials.json</code>，文件权限为 <code>0600</code>，只有你的用户可以读取；发生这种情况时 <code>ipatool auth login</code> 会提示。设置 <code>IPATOOL_CREDENTIAL_STORE=file</code> 可始终使用该文件，<code>ipatool auth revoke</code> 会删除它。
 </details>
 
 <details>
