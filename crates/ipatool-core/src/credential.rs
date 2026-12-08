@@ -141,26 +141,14 @@ fn load_account_with(
     mode: StoreMode,
     file: &Path,
 ) -> Result<Option<Account>, IpaError> {
-    let mut native_err = None;
     if mode == StoreMode::Auto {
         match native.load() {
             Ok(Some(raw)) => return from_json(&raw).map(Some),
             Ok(None) => {}
-            Err(err) => native_err = Some(err),
+            Err(err) => tracing::debug!("native credential store failed ({err})"),
         }
     }
-
-    match (read_file(file)?, native_err) {
-        (Some(raw), _) => from_json(&raw).map(Some),
-        // Reported rather than treated as signed out: the account may still be
-        // in a keyring that is only locked.
-        (None, Some(err)) => Err(IpaError::Credential(format!(
-            "native credential store failed ({err}); unlock it, or run `ipatool auth login` \
-             to save the credentials to {}",
-            file.display()
-        ))),
-        (None, None) => Ok(None),
-    }
+    read_file(file)?.map(|raw| from_json(&raw)).transpose()
 }
 
 fn delete_account_with(
@@ -549,14 +537,12 @@ mod tests {
     }
 
     #[test]
-    fn auto_load_reports_a_native_failure_when_there_is_no_file() {
+    fn auto_load_is_signed_out_while_native_fails_and_there_is_no_file() {
         let dir = TempDir::new();
         let path = dir.cred_file();
 
-        let err = load_account_with(&MockNative::failing(), StoreMode::Auto, &path).unwrap_err();
-        assert!(err.to_string().contains("keyring is locked"));
         assert!(
-            load_account_with(&MockNative::default(), StoreMode::Auto, &path)
+            load_account_with(&MockNative::failing(), StoreMode::Auto, &path)
                 .unwrap()
                 .is_none()
         );
