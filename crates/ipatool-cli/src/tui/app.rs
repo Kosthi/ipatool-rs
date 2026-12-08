@@ -115,11 +115,7 @@ pub struct App_ {
 
 impl App_ {
     pub fn new(client: AppleClient, action_tx: UnboundedSender<Action>) -> Self {
-        let (account, login_error) = match ipatool_core::credential::load_account() {
-            Ok(account) => (account, None),
-            Err(err) => (None, Some(format!("Failed to load credentials: {err}"))),
-        };
-        let status_message = login_error.clone().unwrap_or_default();
+        let account = ipatool_core::credential::load_account().ok().flatten();
 
         let search_country = account
             .as_ref()
@@ -158,11 +154,11 @@ impl App_ {
             login_email: Input::default(),
             login_password: String::new(),
             login_auth_code: Input::default(),
-            login_error,
+            login_error: None,
 
             client,
 
-            status_message,
+            status_message: String::new(),
         }
     }
 
