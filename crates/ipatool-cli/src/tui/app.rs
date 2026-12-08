@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use ratatui::widgets::{ListState, TableState};
 use tokio::sync::mpsc::UnboundedSender;
@@ -103,6 +104,8 @@ pub struct App_ {
     pub next_download_id: usize,
 
     pub account: Option<Account>,
+    pub auth_generation: Arc<AtomicU64>,
+    pub auth_store_lock: Arc<Mutex<()>>,
     pub login_email: Input,
     pub login_password: String,
     pub login_auth_code: Input,
@@ -158,6 +161,8 @@ impl App_ {
             next_download_id: 0,
 
             account,
+            auth_generation: Arc::new(AtomicU64::new(1)),
+            auth_store_lock: Arc::new(Mutex::new(())),
             login_email: Input::default(),
             login_password: String::new(),
             login_auth_code: Input::default(),

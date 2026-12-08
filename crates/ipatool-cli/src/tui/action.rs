@@ -1,3 +1,4 @@
+use ipatool_core::credential::StoreLocation;
 use ipatool_core::model::{Account, App};
 
 use super::app::{ActiveTab, DownloadStage};
@@ -36,11 +37,26 @@ pub enum Action {
     ClearFinishedDownloads,
 
     SubmitLogin,
-    LoginSuccess(Account),
-    LoginError(String),
+    LoginSuccess {
+        generation: u64,
+        account: Account,
+        location: StoreLocation,
+    },
+    LoginError {
+        generation: u64,
+        error: String,
+    },
     Logout,
-    LogoutComplete(Result<(), String>),
-    AccountRefreshed(Account),
+    LogoutComplete {
+        generation: u64,
+        error: Option<String>,
+        remaining_account: Option<Box<Account>>,
+    },
+    AccountRefreshed {
+        generation: u64,
+        account: Account,
+        location: StoreLocation,
+    },
 
     Purchase(i64, String),
     PurchaseSuccess(String),

@@ -3,6 +3,7 @@ pub mod api;
 pub mod client;
 pub mod credential;
 pub mod error;
+pub mod fs_util;
 pub mod guid;
 pub mod ipa;
 pub mod model;

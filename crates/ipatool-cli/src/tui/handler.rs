@@ -319,6 +319,8 @@ mod tests {
             download_semaphore: Arc::new(Semaphore::new(3)),
             next_download_id: 0,
             account: None,
+            auth_generation: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            auth_store_lock: Arc::new(Mutex::new(())),
             login_email: Input::default(),
             login_password: String::new(),
             login_auth_code: Input::default(),

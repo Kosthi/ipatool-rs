@@ -16,6 +16,8 @@ pub async fn login(
     non_interactive: bool,
     format: OutputFormat,
 ) -> Result<()> {
+    credential::validate_store_config().context("invalid credential store configuration")?;
+
     let password = match password {
         Some(p) => p.to_string(),
         None => {
@@ -94,11 +96,17 @@ pub async fn login(
     };
 
     account.password = Some(password);
-    credential::store_account(&account).context("failed to store credentials")?;
+    let location = credential::store_account(&account).context("failed to store credentials")?;
 
     client.set_account(account.clone());
 
     eprintln!("Logged in as {}", account.name);
+    if let credential::StoreLocation::File(path) = location {
+        eprintln!(
+            "Warning: credentials saved in plaintext at {} (native credential store unavailable or disabled)",
+            path.display()
+        );
+    }
     print_account(&account, format);
     Ok(())
 }
