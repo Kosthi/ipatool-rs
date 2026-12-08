@@ -37,6 +37,9 @@ use self::app::{ActiveTab, App_, DownloadStage, InputMode};
 use self::event::{Event, EventHandler};
 
 pub async fn run() -> Result<()> {
+    ipatool_core::credential::validate_store_config()
+        .context("invalid credential store configuration")?;
+
     let machine =
         ipatool_core::guid::generate_machine_identity().context("failed to generate GUID")?;
     let data_dir = data_dir();
@@ -331,10 +334,23 @@ async fn process_action(app: &mut App_, action: Action) {
                 match account {
                     Ok(mut account) => {
                         account.password = Some(password);
-                        if let Err(e) = ipatool_core::credential::store_account(&account) {
-                            tx.send(Action::LoginError(format!("save failed: {e}")))
-                                .ok();
-                            return;
+                        let account_to_store = account.clone();
+                        let store_res = tokio::task::spawn_blocking(move || {
+                            ipatool_core::credential::store_account(&account_to_store)
+                        })
+                        .await;
+                        match store_res {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => {
+                                tx.send(Action::LoginError(format!("save failed: {e}")))
+                                    .ok();
+                                return;
+                            }
+                            Err(e) => {
+                                tx.send(Action::LoginError(format!("save failed: {e}")))
+                                    .ok();
+                                return;
+                            }
                         }
                         {
                             let mut c = client.lock().await;
@@ -382,14 +398,28 @@ async fn process_action(app: &mut App_, action: Action) {
             app.account = Some(account);
         }
         Action::Logout => {
-            if let Err(e) = ipatool_core::credential::delete_account() {
-                app.status_message = format!("Logout failed: {e}");
-            } else {
+            app.status_message = "Logging out...".to_string();
+            let tx = app.action_tx.clone();
+            tokio::spawn(async move {
+                let result = tokio::task::spawn_blocking(|| {
+                    ipatool_core::credential::delete_account().map_err(|e| e.to_string())
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+                tx.send(Action::LogoutComplete(result)).ok();
+            });
+        }
+        Action::LogoutComplete(result) => match result {
+            Ok(()) => {
                 app.account = None;
+                app.login_error = None;
                 app.login_auth_code = tui_input::Input::default();
                 app.status_message = "Logged out".to_string();
             }
-        }
+            Err(e) => {
+                app.status_message = format!("Logout failed: {e}");
+            }
+        },
         Action::Purchase(app_id, name) => {
             if app.account.is_none() {
                 app.status_message = "Login required to purchase".to_string();
@@ -609,7 +639,10 @@ async fn tui_reauth(
     let new_account = ipatool_core::api::reauth::reauthenticate(client, account)
         .await
         .context("re-authentication failed")?;
-    ipatool_core::credential::store_account(&new_account)
+    let to_store = new_account.clone();
+    tokio::task::spawn_blocking(move || ipatool_core::credential::store_account(&to_store))
+        .await
+        .context("credential storage task failed")?
         .context("failed to store refreshed credentials")?;
     Ok(new_account)
 }

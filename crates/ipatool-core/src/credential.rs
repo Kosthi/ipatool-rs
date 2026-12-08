@@ -3,6 +3,8 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(any(target_os = "linux", test))]
+use std::time::Duration;
 
 use crate::error::IpaError;
 use crate::model::account::Account;
@@ -15,7 +17,7 @@ const STORE_MODE_ENV: &str = "IPATOOL_CREDENTIAL_STORE";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StoreMode {
     /// Prefer the platform native credential store; fall back to `credentials.json`
-    /// when the native store is unavailable or refuses access.
+    /// when the native store is unavailable or refuses write access.
     Auto,
     /// Always use `~/.ipatool/credentials.json`.
     File,
@@ -25,7 +27,11 @@ enum StoreMode {
 
 impl StoreMode {
     fn from_env() -> Result<Self, IpaError> {
-        let Some(raw) = std::env::var_os(STORE_MODE_ENV) else {
+        Self::parse_env_value(std::env::var_os(STORE_MODE_ENV))
+    }
+
+    fn parse_env_value(raw: Option<OsString>) -> Result<Self, IpaError> {
+        let Some(raw) = raw else {
             return Ok(Self::Auto);
         };
         let value = raw.to_string_lossy();
@@ -40,26 +46,60 @@ impl StoreMode {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // Platform backends construct only the variants applicable to that OS.
+enum NativeError {
+    /// No usable native credential store exists in this environment (e.g. headless
+    /// Linux without D-Bus / Secret Service, WSL without a default collection, or
+    /// an unsupported OS).
+    Unavailable(String),
+    /// The native credential store exists, but the operation failed (e.g. Keychain
+    /// or keyring locked, prompt denied or timed out, payload too large, or OS/D-Bus
+    /// error).
+    Failed(String),
+}
+
+impl NativeError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Unavailable(msg) | Self::Failed(msg) => msg,
+        }
+    }
+}
+
+impl std::fmt::Display for NativeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable(msg) | Self::Failed(msg) => f.write_str(msg),
+        }
+    }
+}
+
 trait NativeBackend {
-    fn store(&self, service: &str, account: &str, secret: &str) -> Result<(), String>;
-    fn load(&self, service: &str, account: &str) -> Result<Option<String>, String>;
-    fn delete(&self, service: &str, account: &str) -> Result<(), String>;
+    fn store(&self, service: &str, account: &str, secret: &str) -> Result<(), NativeError>;
+    fn load(&self, service: &str, account: &str) -> Result<Option<String>, NativeError>;
+    fn delete(&self, service: &str, account: &str) -> Result<(), NativeError>;
 }
 
 struct PlatformBackend;
 
 impl NativeBackend for PlatformBackend {
-    fn store(&self, service: &str, account: &str, secret: &str) -> Result<(), String> {
+    fn store(&self, service: &str, account: &str, secret: &str) -> Result<(), NativeError> {
         native::store(service, account, secret)
     }
 
-    fn load(&self, service: &str, account: &str) -> Result<Option<String>, String> {
+    fn load(&self, service: &str, account: &str) -> Result<Option<String>, NativeError> {
         native::load(service, account)
     }
 
-    fn delete(&self, service: &str, account: &str) -> Result<(), String> {
+    fn delete(&self, service: &str, account: &str) -> Result<(), NativeError> {
         native::delete(service, account)
     }
+}
+
+/// Validates `IPATOOL_CREDENTIAL_STORE` without accessing the underlying store.
+pub fn validate_store_config() -> Result<(), IpaError> {
+    StoreMode::from_env().map(|_| ())
 }
 
 pub fn store_account(account: &Account) -> Result<(), IpaError> {
@@ -93,15 +133,10 @@ fn store_account_with(
         StoreMode::File => store_to_file(file_path, &json),
         StoreMode::Keyring => backend
             .store(SERVICE_NAME, ACCOUNT_KEY, &json)
-            .map_err(IpaError::Credential),
+            .map_err(|e| IpaError::Credential(e.into_message())),
         StoreMode::Auto => match backend.store(SERVICE_NAME, ACCOUNT_KEY, &json) {
             Ok(()) => {
-                if let Err(e) = delete_file(file_path) {
-                    tracing::warn!(
-                        "failed to remove stale fallback credentials file {}: {e}",
-                        file_path.display()
-                    );
-                }
+                delete_file(file_path)?;
                 Ok(())
             }
             Err(err) => {
@@ -109,7 +144,16 @@ fn store_account_with(
                     "native credential store unavailable ({err}); falling back to {}",
                     file_path.display()
                 );
-                store_to_file(file_path, &json)
+                store_to_file(file_path, &json)?;
+                // Best-effort removal of any older native entry (e.g. when Windows
+                // rejects a >1280 UTF-16 credential blob while an older smaller blob
+                // still exists in Credential Manager).
+                if let Err(del_err) = backend.delete(SERVICE_NAME, ACCOUNT_KEY) {
+                    tracing::debug!(
+                        "unable to clear stale native credential after file fallback: {del_err}"
+                    );
+                }
+                Ok(())
             }
         },
     }
@@ -124,18 +168,26 @@ fn load_account_with(
         StoreMode::File => load_from_file(file_path)?,
         StoreMode::Keyring => backend
             .load(SERVICE_NAME, ACCOUNT_KEY)
-            .map_err(IpaError::Credential)?,
-        StoreMode::Auto => match backend.load(SERVICE_NAME, ACCOUNT_KEY) {
-            Ok(Some(secret)) => Some(secret),
-            Ok(None) => load_from_file(file_path)?,
-            Err(err) => {
-                tracing::debug!(
-                    "native credential store read failed ({err}); checking {}",
-                    file_path.display()
-                );
-                load_from_file(file_path)?
+            .map_err(|e| IpaError::Credential(e.into_message()))?,
+        StoreMode::Auto => {
+            // Every successful `Auto` native write removes `credentials.json`, so an
+            // existing fallback file holds a newer write that could not be persisted
+            // natively (and may have been unable to delete a locked native entry).
+            if let Some(file_secret) = load_from_file(file_path)? {
+                Some(file_secret)
+            } else {
+                match backend.load(SERVICE_NAME, ACCOUNT_KEY) {
+                    Ok(secret) => secret,
+                    Err(NativeError::Unavailable(err)) => {
+                        tracing::debug!("native credential store unavailable ({err})");
+                        None
+                    }
+                    Err(NativeError::Failed(err)) => {
+                        return Err(IpaError::Credential(err));
+                    }
+                }
             }
-        },
+        }
     };
 
     match json {
@@ -157,15 +209,20 @@ fn delete_account_with(
         StoreMode::File => delete_file(file_path),
         StoreMode::Keyring => backend
             .delete(SERVICE_NAME, ACCOUNT_KEY)
-            .map_err(IpaError::Credential),
+            .map_err(|e| IpaError::Credential(e.into_message())),
         StoreMode::Auto => {
             let native_result = backend.delete(SERVICE_NAME, ACCOUNT_KEY);
             let file_result = delete_file(file_path);
 
-            if let Err(err) = native_result {
-                tracing::debug!("native credential delete skipped or failed: {err}");
+            file_result?;
+            match native_result {
+                Ok(()) => Ok(()),
+                Err(NativeError::Unavailable(err)) => {
+                    tracing::debug!("native credential delete skipped (store unavailable): {err}");
+                    Ok(())
+                }
+                Err(NativeError::Failed(err)) => Err(IpaError::Credential(err)),
             }
-            file_result
         }
     }
 }
@@ -336,12 +393,79 @@ fn decode_security_secret(stdout: &[u8]) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+#[cfg(any(target_os = "linux", test))]
+const LINUX_HEADLESS_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(any(target_os = "linux", test))]
+const LINUX_GUI_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_timeout_for_session(
+    ssh_connection: Option<OsString>,
+    ssh_tty: Option<OsString>,
+    display: Option<OsString>,
+    wayland_display: Option<OsString>,
+) -> Duration {
+    let has_non_empty = |val: Option<OsString>| val.is_some_and(|s| !s.is_empty());
+    let has_local_gui = !has_non_empty(ssh_connection)
+        && !has_non_empty(ssh_tty)
+        && (has_non_empty(display) || has_non_empty(wayland_display));
+    if has_local_gui {
+        LINUX_GUI_TIMEOUT
+    } else {
+        LINUX_HEADLESS_TIMEOUT
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn run_with_timeout<T, F>(timeout: Duration, f: F) -> Result<T, NativeError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, NativeError> + Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(NativeError::Failed(format!(
+            "secret service timed out after {}s (keyring may be locked)",
+            timeout.as_secs()
+        ))),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(NativeError::Failed(
+            "keyring worker thread panicked".to_string(),
+        )),
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn classify_linux_secret_service_error(msg: String) -> NativeError {
+    const UNAVAILABLE_PATTERNS: &[&str] = &[
+        "no secret service provider or dbus session found",
+        "ServiceUnknown",
+        "NameHasNoOwner",
+        "org.freedesktop.DBus.Error.Spawn",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "Using X11 for dbus-daemon autolaunch was disabled",
+        "Unable to autolaunch a dbus-daemon",
+        "result not returned from SS API",
+        "Connection refused",
+        "No such file or directory",
+    ];
+
+    if UNAVAILABLE_PATTERNS.iter().any(|pat| msg.contains(pat)) {
+        NativeError::Unavailable(msg)
+    } else {
+        NativeError::Failed(msg)
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod native {
     use std::io::Write;
     use std::process::{Command, Output, Stdio};
 
-    use super::{decode_security_secret, encode_hex};
+    use super::{NativeError, decode_security_secret, encode_hex};
 
     const SECURITY_BIN: &str = "/usr/bin/security";
     /// Marks entries created through `/usr/bin/security` (`apple-tool:` partition)
@@ -353,12 +477,135 @@ mod native {
     const INTERACTIVE_LINE_LIMIT: usize = 3800;
     const EXIT_ITEM_NOT_FOUND: i32 = 44;
 
-    pub fn store(service: &str, account: &str, secret: &str) -> Result<(), String> {
-        // Delete any existing entry first. `SecKeychainItemDelete` does not read
-        // secret data, so replacing an entry created by an older ad-hoc signed
-        // binary will not trigger a macOS Keychain password dialog.
-        let _ = delete(service, account);
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum EntryState {
+        Missing,
+        AppleTool,
+        Legacy,
+    }
 
+    pub fn store(service: &str, account: &str, secret: &str) -> Result<(), NativeError> {
+        match find_entry_state(service, account)? {
+            EntryState::Missing | EntryState::AppleTool => {
+                // Update in place via `-U` without pre-deleting so a failed write
+                // never destroys the existing Keychain entry.
+                write_entry(service, account, secret)?;
+                let _ = delete_raw(service, &staging_account(account));
+                Ok(())
+            }
+            EntryState::Legacy => replace_legacy_entry(service, account, secret),
+        }
+    }
+
+    pub fn load(service: &str, account: &str) -> Result<Option<String>, NativeError> {
+        match find_entry_state(service, account)? {
+            EntryState::Missing => {
+                // If an earlier legacy replacement failed after deleting the primary
+                // entry, recover seamlessly from the staged entry.
+                let staging = staging_account(account);
+                if find_entry_state(service, &staging)? == EntryState::Missing {
+                    return Ok(None);
+                }
+                let Some(secret) = read_entry_secret(service, &staging)? else {
+                    return Ok(None);
+                };
+                if write_entry(service, account, &secret).is_ok() {
+                    let _ = delete_raw(service, &staging);
+                }
+                Ok(Some(secret))
+            }
+            state @ (EntryState::AppleTool | EntryState::Legacy) => {
+                let Some(secret) = read_entry_secret(service, account)? else {
+                    return Ok(None);
+                };
+                if state == EntryState::Legacy
+                    && let Err(err) = replace_legacy_entry(service, account, &secret)
+                {
+                    tracing::debug!("skipping legacy keychain entry migration: {err}");
+                }
+                Ok(Some(secret))
+            }
+        }
+    }
+
+    pub fn delete(service: &str, account: &str) -> Result<(), NativeError> {
+        delete_raw(service, account)?;
+        let _ = delete_raw(service, &staging_account(account));
+        Ok(())
+    }
+
+    fn staging_account(account: &str) -> String {
+        format!("{account}.staging")
+    }
+
+    /// Replaces a legacy (non-`apple-tool:`) entry without ever leaving zero persisted
+    /// copies in Keychain:
+    /// 1. Write the secret to `<account>.staging` first (verifies Keychain is writable).
+    /// 2. Delete the legacy `<account>` entry (`SecKeychainItemDelete` does not read
+    ///    secret data, avoiding an extra Keychain ACL prompt).
+    /// 3. Write `<account>` under the `apple-tool:` partition and remove `<account>.staging`.
+    fn replace_legacy_entry(service: &str, account: &str, secret: &str) -> Result<(), NativeError> {
+        let staging = staging_account(account);
+        write_entry(service, &staging, secret)?;
+
+        if let Err(err) = delete_raw(service, account) {
+            let _ = delete_raw(service, &staging);
+            return Err(err);
+        }
+
+        write_entry(service, account, secret)?;
+        let _ = delete_raw(service, &staging);
+        Ok(())
+    }
+
+    fn find_entry_state(service: &str, account: &str) -> Result<EntryState, NativeError> {
+        // Query attributes without `-w`: this never prompts and works even when the
+        // keychain is locked.
+        let meta = Command::new(SECURITY_BIN)
+            .args(["find-generic-password", "-s", service, "-a", account])
+            .output()
+            .map_err(|e| NativeError::Failed(format!("invoke {SECURITY_BIN}: {e}")))?;
+
+        if is_not_found(&meta) {
+            return Ok(EntryState::Missing);
+        }
+        if !meta.status.success() {
+            return Err(NativeError::Failed(format_security_error(
+                "find-generic-password",
+                &meta,
+            )));
+        }
+
+        let meta_stdout = String::from_utf8_lossy(&meta.stdout);
+        if meta_stdout.contains(&format!("\"icmt\"<blob>=\"{COMMENT_TAG}\"")) {
+            Ok(EntryState::AppleTool)
+        } else {
+            Ok(EntryState::Legacy)
+        }
+    }
+
+    fn read_entry_secret(service: &str, account: &str) -> Result<Option<String>, NativeError> {
+        let output = Command::new(SECURITY_BIN)
+            .args(["find-generic-password", "-s", service, "-a", account, "-w"])
+            .output()
+            .map_err(|e| NativeError::Failed(format!("invoke {SECURITY_BIN}: {e}")))?;
+
+        if is_not_found(&output) {
+            return Ok(None);
+        }
+        if !output.status.success() {
+            return Err(NativeError::Failed(format_security_error(
+                "find-generic-password -w",
+                &output,
+            )));
+        }
+
+        decode_security_secret(&output.stdout)
+            .map(Some)
+            .map_err(NativeError::Failed)
+    }
+
+    fn write_entry(service: &str, account: &str, secret: &str) -> Result<(), NativeError> {
         let hex = encode_hex(secret.as_bytes());
         let interactive_line = format!(
             "add-generic-password -U -s {} -a {} -j {} -X {}\n",
@@ -385,88 +632,51 @@ mod native {
                     &hex,
                 ])
                 .output()
-                .map_err(|e| format!("invoke {SECURITY_BIN}: {e}"))?
+                .map_err(|e| NativeError::Failed(format!("invoke {SECURITY_BIN}: {e}")))?
         };
 
         if !output.status.success() {
-            return Err(format_security_error("add-generic-password", &output));
+            return Err(NativeError::Failed(format_security_error(
+                "add-generic-password",
+                &output,
+            )));
         }
         Ok(())
     }
 
-    pub fn load(service: &str, account: &str) -> Result<Option<String>, String> {
-        // Query attributes without `-w` first: this never prompts and tells us
-        // both whether the item exists and whether it already belongs to the
-        // `apple-tool:` partition.
-        let meta = Command::new(SECURITY_BIN)
-            .args(["find-generic-password", "-s", service, "-a", account])
-            .output()
-            .map_err(|e| format!("invoke {SECURITY_BIN}: {e}"))?;
-
-        if is_not_found(&meta) {
-            return Ok(None);
-        }
-        if !meta.status.success() {
-            return Err(format_security_error("find-generic-password", &meta));
-        }
-
-        let meta_stdout = String::from_utf8_lossy(&meta.stdout);
-        let is_apple_tool_entry =
-            meta_stdout.contains(&format!("\"icmt\"<blob>=\"{COMMENT_TAG}\""));
-
-        let output = Command::new(SECURITY_BIN)
-            .args(["find-generic-password", "-s", service, "-a", account, "-w"])
-            .output()
-            .map_err(|e| format!("invoke {SECURITY_BIN}: {e}"))?;
-
-        if is_not_found(&output) {
-            return Ok(None);
-        }
-        if !output.status.success() {
-            return Err(format_security_error("find-generic-password -w", &output));
-        }
-
-        let secret = decode_security_secret(&output.stdout)?;
-
-        if !is_apple_tool_entry {
-            // Re-store through `/usr/bin/security` so subsequent builds/upgrades
-            // never prompt again even if the user clicked "Allow" once.
-            let _ = store(service, account, &secret);
-        }
-
-        Ok(Some(secret))
-    }
-
-    pub fn delete(service: &str, account: &str) -> Result<(), String> {
+    fn delete_raw(service: &str, account: &str) -> Result<(), NativeError> {
         let output = Command::new(SECURITY_BIN)
             .args(["delete-generic-password", "-s", service, "-a", account])
             .output()
-            .map_err(|e| format!("invoke {SECURITY_BIN}: {e}"))?;
+            .map_err(|e| NativeError::Failed(format!("invoke {SECURITY_BIN}: {e}")))?;
 
         if output.status.success() || is_not_found(&output) {
             return Ok(());
         }
-        Err(format_security_error("delete-generic-password", &output))
+        Err(NativeError::Failed(format_security_error(
+            "delete-generic-password",
+            &output,
+        )))
     }
 
-    fn run_security_interactive(command_line: &str) -> Result<Output, String> {
+    fn run_security_interactive(command_line: &str) -> Result<Output, NativeError> {
         let mut child = Command::new(SECURITY_BIN)
             .arg("-i")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("spawn {SECURITY_BIN} -i: {e}"))?;
+            .map_err(|e| NativeError::Failed(format!("spawn {SECURITY_BIN} -i: {e}")))?;
 
         if let Some(mut stdin) = child.stdin.take() {
             stdin
                 .write_all(command_line.as_bytes())
-                .map_err(|e| format!("write to {SECURITY_BIN} stdin: {e}"))?;
+                .map_err(|e| NativeError::Failed(format!("write to {SECURITY_BIN} stdin: {e}")))?;
         }
 
         child
             .wait_with_output()
-            .map_err(|e| format!("wait for {SECURITY_BIN}: {e}"))
+            .map_err(|e| NativeError::Failed(format!("wait for {SECURITY_BIN}: {e}")))
     }
 
     fn quote_security_arg(value: &str) -> String {
@@ -500,49 +710,70 @@ mod native {
 
 #[cfg(target_os = "linux")]
 mod native {
-    /// Runs `keyring` calls on a dedicated OS thread so `secret-service` / `zbus`
-    /// blocking helpers never conflict with an active Tokio runtime.
-    fn on_thread<T, F>(f: F) -> Result<T, String>
-    where
-        T: Send + 'static,
-        F: FnOnce() -> Result<T, String> + Send + 'static,
-    {
-        std::thread::spawn(f)
-            .join()
-            .map_err(|_| "keyring worker thread panicked".to_string())?
+    use std::time::Duration;
+
+    use super::{
+        NativeError, classify_linux_secret_service_error, linux_timeout_for_session,
+        run_with_timeout,
+    };
+
+    fn operation_timeout() -> Duration {
+        linux_timeout_for_session(
+            std::env::var_os("SSH_CONNECTION"),
+            std::env::var_os("SSH_TTY"),
+            std::env::var_os("DISPLAY"),
+            std::env::var_os("WAYLAND_DISPLAY"),
+        )
     }
 
-    pub fn store(service: &str, account: &str, secret: &str) -> Result<(), String> {
+    /// Runs `keyring` calls on a dedicated OS thread with a bounded timeout so
+    /// `secret-service` / `zbus` blocking helpers never conflict with an active
+    /// Tokio runtime and never hang indefinitely waiting on an unanswered unlock
+    /// prompt (e.g. over SSH to a locked desktop).
+    fn on_thread<T, F>(f: F) -> Result<T, NativeError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T, NativeError> + Send + 'static,
+    {
+        run_with_timeout(operation_timeout(), f)
+    }
+
+    pub fn store(service: &str, account: &str, secret: &str) -> Result<(), NativeError> {
         let service = service.to_owned();
         let account = account.to_owned();
         let secret = secret.to_owned();
         on_thread(move || {
-            let entry = keyring::Entry::new(&service, &account).map_err(|e| e.to_string())?;
-            entry.set_password(&secret).map_err(|e| e.to_string())
+            let entry = keyring::Entry::new(&service, &account)
+                .map_err(|e| classify_linux_secret_service_error(e.to_string()))?;
+            entry
+                .set_password(&secret)
+                .map_err(|e| classify_linux_secret_service_error(e.to_string()))
         })
     }
 
-    pub fn load(service: &str, account: &str) -> Result<Option<String>, String> {
+    pub fn load(service: &str, account: &str) -> Result<Option<String>, NativeError> {
         let service = service.to_owned();
         let account = account.to_owned();
         on_thread(move || {
-            let entry = keyring::Entry::new(&service, &account).map_err(|e| e.to_string())?;
+            let entry = keyring::Entry::new(&service, &account)
+                .map_err(|e| classify_linux_secret_service_error(e.to_string()))?;
             match entry.get_password() {
                 Ok(secret) => Ok(Some(secret)),
                 Err(keyring::Error::NoEntry) => Ok(None),
-                Err(e) => Err(e.to_string()),
+                Err(e) => Err(classify_linux_secret_service_error(e.to_string())),
             }
         })
     }
 
-    pub fn delete(service: &str, account: &str) -> Result<(), String> {
+    pub fn delete(service: &str, account: &str) -> Result<(), NativeError> {
         let service = service.to_owned();
         let account = account.to_owned();
         on_thread(move || {
-            let entry = keyring::Entry::new(&service, &account).map_err(|e| e.to_string())?;
+            let entry = keyring::Entry::new(&service, &account)
+                .map_err(|e| classify_linux_secret_service_error(e.to_string()))?;
             match entry.delete_credential() {
                 Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-                Err(e) => Err(e.to_string()),
+                Err(e) => Err(classify_linux_secret_service_error(e.to_string())),
             }
         })
     }
@@ -550,41 +781,56 @@ mod native {
 
 #[cfg(windows)]
 mod native {
-    pub fn store(service: &str, account: &str, secret: &str) -> Result<(), String> {
-        let entry = keyring::Entry::new(service, account).map_err(|e| e.to_string())?;
-        entry.set_password(secret).map_err(|e| e.to_string())
+    use super::NativeError;
+
+    pub fn store(service: &str, account: &str, secret: &str) -> Result<(), NativeError> {
+        let entry = keyring::Entry::new(service, account)
+            .map_err(|e| NativeError::Failed(e.to_string()))?;
+        entry
+            .set_password(secret)
+            .map_err(|e| NativeError::Failed(e.to_string()))
     }
 
-    pub fn load(service: &str, account: &str) -> Result<Option<String>, String> {
-        let entry = keyring::Entry::new(service, account).map_err(|e| e.to_string())?;
+    pub fn load(service: &str, account: &str) -> Result<Option<String>, NativeError> {
+        let entry = keyring::Entry::new(service, account)
+            .map_err(|e| NativeError::Failed(e.to_string()))?;
         match entry.get_password() {
             Ok(secret) => Ok(Some(secret)),
             Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(NativeError::Failed(e.to_string())),
         }
     }
 
-    pub fn delete(service: &str, account: &str) -> Result<(), String> {
-        let entry = keyring::Entry::new(service, account).map_err(|e| e.to_string())?;
+    pub fn delete(service: &str, account: &str) -> Result<(), NativeError> {
+        let entry = keyring::Entry::new(service, account)
+            .map_err(|e| NativeError::Failed(e.to_string()))?;
         match entry.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(NativeError::Failed(e.to_string())),
         }
     }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 mod native {
-    pub fn store(_service: &str, _account: &str, _secret: &str) -> Result<(), String> {
-        Err("no native credential store on this platform".to_string())
+    use super::NativeError;
+
+    pub fn store(_service: &str, _account: &str, _secret: &str) -> Result<(), NativeError> {
+        Err(NativeError::Unavailable(
+            "no native credential store on this platform".to_string(),
+        ))
     }
 
-    pub fn load(_service: &str, _account: &str) -> Result<Option<String>, String> {
-        Err("no native credential store on this platform".to_string())
+    pub fn load(_service: &str, _account: &str) -> Result<Option<String>, NativeError> {
+        Err(NativeError::Unavailable(
+            "no native credential store on this platform".to_string(),
+        ))
     }
 
-    pub fn delete(_service: &str, _account: &str) -> Result<(), String> {
-        Err("no native credential store on this platform".to_string())
+    pub fn delete(_service: &str, _account: &str) -> Result<(), NativeError> {
+        Err(NativeError::Unavailable(
+            "no native credential store on this platform".to_string(),
+        ))
     }
 }
 
@@ -634,41 +880,98 @@ mod tests {
     #[derive(Default)]
     struct MockNative {
         value: Mutex<Option<String>>,
-        fail_with: Option<&'static str>,
+        store_error: Mutex<Option<NativeError>>,
+        load_error: Mutex<Option<NativeError>>,
+        delete_error: Mutex<Option<NativeError>>,
+        max_store_bytes: Option<usize>,
     }
 
     impl MockNative {
-        fn failing(msg: &'static str) -> Self {
+        fn unavailable(msg: &str) -> Self {
+            let err = NativeError::Unavailable(msg.to_string());
             Self {
                 value: Mutex::new(None),
-                fail_with: Some(msg),
+                store_error: Mutex::new(Some(err.clone())),
+                load_error: Mutex::new(Some(err.clone())),
+                delete_error: Mutex::new(Some(err)),
+                max_store_bytes: None,
             }
+        }
+
+        fn failing(msg: &str) -> Self {
+            let err = NativeError::Failed(msg.to_string());
+            Self {
+                value: Mutex::new(None),
+                store_error: Mutex::new(Some(err.clone())),
+                load_error: Mutex::new(Some(err.clone())),
+                delete_error: Mutex::new(Some(err)),
+                max_store_bytes: None,
+            }
+        }
+
+        fn with_size_limit(max_store_bytes: usize) -> Self {
+            Self {
+                max_store_bytes: Some(max_store_bytes),
+                ..Self::default()
+            }
+        }
+
+        fn set_locked(&self, err: Option<NativeError>) {
+            *self.store_error.lock().unwrap() = err.clone();
+            *self.load_error.lock().unwrap() = err.clone();
+            *self.delete_error.lock().unwrap() = err;
         }
     }
 
     impl NativeBackend for MockNative {
-        fn store(&self, _service: &str, _account: &str, secret: &str) -> Result<(), String> {
-            if let Some(err) = self.fail_with {
-                return Err(err.to_string());
+        fn store(&self, _service: &str, _account: &str, secret: &str) -> Result<(), NativeError> {
+            if let Some(err) = self.store_error.lock().unwrap().clone() {
+                return Err(err);
+            }
+            if let Some(limit) = self.max_store_bytes
+                && secret.len() > limit
+            {
+                return Err(NativeError::Failed(format!(
+                    "secret exceeds limit of {limit} bytes"
+                )));
             }
             *self.value.lock().unwrap() = Some(secret.to_string());
             Ok(())
         }
 
-        fn load(&self, _service: &str, _account: &str) -> Result<Option<String>, String> {
-            if let Some(err) = self.fail_with {
-                return Err(err.to_string());
+        fn load(&self, _service: &str, _account: &str) -> Result<Option<String>, NativeError> {
+            if let Some(err) = self.load_error.lock().unwrap().clone() {
+                return Err(err);
             }
             Ok(self.value.lock().unwrap().clone())
         }
 
-        fn delete(&self, _service: &str, _account: &str) -> Result<(), String> {
-            if let Some(err) = self.fail_with {
-                return Err(err.to_string());
+        fn delete(&self, _service: &str, _account: &str) -> Result<(), NativeError> {
+            if let Some(err) = self.delete_error.lock().unwrap().clone() {
+                return Err(err);
             }
             *self.value.lock().unwrap() = None;
             Ok(())
         }
+    }
+
+    #[test]
+    fn store_mode_rejects_typos_and_accepts_known_modes() {
+        assert_eq!(StoreMode::parse_env_value(None).unwrap(), StoreMode::Auto);
+        assert_eq!(
+            StoreMode::parse_env_value(Some(OsString::from("  AUTO "))).unwrap(),
+            StoreMode::Auto
+        );
+        assert_eq!(
+            StoreMode::parse_env_value(Some(OsString::from("file"))).unwrap(),
+            StoreMode::File
+        );
+        assert_eq!(
+            StoreMode::parse_env_value(Some(OsString::from("keyring"))).unwrap(),
+            StoreMode::Keyring
+        );
+        let err = StoreMode::parse_env_value(Some(OsString::from("keychain"))).unwrap_err();
+        assert!(err.to_string().contains("invalid IPATOOL_CREDENTIAL_STORE"));
     }
 
     #[test]
@@ -688,11 +991,18 @@ mod tests {
     }
 
     #[test]
-    fn auto_falls_back_to_restricted_file_when_native_fails() {
+    fn auto_falls_back_to_restricted_file_when_native_is_unavailable() {
         let tmp = TempTestDir::new("fallback");
         let file_path = tmp.cred_file();
-        let backend = MockNative::failing("keyctl_link: Permission denied");
+        let backend = MockNative::unavailable("no secret service provider or dbus session found");
         let account = sample_account("Gentoo User");
+
+        // Before login on a headless box, load returns Ok(None) ("not logged in").
+        assert!(
+            load_account_with(&backend, StoreMode::Auto, &file_path)
+                .expect("initial load")
+                .is_none()
+        );
 
         store_account_with(&backend, StoreMode::Auto, &file_path, &account).expect("store");
         assert!(file_path.exists(), "fallback file must be created");
@@ -717,7 +1027,7 @@ mod tests {
         assert_eq!(loaded.name, account.name);
         assert_eq!(loaded.password, account.password);
 
-        // Revoke must succeed and remove the file even while native store keeps failing.
+        // Revoke must succeed and remove the file when native store does not exist.
         delete_account_with(&backend, StoreMode::Auto, &file_path).expect("delete");
         assert!(!file_path.exists());
         assert!(
@@ -728,6 +1038,90 @@ mod tests {
     }
 
     #[test]
+    fn auto_fallback_clears_stale_native_entry_when_store_rejects_large_payload() {
+        let tmp = TempTestDir::new("size-limit-shadow");
+        let file_path = tmp.cred_file();
+        let backend = MockNative::with_size_limit(300);
+
+        let old = sample_account("Old Small");
+        store_account_with(&backend, StoreMode::Auto, &file_path, &old).expect("store old");
+        assert!(backend.value.lock().unwrap().is_some());
+        assert!(!file_path.exists());
+
+        let mut fresh = sample_account("New Oversized");
+        fresh.password_token = "X".repeat(1500);
+        store_account_with(&backend, StoreMode::Auto, &file_path, &fresh).expect("store fallback");
+
+        assert!(
+            backend.value.lock().unwrap().is_none(),
+            "stale native entry must be deleted on fallback when delete is permitted"
+        );
+        assert!(file_path.exists());
+
+        let loaded = load_account_with(&backend, StoreMode::Auto, &file_path)
+            .expect("load")
+            .expect("account present");
+        assert_eq!(loaded.name, "New Oversized");
+    }
+
+    #[test]
+    fn auto_fallback_file_is_not_shadowed_after_locked_keychain_unlocks() {
+        let tmp = TempTestDir::new("locked-shadow");
+        let file_path = tmp.cred_file();
+        let backend = MockNative::default();
+
+        // 1. Desktop login writes to native store.
+        let old = sample_account("Desktop Old");
+        store_account_with(&backend, StoreMode::Auto, &file_path, &old).expect("store desktop");
+
+        // 2. Over SSH, keychain is locked so both store and delete fail; fallback writes file.
+        backend.set_locked(Some(NativeError::Failed(
+            "User interaction is not allowed".to_string(),
+        )));
+        let fresh = sample_account("SSH Fresh");
+        store_account_with(&backend, StoreMode::Auto, &file_path, &fresh).expect("store ssh");
+        assert!(file_path.exists());
+        assert!(
+            backend.value.lock().unwrap().is_some(),
+            "locked keychain could not delete old native item"
+        );
+
+        // 3. Keychain unlocks later on desktop; newer fallback file must still win over stale native.
+        backend.set_locked(None);
+        let loaded = load_account_with(&backend, StoreMode::Auto, &file_path)
+            .expect("load unlocked")
+            .expect("account present");
+        assert_eq!(loaded.name, "SSH Fresh");
+    }
+
+    #[test]
+    fn auto_load_surfaces_native_access_errors_when_no_fallback_file_exists() {
+        let tmp = TempTestDir::new("surface-load-err");
+        let file_path = tmp.cred_file();
+        let backend = MockNative::failing("User interaction is not allowed");
+
+        let err = load_account_with(&backend, StoreMode::Auto, &file_path)
+            .expect_err("locked keychain without fallback file must not report Ok(None)");
+        assert!(err.to_string().contains("User interaction is not allowed"));
+    }
+
+    #[test]
+    fn auto_delete_surfaces_native_failures_instead_of_silently_succeeding() {
+        let tmp = TempTestDir::new("surface-delete-err");
+        let file_path = tmp.cred_file();
+        let backend = MockNative::default();
+
+        store_account_with(&backend, StoreMode::Auto, &file_path, &sample_account("A"))
+            .expect("seed native");
+        backend.set_locked(Some(NativeError::Failed("keychain is locked".to_string())));
+
+        let err = delete_account_with(&backend, StoreMode::Auto, &file_path)
+            .expect_err("must not report successful revoke while native entry remains");
+        assert!(err.to_string().contains("keychain is locked"));
+        assert!(backend.value.lock().unwrap().is_some());
+    }
+
+    #[test]
     fn auto_prefers_native_and_cleans_up_stale_fallback_file() {
         let tmp = TempTestDir::new("prefer-native");
         let file_path = tmp.cred_file();
@@ -735,7 +1129,7 @@ mod tests {
         let fresh = sample_account("Native Store");
 
         store_account_with(
-            &MockNative::failing("offline"),
+            &MockNative::unavailable("offline"),
             StoreMode::Auto,
             &file_path,
             &stale,
@@ -760,7 +1154,7 @@ mod tests {
     fn explicit_keyring_mode_surfaces_native_errors() {
         let tmp = TempTestDir::new("strict-keyring");
         let file_path = tmp.cred_file();
-        let backend = MockNative::failing("no secret service");
+        let backend = MockNative::unavailable("no secret service");
         let account = sample_account("Strict");
 
         let err = store_account_with(&backend, StoreMode::Keyring, &file_path, &account)
@@ -769,9 +1163,51 @@ mod tests {
         assert!(!file_path.exists());
     }
 
+    #[test]
+    fn linux_timeout_and_error_classification_behave_as_expected() {
+        assert_eq!(
+            linux_timeout_for_session(
+                Some(OsString::from("10.0.0.1 1234 10.0.0.2 22")),
+                None,
+                Some(OsString::from(":0")),
+                None,
+            ),
+            LINUX_HEADLESS_TIMEOUT
+        );
+        assert_eq!(
+            linux_timeout_for_session(None, None, None, None),
+            LINUX_HEADLESS_TIMEOUT
+        );
+        assert_eq!(
+            linux_timeout_for_session(None, None, None, Some(OsString::from("wayland-0"))),
+            LINUX_GUI_TIMEOUT
+        );
+
+        assert!(matches!(
+            classify_linux_secret_service_error(
+                "Platform secure storage failure: no secret service provider or dbus session found"
+                    .to_string()
+            ),
+            NativeError::Unavailable(_)
+        ));
+        assert!(matches!(
+            classify_linux_secret_service_error(
+                "Couldn't access platform secure storage: SS error: prompt dismissed".to_string()
+            ),
+            NativeError::Failed(_)
+        ));
+
+        let err = run_with_timeout(Duration::from_millis(50), || {
+            std::thread::sleep(Duration::from_millis(250));
+            Ok::<(), NativeError>(())
+        })
+        .expect_err("blocked worker must time out");
+        assert!(err.to_string().contains("timed out"));
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_security_cli_roundtrips_ascii_utf8_and_large_payloads() {
+    fn macos_security_cli_roundtrips_legacy_migration_and_staging_recovery() {
         let service = format!("ipatool-rs-test-{}", std::process::id());
         let _ = native::delete(&service, "account");
 
@@ -783,7 +1219,7 @@ mod tests {
             Some(small)
         );
 
-        // 2. Large payload (> 3800 bytes) exercising direct argv fallback path
+        // 2. Large payload (> 3800 bytes) exercising direct argv fallback path & in-place `-U`
         let mut large_account = sample_account("Large Token");
         large_account.password_token = "T".repeat(3000);
         let large = serde_json::to_string(&large_account).unwrap();
@@ -791,6 +1227,45 @@ mod tests {
         assert_eq!(
             native::load(&service, "account").expect("macos load large"),
             Some(large)
+        );
+
+        // 3. Legacy entry without `-j security-cli` migrates safely during `load`
+        native::delete(&service, "account").expect("cleanup before legacy");
+        let legacy_json = serde_json::to_string(&sample_account("Legacy Upgrade")).unwrap();
+        let status = std::process::Command::new("/usr/bin/security")
+            .args([
+                "add-generic-password",
+                "-U",
+                "-s",
+                &service,
+                "-a",
+                "account",
+                "-w",
+                &legacy_json,
+            ])
+            .status()
+            .expect("seed legacy entry");
+        assert!(status.success());
+
+        assert_eq!(
+            native::load(&service, "account").expect("macos load legacy"),
+            Some(legacy_json.clone())
+        );
+        // Second load must find the upgraded `security-cli` tagged entry intact.
+        assert_eq!(
+            native::load(&service, "account").expect("macos load migrated"),
+            Some(legacy_json)
+        );
+
+        // 4. Staged entry recovery if primary entry was deleted mid-replacement
+        let staged_json = serde_json::to_string(&sample_account("Staged Recovery")).unwrap();
+        native::store(&service, "account.staging", &staged_json).expect("seed staging");
+        let _ = std::process::Command::new("/usr/bin/security")
+            .args(["delete-generic-password", "-s", &service, "-a", "account"])
+            .status();
+        assert_eq!(
+            native::load(&service, "account").expect("recover from staging"),
+            Some(staged_json)
         );
 
         native::delete(&service, "account").expect("macos delete");

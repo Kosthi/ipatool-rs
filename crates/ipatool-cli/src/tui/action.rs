@@ -39,6 +39,7 @@ pub enum Action {
     LoginSuccess(Account),
     LoginError(String),
     Logout,
+    LogoutComplete(Result<(), String>),
     AccountRefreshed(Account),
 
     Purchase(i64, String),
