@@ -348,10 +348,8 @@ mod tests {
 
     #[test]
     fn concurrent_writes_do_not_collide() {
-        let dir = std::env::temp_dir().join(format!(
-            "ipatool-rs-write-race-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("ipatool-rs-write-race-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let target = dir.join("libunicorn.dll");
@@ -365,7 +363,10 @@ mod tests {
             .collect();
 
         for handle in handles {
-            handle.join().expect("thread panicked").expect("write failed");
+            handle
+                .join()
+                .expect("thread panicked")
+                .expect("write failed");
         }
 
         assert_eq!(std::fs::read(&target).expect("read target"), payload);
