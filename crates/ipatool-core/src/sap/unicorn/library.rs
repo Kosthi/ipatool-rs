@@ -2,6 +2,7 @@
 
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use libloading::Library;
 
@@ -221,13 +222,31 @@ fn extract_tar_zstd(archive: &[u8], member: &str) -> Extracted {
     None
 }
 
-fn write(path: &Path, data: &[u8]) -> Result<(), ClientError> {
-    let temporary = path.with_extension("partial");
+fn unique_temp_path(path: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".{}.{seq}.partial", std::process::id()));
+    PathBuf::from(name)
+}
 
-    std::fs::write(&temporary, data)
-        .map_err(|e| ClientError::Sap(format!("write {}: {e}", path.display())))?;
-    std::fs::rename(&temporary, path)
-        .map_err(|e| ClientError::Sap(format!("install {}: {e}", path.display())))?;
+fn write(path: &Path, data: &[u8]) -> Result<(), ClientError> {
+    let temporary = unique_temp_path(path);
+
+    if let Err(e) = std::fs::write(&temporary, data) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(ClientError::Sap(format!("write {}: {e}", path.display())));
+    }
+
+    if let Err(e) = std::fs::rename(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        // On Windows a loaded DLL cannot be renamed over; if a concurrent
+        // caller already installed the exact same verified bytes, reuse it.
+        if std::fs::read(path).is_ok_and(|existing| existing == data) {
+            return Ok(());
+        }
+        return Err(ClientError::Sap(format!("install {}: {e}", path.display())));
+    }
 
     Ok(())
 }
@@ -325,6 +344,38 @@ mod tests {
         let data = b"payload";
 
         assert!(expect_digest(data, &hex_digest(data), "test").is_ok());
+    }
+
+    #[test]
+    fn concurrent_writes_do_not_collide() {
+        let dir = std::env::temp_dir().join(format!(
+            "ipatool-rs-write-race-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let target = dir.join("libunicorn.dll");
+        let payload = b"verified-library-bytes";
+
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let target = target.clone();
+                std::thread::spawn(move || write(&target, payload))
+            })
+            .collect();
+
+        for handle in handles {
+            handle.join().expect("thread panicked").expect("write failed");
+        }
+
+        assert_eq!(std::fs::read(&target).expect("read target"), payload);
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(entries.len(), 1, "leftover temp files: {entries:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Downloads every platform's artifact — including the ones this machine
