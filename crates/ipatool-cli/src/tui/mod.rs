@@ -251,19 +251,8 @@ async fn process_action(app: &mut App_, action: Action) {
                 return;
             }
 
-            // 2. Check if the default filename already exists on disk
-            if let Some(ref ver) = selected.version {
-                let candidate = PathBuf::from(format!(
-                    "{}_{}_{}.ipa",
-                    selected.bundle_id, selected.id, ver
-                ));
-                if candidate.is_file() {
-                    spawn_ota_install(app, candidate);
-                    return;
-                }
-            }
-
-            // 3. If an active download is already running for this app, mark it for auto-install
+            // 2. If an active download is already running for this app, mark it for auto-install.
+            // This must precede the on-disk check: a re-download overwrites the same filename.
             if let Some(active_dl) = app.downloads.iter_mut().find(|d| {
                 d.app_id == selected.id
                     && matches!(
@@ -280,6 +269,18 @@ async fn process_action(app: &mut App_, action: Action) {
                     selected.name
                 );
                 return;
+            }
+
+            // 3. Check if the default filename already exists on disk
+            if let Some(ref ver) = selected.version {
+                let candidate = PathBuf::from(format!(
+                    "{}_{}_{}.ipa",
+                    selected.bundle_id, selected.id, ver
+                ));
+                if candidate.is_file() {
+                    spawn_ota_install(app, candidate);
+                    return;
+                }
             }
 
             // 4. Otherwise download and auto-open OTA QR code upon completion

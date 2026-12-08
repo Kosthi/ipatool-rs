@@ -23,6 +23,7 @@ target
 # Downloaded IPA files
 *.ipa
 *.ipa.tmp
+*.ipa.partial
 
 # Local release packaging output
 dist/
