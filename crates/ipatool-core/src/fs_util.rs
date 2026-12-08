@@ -21,9 +21,10 @@ pub fn data_dir() -> Result<PathBuf, IpaError> {
     .or_else(std::env::home_dir)
     .map(|home| home.join(DATA_DIR_NAME))
     .ok_or_else(|| {
-        IpaError::Credential(
-            "cannot determine home directory; set HOME (or USERPROFILE on Windows)".to_string(),
-        )
+        IpaError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "cannot determine home directory; set HOME (or USERPROFILE on Windows)",
+        ))
     })
 }
 

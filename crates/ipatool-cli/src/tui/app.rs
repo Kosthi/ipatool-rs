@@ -49,6 +49,14 @@ pub enum InputMode {
     Popup(String),
 }
 
+/// A sign-in or sign-out still running in the background. Only one runs at a
+/// time, so their credential writes cannot interleave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthOp {
+    LoggingIn,
+    LoggingOut,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DownloadStage {
     Queued,
@@ -104,6 +112,7 @@ pub struct App_ {
     pub next_download_id: usize,
 
     pub account: Option<Account>,
+    pub auth_op: Option<AuthOp>,
     pub auth_generation: Arc<AtomicU64>,
     pub auth_store_lock: Arc<Mutex<()>>,
     pub login_email: Input,
@@ -161,6 +170,7 @@ impl App_ {
             next_download_id: 0,
 
             account,
+            auth_op: None,
             auth_generation: Arc::new(AtomicU64::new(1)),
             auth_store_lock: Arc::new(Mutex::new(())),
             login_email: Input::default(),

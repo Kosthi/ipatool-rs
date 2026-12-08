@@ -2,8 +2,8 @@ use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-#[cfg(any(target_os = "linux", test))]
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::error::IpaError;
 use crate::fs_util::{data_dir, ensure_restricted_dir, unique_temp_path};
@@ -13,6 +13,17 @@ const SERVICE_NAME: &str = "ipatool-rs";
 const ACCOUNT_KEY: &str = "account";
 const CREDENTIALS_FILE_NAME: &str = "credentials.json";
 const STORE_MODE_ENV: &str = "IPATOOL_CREDENTIAL_STORE";
+
+/// Written next to the account fields in every record so `Auto` mode can tell
+/// whether the native entry or `credentials.json` is newer. Older readers ignore
+/// the unknown field.
+const SAVED_AT_KEY: &str = "saved_at";
+/// A `credentials.json` holding only this field records a revoke that could not
+/// reach the native store: any native entry saved before it counts as revoked.
+const REVOKED_AT_KEY: &str = "revoked_at";
+
+/// `.partial` files younger than this may belong to a concurrent writer.
+const STALE_PARTIAL_AGE: Duration = Duration::from_secs(10 * 60);
 
 /// Describes where [`store_account`] persisted credentials so callers (CLI / TUI)
 /// can notify the user whenever credentials had to be written to a plaintext file.
@@ -88,14 +99,86 @@ trait NativeBackend {
     fn load(&self, service: &str, account: &str) -> Result<Option<String>, NativeError>;
     fn delete(&self, service: &str, account: &str) -> Result<(), NativeError>;
 
-    /// Reads and invalidates a legacy pre-0.2.1 credential (such as Linux kernel
-    /// `keyutils`) if present.
-    fn take_legacy(&self, _service: &str, _account: &str) -> Option<String> {
+    /// Reads, without invalidating, a credential left by the v0.2.0 store backend
+    /// (such as Linux kernel `keyutils`) if present.
+    fn read_legacy(&self, _service: &str, _account: &str) -> Option<String> {
         None
     }
 
-    /// Best-effort invalidation of any legacy pre-0.2.1 credential store entry.
+    /// Best-effort invalidation of any v0.2.0 store backend entry.
     fn clear_legacy(&self, _service: &str, _account: &str) {}
+}
+
+/// A decoded native entry or `credentials.json`.
+enum Record {
+    Account { account: Account, saved_at: u64 },
+    Revoked { at: u64 },
+}
+
+impl Record {
+    fn stamp(&self) -> u64 {
+        match self {
+            Self::Account { saved_at, .. } => *saved_at,
+            Self::Revoked { at } => *at,
+        }
+    }
+
+    fn into_account(self) -> Option<Account> {
+        match self {
+            Self::Account { account, .. } => Some(account),
+            Self::Revoked { .. } => None,
+        }
+    }
+}
+
+fn decode_record(raw: &str) -> Result<Record, IpaError> {
+    let value: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|e| IpaError::Other(format!("failed to parse stored account: {e}")))?;
+    if let Some(at) = value
+        .get(REVOKED_AT_KEY)
+        .and_then(serde_json::Value::as_u64)
+    {
+        return Ok(Record::Revoked { at });
+    }
+    // Records written before timestamps existed count as the oldest possible.
+    let saved_at = value
+        .get(SAVED_AT_KEY)
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let account = serde_json::from_value(value)
+        .map_err(|e| IpaError::Other(format!("failed to parse stored account: {e}")))?;
+    Ok(Record::Account { account, saved_at })
+}
+
+fn encode_account(account: &Account) -> Result<String, IpaError> {
+    let mut value = serde_json::to_value(account)
+        .map_err(|e| IpaError::Other(format!("failed to serialize account: {e}")))?;
+    if let Some(fields) = value.as_object_mut() {
+        fields.insert(SAVED_AT_KEY.to_string(), next_stamp().into());
+    }
+    Ok(value.to_string())
+}
+
+fn encode_tombstone() -> String {
+    serde_json::json!({ REVOKED_AT_KEY: next_stamp() }).to_string()
+}
+
+/// Milliseconds since the Unix epoch, strictly increasing within this process so
+/// two writes made in the same millisecond still order correctly.
+fn next_stamp() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut prev = LAST.load(Ordering::Relaxed);
+    loop {
+        let next = now.max(prev + 1);
+        match LAST.compare_exchange_weak(prev, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(actual) => prev = actual,
+        }
+    }
 }
 
 struct PlatformBackend;
@@ -113,8 +196,8 @@ impl NativeBackend for PlatformBackend {
         native::delete(service, account)
     }
 
-    fn take_legacy(&self, service: &str, account: &str) -> Option<String> {
-        native::take_legacy(service, account)
+    fn read_legacy(&self, service: &str, account: &str) -> Option<String> {
+        native::read_legacy(service, account)
     }
 
     fn clear_legacy(&self, service: &str, account: &str) {
@@ -153,8 +236,7 @@ fn store_account_with(
     file_path: Result<PathBuf, IpaError>,
     account: &Account,
 ) -> Result<StoreLocation, IpaError> {
-    let json = serde_json::to_string(account)
-        .map_err(|e| IpaError::Other(format!("failed to serialize account: {e}")))?;
+    let json = encode_account(account)?;
 
     match mode {
         StoreMode::File => {
@@ -171,13 +253,13 @@ fn store_account_with(
                 .store(SERVICE_NAME, ACCOUNT_KEY, &json)
                 .map_err(|e| IpaError::Credential(e.into_message()))?;
             backend.clear_legacy(SERVICE_NAME, ACCOUNT_KEY);
-            cleanup_stale_file_best_effort(file_path);
+            cleanup_stale_file_best_effort(file_path.as_deref().ok());
             Ok(StoreLocation::Native)
         }
         StoreMode::Auto => match backend.store(SERVICE_NAME, ACCOUNT_KEY, &json) {
             Ok(()) => {
                 backend.clear_legacy(SERVICE_NAME, ACCOUNT_KEY);
-                cleanup_stale_file_best_effort(file_path);
+                cleanup_stale_file_best_effort(file_path.as_deref().ok());
                 Ok(StoreLocation::Native)
             }
             Err(NativeError::Unavailable(native_err)) => {
@@ -195,6 +277,8 @@ fn store_account_with(
                         "native credential store unavailable ({native_err}), and fallback failed ({file_err})"
                     ))
                 })?;
+                // An older native entry that cannot be deleted now is still shadowed:
+                // the fallback file carries a newer timestamp.
                 if let Err(del_err) = backend.delete(SERVICE_NAME, ACCOUNT_KEY) {
                     tracing::debug!(
                         "unable to clear stale native credential after file fallback: {del_err}"
@@ -208,9 +292,9 @@ fn store_account_with(
     }
 }
 
-fn cleanup_stale_file_best_effort(file_path: Result<PathBuf, IpaError>) {
-    if let Ok(path) = file_path
-        && let Err(err) = delete_file(&path)
+fn cleanup_stale_file_best_effort(file_path: Option<&Path>) {
+    if let Some(path) = file_path
+        && let Err(err) = delete_file(path)
     {
         tracing::warn!(
             "saved credentials to native store, but failed to remove stale fallback file {}: {err}",
@@ -224,84 +308,121 @@ fn load_account_with(
     mode: StoreMode,
     file_path: Result<PathBuf, IpaError>,
 ) -> Result<Option<Account>, IpaError> {
-    let json = match mode {
+    match mode {
         StoreMode::File => {
             let path = file_path?;
-            match load_from_file(&path)? {
-                Some(secret) => Some(secret),
-                None => {
-                    let legacy = backend.take_legacy(SERVICE_NAME, ACCOUNT_KEY);
-                    if let Some(ref secret) = legacy {
-                        let _ = store_to_file(&path, secret);
-                    }
-                    legacy
-                }
+            if let Some(raw) = load_from_file(&path)? {
+                return Ok(decode_record(&raw)?.into_account());
             }
+            Ok(migrate_legacy(backend, |json| store_to_file(&path, json)))
         }
-        StoreMode::Keyring => match backend
-            .load(SERVICE_NAME, ACCOUNT_KEY)
-            .map_err(|e| IpaError::Credential(e.into_message()))?
-        {
-            Some(secret) => Some(secret),
-            None => {
-                let legacy = backend.take_legacy(SERVICE_NAME, ACCOUNT_KEY);
-                if let Some(ref secret) = legacy {
-                    let _ = backend.store(SERVICE_NAME, ACCOUNT_KEY, secret);
-                }
-                legacy
+        StoreMode::Keyring => {
+            let native = backend
+                .load(SERVICE_NAME, ACCOUNT_KEY)
+                .map_err(|e| IpaError::Credential(e.into_message()))?;
+            if let Some(raw) = native {
+                return Ok(decode_record(&raw)?.into_account());
             }
-        },
-        StoreMode::Auto => {
-            // Query native store first so a freshly written native credential is
-            // never shadowed by an unremovable stale fallback file (e.g. owned by
-            // root or locked by another process).
-            match backend.load(SERVICE_NAME, ACCOUNT_KEY) {
-                Ok(Some(secret)) => Some(secret),
-                Ok(None) => {
-                    let from_file = match file_path {
-                        Ok(ref path) => load_from_file(path)?,
-                        Err(_) => None,
-                    };
-                    match from_file {
-                        Some(secret) => Some(secret),
-                        None => {
-                            let legacy = backend.take_legacy(SERVICE_NAME, ACCOUNT_KEY);
-                            if let Some(ref secret) = legacy {
-                                let _ = backend.store(SERVICE_NAME, ACCOUNT_KEY, secret);
-                            }
-                            legacy
-                        }
-                    }
-                }
-                Err(NativeError::Unavailable(err)) => {
-                    tracing::debug!("native credential store unavailable ({err})");
-                    let path = file_path?;
-                    match load_from_file(&path)? {
-                        Some(secret) => Some(secret),
-                        None => {
-                            let legacy = backend.take_legacy(SERVICE_NAME, ACCOUNT_KEY);
-                            if let Some(ref secret) = legacy {
-                                let _ = store_to_file(&path, secret);
-                            }
-                            legacy
-                        }
-                    }
-                }
-                Err(NativeError::Failed(err)) => {
-                    return Err(IpaError::Credential(err));
-                }
-            }
+            Ok(migrate_legacy(backend, |json| {
+                store_natively(backend, json)
+            }))
         }
+        StoreMode::Auto => load_auto(backend, file_path),
+    }
+}
+
+/// Loads from whichever of the native entry and `credentials.json` was written
+/// last. Either one can be stale: a file the native write could not remove, or a
+/// native entry a file fallback (or revoke) could not reach.
+fn load_auto(
+    backend: &dyn NativeBackend,
+    file_path: Result<PathBuf, IpaError>,
+) -> Result<Option<Account>, IpaError> {
+    let native = match backend.load(SERVICE_NAME, ACCOUNT_KEY) {
+        Ok(raw) => Some(raw.as_deref().map(decode_record).transpose()?),
+        Err(NativeError::Unavailable(err)) => {
+            tracing::debug!("native credential store unavailable ({err})");
+            None
+        }
+        Err(NativeError::Failed(err)) => return Err(IpaError::Credential(err)),
+    };
+    let native_reachable = native.is_some();
+    let native = native.flatten();
+
+    let path = match file_path {
+        Ok(path) => Some(path),
+        Err(err) if !native_reachable => return Err(err),
+        Err(_) => None,
+    };
+    let file = match &path {
+        Some(path) => load_from_file(path)?
+            .as_deref()
+            .map(decode_record)
+            .transpose()?,
+        None => None,
     };
 
-    match json {
-        Some(raw) => {
-            let account: Account = serde_json::from_str(&raw)
-                .map_err(|e| IpaError::Other(format!("failed to parse stored account: {e}")))?;
-            Ok(Some(account))
+    match (native, file) {
+        (None, None) if native_reachable => Ok(migrate_legacy(backend, |json| {
+            store_natively(backend, json)
+        })),
+        // Without a native store, keep reading the legacy entry in place rather than
+        // silently copying it into a plaintext file.
+        (None, None) => Ok(backend
+            .read_legacy(SERVICE_NAME, ACCOUNT_KEY)
+            .and_then(|raw| decode_record(&raw).ok())
+            .and_then(Record::into_account)),
+        (Some(native), Some(file)) if file.stamp() > native.stamp() => {
+            // The newer file supersedes the native entry; finish the job a fallback
+            // save or revoke could not do at the time.
+            if backend.delete(SERVICE_NAME, ACCOUNT_KEY).is_ok()
+                && matches!(file, Record::Revoked { .. })
+            {
+                cleanup_stale_file_best_effort(path.as_deref());
+            }
+            Ok(file.into_account())
         }
-        None => Ok(None),
+        (Some(native), file) => {
+            if file.is_some() {
+                cleanup_stale_file_best_effort(path.as_deref());
+            }
+            Ok(native.into_account())
+        }
+        (None, Some(file)) => {
+            if native_reachable && matches!(file, Record::Revoked { .. }) {
+                // Nothing left for the tombstone to shadow.
+                cleanup_stale_file_best_effort(path.as_deref());
+            }
+            Ok(file.into_account())
+        }
     }
+}
+
+fn store_natively(backend: &dyn NativeBackend, json: &str) -> Result<(), IpaError> {
+    backend
+        .store(SERVICE_NAME, ACCOUNT_KEY, json)
+        .map_err(|e| IpaError::Credential(e.into_message()))
+}
+
+/// Copies a v0.2.0 credential into the current store and invalidates the legacy
+/// entry only once that copy is saved, so a failed write never loses it.
+fn migrate_legacy(
+    backend: &dyn NativeBackend,
+    persist: impl FnOnce(&str) -> Result<(), IpaError>,
+) -> Option<Account> {
+    let raw = backend.read_legacy(SERVICE_NAME, ACCOUNT_KEY)?;
+    let account = match decode_record(&raw) {
+        Ok(record) => record.into_account()?,
+        Err(err) => {
+            tracing::debug!("ignoring unreadable legacy credential: {err}");
+            return None;
+        }
+    };
+    match encode_account(&account).and_then(|json| persist(&json)) {
+        Ok(()) => backend.clear_legacy(SERVICE_NAME, ACCOUNT_KEY),
+        Err(err) => tracing::debug!("keeping legacy credential; migration failed: {err}"),
+    }
+    Some(account)
 }
 
 fn delete_account_with(
@@ -314,39 +435,48 @@ fn delete_account_with(
     match mode {
         StoreMode::File => {
             let path = file_path?;
-            delete_file(&path)?;
-            if let Err(err) = backend.delete(SERVICE_NAME, ACCOUNT_KEY) {
-                tracing::debug!("unable to clear native store during file-mode revoke: {err}");
+            match backend.delete(SERVICE_NAME, ACCOUNT_KEY) {
+                Ok(()) => delete_file(&path),
+                Err(err) => {
+                    tracing::debug!("unable to clear native store during file-mode revoke: {err}");
+                    store_to_file(&path, &encode_tombstone())
+                }
             }
-            Ok(())
         }
         StoreMode::Keyring => {
             backend
                 .delete(SERVICE_NAME, ACCOUNT_KEY)
                 .map_err(|e| IpaError::Credential(e.into_message()))?;
-            cleanup_stale_file_best_effort(file_path);
+            cleanup_stale_file_best_effort(file_path.as_deref().ok());
             Ok(())
         }
-        StoreMode::Auto => {
-            let native_result = backend.delete(SERVICE_NAME, ACCOUNT_KEY);
-            let file_result = match file_path {
+        StoreMode::Auto => match backend.delete(SERVICE_NAME, ACCOUNT_KEY) {
+            Ok(()) => match file_path {
                 Ok(path) => delete_file(&path),
-                Err(err) => match &native_result {
-                    Ok(()) => Ok(()),
-                    Err(_) => Err(err),
-                },
-            };
-
-            file_result?;
-            match native_result {
-                Ok(()) => Ok(()),
-                Err(NativeError::Unavailable(err)) => {
-                    tracing::debug!("native credential delete skipped (store unavailable): {err}");
-                    Ok(())
+                Err(_) => Ok(()),
+            },
+            Err(native_err) => {
+                // Leave a tombstone so a native entry this run cannot reach is treated
+                // as revoked, and deleted, once the native store is reachable again.
+                let path = file_path.map_err(|dir_err| {
+                    IpaError::Credential(format!(
+                        "failed to revoke native credential ({native_err}), and file fallback is unavailable: {dir_err}"
+                    ))
+                })?;
+                store_to_file(&path, &encode_tombstone())?;
+                match native_err {
+                    NativeError::Unavailable(err) => {
+                        tracing::debug!(
+                            "native credential delete deferred (store unavailable): {err}"
+                        );
+                        Ok(())
+                    }
+                    NativeError::Failed(err) => Err(IpaError::Credential(format!(
+                        "ipatool will no longer use the saved credentials, but the native credential store entry could not be deleted: {err}"
+                    ))),
                 }
-                Err(NativeError::Failed(err)) => Err(IpaError::Credential(err)),
             }
-        }
+        },
     }
 }
 
@@ -428,6 +558,7 @@ fn delete_file(path: &Path) -> Result<(), IpaError> {
 
 /// Removes orphaned `<filename>.*.partial` files left behind by an earlier killed
 /// process (e.g. `SIGKILL` in a container) so plaintext partial files never linger.
+/// Recent ones are left alone: they may belong to another process mid-write.
 fn sweep_stale_partials(parent: &Path, target: &Path) {
     let Some(base_name) = target.file_name().and_then(|n| n.to_str()) else {
         return;
@@ -438,10 +569,16 @@ fn sweep_stale_partials(parent: &Path, target: &Path) {
     };
     for entry in entries.flatten() {
         let file_name = entry.file_name();
-        if let Some(name) = file_name.to_str()
-            && name.starts_with(&prefix)
-            && name.ends_with(".partial")
-        {
+        let is_partial = file_name
+            .to_str()
+            .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".partial"));
+        let is_stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= STALE_PARTIAL_AGE);
+        if is_partial && is_stale {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -449,8 +586,9 @@ fn sweep_stale_partials(parent: &Path, target: &Path) {
 
 #[cfg(any(target_os = "linux", test))]
 const LINUX_HEADLESS_TIMEOUT: Duration = Duration::from_secs(2);
+/// Long enough for a person at the desktop to type the keyring unlock password.
 #[cfg(any(target_os = "linux", test))]
-const LINUX_GUI_TIMEOUT: Duration = Duration::from_secs(15);
+const LINUX_GUI_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[cfg(any(target_os = "linux", test))]
 fn linux_timeout_for_session(
@@ -470,20 +608,32 @@ fn linux_timeout_for_session(
     }
 }
 
+/// Runs `f` on a worker thread and stops waiting after `timeout`.
+///
+/// A worker that times out keeps running, so workers run one at a time: a later
+/// operation (such as the delete of a logout) waits until an abandoned earlier one
+/// (such as a store blocked on an unlock prompt) has finished and cannot land
+/// after it.
 #[cfg(any(target_os = "linux", test))]
 fn run_with_timeout<T, F>(timeout: Duration, f: F) -> Result<T, NativeError>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, NativeError> + Send + 'static,
 {
+    static WORKER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        let _serial = WORKER_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _ = tx.send(f());
     });
     match rx.recv_timeout(timeout) {
         Ok(result) => result,
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(NativeError::Failed(format!(
-            "secret service timed out after {}s (keyring may be locked)",
+            "secret service did not respond within {}s (the keyring may be locked or waiting \
+             for an unlock prompt); the request may still complete later",
             timeout.as_secs()
         ))),
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(NativeError::Failed(
@@ -516,18 +666,66 @@ fn classify_linux_secret_service_error(msg: String) -> NativeError {
 
 #[cfg(any(windows, test))]
 fn classify_windows_error_message(is_no_storage_access: bool, msg: String) -> NativeError {
+    const ERROR_NOT_SUPPORTED: u32 = 50;
+    const ERROR_NO_SUCH_LOGON_SESSION: u32 = 1312;
+
     // `keyring` on Windows maps `ERROR_NO_SUCH_LOGON_SESSION` (1312) — typical in
     // OpenSSH sessions, scheduled batch tasks, and Windows Server Core containers —
-    // to `keyring::Error::NoStorageAccess("Windows ERROR_NO_SUCH_LOGON_SESSION")`.
+    // to `keyring::Error::NoStorageAccess("Windows ERROR_NO_SUCH_LOGON_SESSION")`,
+    // and formats other codes as `Windows error code <n>`.
     if is_no_storage_access
         || msg.contains("ERROR_NO_SUCH_LOGON_SESSION")
-        || msg.contains("error code 1312")
-        || msg.contains("error code 50")
+        || matches!(
+            windows_error_code(&msg),
+            Some(ERROR_NOT_SUPPORTED | ERROR_NO_SUCH_LOGON_SESSION)
+        )
     {
         NativeError::Unavailable(msg)
     } else {
         NativeError::Failed(msg)
     }
+}
+
+/// Parses the whole number after `error code ` in a `keyring` Windows error message.
+#[cfg(any(windows, test))]
+fn windows_error_code(msg: &str) -> Option<u32> {
+    const MARKER: &str = "error code ";
+    let rest = &msg[msg.rfind(MARKER)? + MARKER.len()..];
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}
+
+#[cfg(any(target_os = "macos", test))]
+const BINARY_TAG_PREFIX: &str = "ipatool-bin:";
+
+/// Splits a keychain binary tag (`ipatool-bin:<fingerprint>[:<path>]`) into its
+/// fingerprint and executable path.
+#[cfg(any(target_os = "macos", test))]
+fn parse_binary_tag(tag: &str) -> Option<(&str, Option<&str>)> {
+    let rest = tag.strip_prefix(BINARY_TAG_PREFIX)?;
+    Some(match rest.split_once(':') {
+        Some((fingerprint, path)) if !path.is_empty() => (fingerprint, Some(path)),
+        Some((fingerprint, _)) => (fingerprint, None),
+        None => (rest, None),
+    })
+}
+
+/// Whether a keychain entry bound to another `ipatool` build should be re-bound to
+/// the current one after it has been read.
+///
+/// Re-binding takes access away from the other build, so it only happens when
+/// that build is gone (replaced by an upgrade or removed) or unknown. A build
+/// still installed elsewhere keeps its access; otherwise two installed builds
+/// would take the entry from each other and prompt on every switch.
+#[cfg(any(target_os = "macos", test))]
+fn should_rebind_keychain_entry(owner_tag: Option<&str>, current_tag: &str) -> bool {
+    let Some((_, Some(owner_path))) = owner_tag.and_then(parse_binary_tag) else {
+        return true;
+    };
+    let current_path = parse_binary_tag(current_tag).and_then(|(_, path)| path);
+    current_path == Some(owner_path) || !Path::new(owner_path).exists()
 }
 
 #[cfg(target_os = "macos")]
@@ -542,18 +740,20 @@ mod native {
     use security_framework::os::macos::passwords::find_generic_password;
     use sha2::{Digest, Sha256};
 
-    use super::NativeError;
+    use super::{BINARY_TAG_PREFIX, NativeError, parse_binary_tag, should_rebind_keychain_entry};
 
     const ERR_SEC_NOT_AVAILABLE: i32 = -25291;
     const ERR_SEC_NO_SUCH_KEYCHAIN: i32 = -25294;
     const ERR_SEC_INVALID_KEYCHAIN: i32 = -25295;
     const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
+    /// No default keychain, e.g. under `sudo`, launchd daemons or a fresh CI user.
+    const ERR_SEC_NO_DEFAULT_KEYCHAIN: i32 = -25307;
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     enum EntryState {
         Missing,
         CurrentBinary,
-        OtherBinary,
+        OtherBinary { owner_tag: Option<String> },
     }
 
     pub fn store(service: &str, account: &str, secret: &str) -> Result<(), NativeError> {
@@ -571,7 +771,7 @@ mod native {
         delete_from_keychain(&keychain, service, account)
     }
 
-    pub fn take_legacy(_service: &str, _account: &str) -> Option<String> {
+    pub fn read_legacy(_service: &str, _account: &str) -> Option<String> {
         None
     }
 
@@ -582,19 +782,21 @@ mod native {
             .map_err(|e| decode_macos_error("open user keychain", e))
     }
 
-    /// Fingerprint of the running `ipatool` executable stored in `kSecAttrComment`.
+    /// Fingerprint and path of the running `ipatool` executable, stored in
+    /// `kSecAttrComment` as `ipatool-bin:<fingerprint>:<path>`.
     ///
     /// Entries created via `SecKeychainAddGenericPassword` trust only the creating
     /// binary's code-signature (`cdhash`), preventing other user processes or
     /// `/usr/bin/security` from silently reading the password. Recording the binary
-    /// fingerprint in `icmt` lets `load_from_keychain` detect entries created by an
-    /// older `ipatool` build and immediately re-bind their ACL after a one-time read
-    /// approval so upgrades never loop-prompt.
+    /// in `icmt` lets `load_from_keychain` detect entries created by another build
+    /// and, when that build has been replaced, re-bind their ACL after a one-time
+    /// read approval so upgrades never loop-prompt.
     pub(super) fn current_binary_tag() -> &'static str {
         static TAG: OnceLock<String> = OnceLock::new();
         TAG.get_or_init(|| {
-            let bytes = std::env::current_exe()
-                .ok()
+            let exe = std::env::current_exe().ok();
+            let bytes = exe
+                .as_ref()
                 .and_then(|p| std::fs::read(p).ok())
                 .unwrap_or_default();
             let digest = Sha256::digest(&bytes);
@@ -603,7 +805,11 @@ mod native {
                 use std::fmt::Write;
                 let _ = write!(&mut hex, "{b:02x}");
             }
-            format!("ipatool-bin:{hex}")
+            let path = exe
+                .and_then(|p| p.canonicalize().ok())
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            format!("{BINARY_TAG_PREFIX}{hex}:{path}")
         })
     }
 
@@ -631,7 +837,7 @@ mod native {
                 let _ = delete_raw(keychain, service, &staging_account(account));
                 Ok(())
             }
-            EntryState::OtherBinary => {
+            EntryState::OtherBinary { .. } => {
                 replace_other_binary_entry(keychain, service, account, secret, binary_tag)
             }
         }
@@ -658,15 +864,16 @@ mod native {
                 }
                 Ok(Some(secret))
             }
-            state @ (EntryState::CurrentBinary | EntryState::OtherBinary) => {
+            state => {
                 let Some(secret) = read_entry_secret(keychain, service, account)? else {
                     return Ok(None);
                 };
-                if state == EntryState::OtherBinary
+                if let EntryState::OtherBinary { owner_tag } = state
+                    && should_rebind_keychain_entry(owner_tag.as_deref(), binary_tag)
                     && let Err(err) =
                         replace_other_binary_entry(keychain, service, account, &secret, binary_tag)
                 {
-                    tracing::debug!("skipping legacy keychain entry ACL migration: {err}");
+                    tracing::debug!("skipping keychain entry ACL migration: {err}");
                 }
                 Ok(Some(secret))
             }
@@ -781,10 +988,20 @@ mod native {
         account: &str,
         binary_tag: &str,
     ) -> Result<EntryState, NativeError> {
+        let current = parse_binary_tag(binary_tag).map(|(fingerprint, _)| fingerprint);
         match find_entry_comment(keychain, service, account)? {
             None => Ok(EntryState::Missing),
-            Some(Some(comment)) if comment == binary_tag => Ok(EntryState::CurrentBinary),
-            Some(_) => Ok(EntryState::OtherBinary),
+            Some(comment)
+                if current.is_some()
+                    && comment
+                        .as_deref()
+                        .and_then(parse_binary_tag)
+                        .map(|(fingerprint, _)| fingerprint)
+                        == current =>
+            {
+                Ok(EntryState::CurrentBinary)
+            }
+            Some(owner_tag) => Ok(EntryState::OtherBinary { owner_tag }),
         }
     }
 
@@ -820,9 +1037,10 @@ mod native {
     fn decode_macos_error(op: &str, err: SecError) -> NativeError {
         let msg = format!("{op}: {err} (OSStatus {})", err.code());
         match err.code() {
-            ERR_SEC_NOT_AVAILABLE | ERR_SEC_NO_SUCH_KEYCHAIN | ERR_SEC_INVALID_KEYCHAIN => {
-                NativeError::Unavailable(msg)
-            }
+            ERR_SEC_NOT_AVAILABLE
+            | ERR_SEC_NO_SUCH_KEYCHAIN
+            | ERR_SEC_INVALID_KEYCHAIN
+            | ERR_SEC_NO_DEFAULT_KEYCHAIN => NativeError::Unavailable(msg),
             _ => NativeError::Failed(msg),
         }
     }
@@ -905,16 +1123,16 @@ mod native {
         format!("keyring-rs:{account}@{service}")
     }
 
-    /// Reads and invalidates a `v0.2.0` kernel `keyutils` entry if one is still
-    /// present in the session or persistent keyring.
-    pub fn take_legacy(service: &str, account: &str) -> Option<String> {
+    /// Reads a `v0.2.0` kernel `keyutils` entry if one is still present in the
+    /// session or persistent keyring. The entry stays valid until
+    /// [`clear_legacy`] runs after its migration has been saved.
+    pub fn read_legacy(service: &str, account: &str) -> Option<String> {
         let session = KeyRing::from_special_id(KeyRingIdentifier::Session, false).ok()?;
         let _ = KeyRing::get_persistent(KeyRingIdentifier::Session);
         let key = session
             .search(&legacy_keyutils_description(service, account))
             .ok()?;
         let bytes = key.read_to_vec().ok()?;
-        let _ = key.invalidate();
         String::from_utf8(bytes).ok()
     }
 
@@ -962,7 +1180,7 @@ mod native {
         }
     }
 
-    pub fn take_legacy(_service: &str, _account: &str) -> Option<String> {
+    pub fn read_legacy(_service: &str, _account: &str) -> Option<String> {
         None
     }
 
@@ -991,7 +1209,7 @@ mod native {
         ))
     }
 
-    pub fn take_legacy(_service: &str, _account: &str) -> Option<String> {
+    pub fn read_legacy(_service: &str, _account: &str) -> Option<String> {
         None
     }
 
@@ -1105,8 +1323,8 @@ mod tests {
             Ok(())
         }
 
-        fn take_legacy(&self, _service: &str, _account: &str) -> Option<String> {
-            self.legacy_value.lock().unwrap().take()
+        fn read_legacy(&self, _service: &str, _account: &str) -> Option<String> {
+            self.legacy_value.lock().unwrap().clone()
         }
 
         fn clear_legacy(&self, _service: &str, _account: &str) {
@@ -1172,11 +1390,102 @@ mod tests {
         assert_eq!(loaded.password, account.password);
 
         delete_account_with(&backend, StoreMode::Auto, Ok(file_path.clone())).expect("delete");
-        assert!(!file_path.exists());
+        let leftover = std::fs::read_to_string(&file_path).expect("revoke tombstone");
+        assert!(leftover.contains(REVOKED_AT_KEY));
+        assert!(
+            !leftover.contains("s3cr3t!"),
+            "tombstone must not keep secrets"
+        );
         assert!(
             load_account_with(&backend, StoreMode::Auto, Ok(file_path))
                 .expect("load after delete")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn auto_load_prefers_whichever_store_was_written_last() {
+        let tmp = TempTestDir::new("newest-wins");
+        let file_path = tmp.cred_file();
+        let backend = MockNative::default();
+
+        store_account_with(
+            &backend,
+            StoreMode::Auto,
+            Ok(file_path.clone()),
+            &sample_account("Native A"),
+        )
+        .unwrap();
+
+        // Native store unreachable (e.g. SSH without D-Bus): B goes to the file and
+        // the stale native A cannot be deleted.
+        backend.set_locked(Some(NativeError::Unavailable("no dbus".to_string())));
+        let loc = store_account_with(
+            &backend,
+            StoreMode::Auto,
+            Ok(file_path.clone()),
+            &sample_account("File B"),
+        )
+        .unwrap();
+        assert_eq!(loc, StoreLocation::File(file_path.clone()));
+        assert!(backend.value.lock().unwrap().is_some());
+
+        // Back on the desktop, the newer file wins and the stale entry is removed.
+        backend.set_locked(None);
+        let loaded = load_account_with(&backend, StoreMode::Auto, Ok(file_path.clone()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.name, "File B");
+        assert!(backend.value.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn auto_revoke_without_native_store_is_not_undone_when_it_returns() {
+        let tmp = TempTestDir::new("deferred-revoke");
+        let file_path = tmp.cred_file();
+        let backend = MockNative::default();
+
+        store_account_with(
+            &backend,
+            StoreMode::Auto,
+            Ok(file_path.clone()),
+            &sample_account("Desktop A"),
+        )
+        .unwrap();
+
+        backend.set_locked(Some(NativeError::Unavailable("no dbus".to_string())));
+        delete_account_with(&backend, StoreMode::Auto, Ok(file_path.clone()))
+            .expect("revoke while native store is unreachable");
+        assert!(
+            load_account_with(&backend, StoreMode::Auto, Ok(file_path.clone()))
+                .unwrap()
+                .is_none()
+        );
+
+        backend.set_locked(None);
+        assert!(
+            load_account_with(&backend, StoreMode::Auto, Ok(file_path.clone()))
+                .unwrap()
+                .is_none(),
+            "stale native entry must stay revoked"
+        );
+        assert!(backend.value.lock().unwrap().is_none());
+        assert!(!file_path.exists(), "tombstone is removed once applied");
+
+        // A later login wins over an older tombstone.
+        store_account_with(
+            &backend,
+            StoreMode::Auto,
+            Ok(file_path.clone()),
+            &sample_account("Desktop B"),
+        )
+        .unwrap();
+        assert_eq!(
+            load_account_with(&backend, StoreMode::Auto, Ok(file_path))
+                .unwrap()
+                .unwrap()
+                .name,
+            "Desktop B"
         );
     }
 
@@ -1317,9 +1626,21 @@ mod tests {
         let parent = file_path.parent().unwrap();
         std::fs::create_dir_all(parent).unwrap();
 
-        let orphan = parent.join("credentials.json.1.0.partial");
-        std::fs::write(&orphan, b"leftover-plaintext").unwrap();
-        assert!(orphan.exists());
+        let make_orphan = |name: &str| {
+            let path = parent.join(name);
+            std::fs::write(&path, b"leftover-plaintext").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(SystemTime::now() - 2 * STALE_PARTIAL_AGE)
+                .unwrap();
+            path
+        };
+        let orphan = make_orphan("credentials.json.1.0.partial");
+        // Another process's in-flight write must survive the sweep.
+        let in_flight = parent.join("credentials.json.0123456789abcdef.partial");
+        std::fs::write(&in_flight, b"in-flight").unwrap();
 
         let backend = MockNative::unavailable("headless");
         store_account_with(
@@ -1330,9 +1651,9 @@ mod tests {
         )
         .expect("store");
         assert!(!orphan.exists(), "orphaned .partial file must be swept");
+        assert!(in_flight.exists(), "recent .partial file must be kept");
 
-        let orphan2 = parent.join("credentials.json.deadbeef.partial");
-        std::fs::write(&orphan2, b"leftover-2").unwrap();
+        let orphan2 = make_orphan("credentials.json.deadbeef.partial");
         delete_account_with(&backend, StoreMode::Auto, Ok(file_path)).expect("delete");
         assert!(
             !orphan2.exists(),
@@ -1341,24 +1662,58 @@ mod tests {
     }
 
     #[test]
-    fn migrates_and_clears_legacy_backend_entries() {
+    fn legacy_entry_is_cleared_only_after_its_migration_is_saved() {
         let tmp = TempTestDir::new("legacy-migration");
         let file_path = tmp.cred_file();
-        let backend = MockNative::unavailable("no dbus");
         let legacy_json = serde_json::to_string(&sample_account("Legacy Keyutils")).unwrap();
-        *backend.legacy_value.lock().unwrap() = Some(legacy_json);
+
+        // Native store reachable but failing (locked collection): keep the legacy
+        // entry so the next run can still log in.
+        let backend = MockNative::default();
+        *backend.legacy_value.lock().unwrap() = Some(legacy_json.clone());
+        *backend.store_error.lock().unwrap() =
+            Some(NativeError::Failed("collection is locked".to_string()));
+        let loaded = load_account_with(&backend, StoreMode::Auto, Ok(file_path.clone()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.name, "Legacy Keyutils");
+        assert!(backend.legacy_value.lock().unwrap().is_some());
+
+        // Once the copy is saved natively, the legacy entry is invalidated.
+        *backend.store_error.lock().unwrap() = None;
+        load_account_with(&backend, StoreMode::Auto, Ok(file_path.clone()))
+            .unwrap()
+            .unwrap();
+        assert!(backend.legacy_value.lock().unwrap().is_none());
+        assert!(backend.value.lock().unwrap().is_some());
+        assert!(!file_path.exists());
+    }
+
+    #[test]
+    fn legacy_entry_is_read_in_place_without_a_native_store() {
+        let tmp = TempTestDir::new("legacy-headless");
+        let file_path = tmp.cred_file();
+        let backend = MockNative::unavailable("no dbus");
+        *backend.legacy_value.lock().unwrap() =
+            Some(serde_json::to_string(&sample_account("Legacy Keyutils")).unwrap());
 
         let loaded = load_account_with(&backend, StoreMode::Auto, Ok(file_path.clone()))
-            .expect("load migrated")
-            .expect("account");
+            .unwrap()
+            .unwrap();
         assert_eq!(loaded.name, "Legacy Keyutils");
+        assert!(backend.legacy_value.lock().unwrap().is_some());
         assert!(
-            backend.legacy_value.lock().unwrap().is_none(),
-            "legacy entry must be invalidated upon migration"
+            !file_path.exists(),
+            "migration must not silently write a plaintext file"
         );
+
+        // A revoke still invalidates it.
+        delete_account_with(&backend, StoreMode::Auto, Ok(file_path.clone())).unwrap();
+        assert!(backend.legacy_value.lock().unwrap().is_none());
         assert!(
-            file_path.exists(),
-            "migrated credential must be persisted to fallback file"
+            load_account_with(&backend, StoreMode::Auto, Ok(file_path))
+                .unwrap()
+                .is_none()
         );
     }
 
@@ -1428,13 +1783,81 @@ mod tests {
             classify_windows_error_message(false, "Windows error code 5".to_string()),
             NativeError::Failed(_)
         ));
+        assert!(matches!(
+            classify_windows_error_message(
+                false,
+                "Platform secure storage failure: Windows error code 50".to_string()
+            ),
+            NativeError::Unavailable(_)
+        ));
+        for other in ["Windows error code 500", "Windows error code 5023"] {
+            assert!(
+                matches!(
+                    classify_windows_error_message(false, other.to_string()),
+                    NativeError::Failed(_)
+                ),
+                "{other} must not count as unavailable"
+            );
+        }
+    }
 
-        let err = run_with_timeout(Duration::from_millis(50), || {
-            std::thread::sleep(Duration::from_millis(250));
+    #[test]
+    fn timed_out_worker_finishes_before_the_next_operation_runs() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let finished = Arc::new(AtomicBool::new(false));
+        let worker_finished = Arc::clone(&finished);
+        let err = run_with_timeout(Duration::from_millis(50), move || {
+            std::thread::sleep(Duration::from_millis(300));
+            worker_finished.store(true, Ordering::SeqCst);
             Ok::<(), NativeError>(())
         })
         .expect_err("blocked worker must time out");
-        assert!(err.to_string().contains("timed out"));
+        assert!(err.to_string().contains("did not respond"));
+
+        // A later operation (e.g. a logout's delete) must not overtake the
+        // abandoned one (e.g. a store waiting on an unlock prompt).
+        let observed = run_with_timeout(Duration::from_secs(10), move || {
+            Ok::<bool, NativeError>(finished.load(Ordering::SeqCst))
+        })
+        .unwrap();
+        assert!(observed);
+    }
+
+    #[test]
+    fn keychain_entries_are_rebound_only_when_their_build_is_gone() {
+        let current = "ipatool-bin:aaaaaaaaaaaaaaaa:/opt/ipatool/bin/ipatool";
+        assert_eq!(
+            parse_binary_tag(current),
+            Some(("aaaaaaaaaaaaaaaa", Some("/opt/ipatool/bin/ipatool")))
+        );
+        assert_eq!(
+            parse_binary_tag("ipatool-bin:bbbbbbbbbbbbbbbb"),
+            Some(("bbbbbbbbbbbbbbbb", None))
+        );
+        assert_eq!(parse_binary_tag("something else"), None);
+
+        // Untagged v0.2.0 entries and tags without a path are re-bound.
+        assert!(should_rebind_keychain_entry(None, current));
+        assert!(should_rebind_keychain_entry(
+            Some("ipatool-bin:bbbbbbbbbbbbbbbb"),
+            current
+        ));
+        // In-place upgrade: same path, new fingerprint.
+        assert!(should_rebind_keychain_entry(
+            Some("ipatool-bin:bbbbbbbbbbbbbbbb:/opt/ipatool/bin/ipatool"),
+            current
+        ));
+        // The owning build was removed.
+        assert!(should_rebind_keychain_entry(
+            Some("ipatool-bin:bbbbbbbbbbbbbbbb:/nonexistent/ipatool"),
+            current
+        ));
+        // Another build is still installed elsewhere: leave it its access.
+        let installed = std::env::current_exe().unwrap();
+        let installed_tag = format!("ipatool-bin:bbbbbbbbbbbbbbbb:{}", installed.display());
+        assert!(!should_rebind_keychain_entry(Some(&installed_tag), current));
     }
 
     #[cfg(target_os = "macos")]
@@ -1554,6 +1977,33 @@ mod tests {
         assert_eq!(
             native::load_from_keychain(kc, service, "account", tag).expect("load after delete"),
             None
+        );
+
+        // 4. An entry bound to another build that is still installed is read but
+        //    left bound to it; one whose build is gone is re-bound to this build.
+        let other_installed = "ipatool-bin:0000000000000000:/usr/bin/true";
+        native::store_in_keychain(kc, service, "account", &legacy_json, other_installed)
+            .expect("seed entry of another installed build");
+        assert_eq!(
+            native::load_from_keychain(kc, service, "account", tag).expect("read other build"),
+            Some(legacy_json.clone())
+        );
+        assert_eq!(
+            native::find_entry_comment(kc, service, "account").expect("comment kept"),
+            Some(Some(other_installed.to_string()))
+        );
+
+        native::delete_from_keychain(kc, service, "account").expect("reset");
+        let other_removed = "ipatool-bin:0000000000000000:/nonexistent/ipatool";
+        native::store_in_keychain(kc, service, "account", &legacy_json, other_removed)
+            .expect("seed entry of a removed build");
+        assert_eq!(
+            native::load_from_keychain(kc, service, "account", tag).expect("read removed build"),
+            Some(legacy_json)
+        );
+        assert_eq!(
+            native::find_entry_comment(kc, service, "account").expect("comment re-bound"),
+            Some(Some(tag.to_string()))
         );
     }
 }
