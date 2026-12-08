@@ -39,3 +39,8 @@ crossterm.workspace = true
 tui-input.workspace = true
 futures-util = "0.3"
 tokio-util.workspace = true
+qrcode = { version = "0.14", default-features = false }
+
+[dev-dependencies]
+plist = "1"
+zip = { version = "2", default-features = false, features = ["deflate"] }

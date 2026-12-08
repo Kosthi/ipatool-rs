@@ -74,7 +74,7 @@ fn render_content(f: &mut Frame, app: &mut App_, area: Rect) {
                     theme::label(),
                 )),
                 Line::from(Span::styled(
-                    "  Then d to download, p to purchase",
+                    "  Then d to download, i to OTA install, p to purchase",
                     theme::label(),
                 )),
             ]
@@ -214,6 +214,13 @@ fn render_detail(f: &mut Frame, app: &App_, area: Rect) {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(" download  ", theme::label()),
+            Span::styled(
+                "i",
+                Style::default()
+                    .fg(theme::ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" install  ", theme::label()),
             Span::styled(
                 "p",
                 Style::default()
