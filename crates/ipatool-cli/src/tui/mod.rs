@@ -374,7 +374,7 @@ async fn process_action(app: &mut App_, action: Action) {
             app.status_message = match location {
                 StoreLocation::Native => "Logged in successfully".to_string(),
                 StoreLocation::File(path) => {
-                    format!("Logged in (saved to {})", path.display())
+                    format!("Logged in (saved in plain text to {})", path.display())
                 }
             };
         }
