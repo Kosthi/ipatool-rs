@@ -139,10 +139,6 @@ impl AppleClient {
         self.account = Some(account);
     }
 
-    pub fn clear_account(&mut self) {
-        self.account = None;
-    }
-
     pub fn http(&self) -> &reqwest::Client {
         &self.http
     }

@@ -180,13 +180,13 @@ fn handle_downloads_normal(app: &mut App_, key: KeyEvent) {
 fn handle_account_normal(app: &mut App_, key: KeyEvent) {
     match key.code {
         KeyCode::Char('l') => {
-            if app.account.is_none() && app.auth_op.is_none() {
+            if app.account.is_none() {
                 app.input_mode = InputMode::LoginEmail;
                 app.login_error = None;
                 app.login_auth_code = tui_input::Input::default();
             }
         }
-        KeyCode::Char('r') if app.account.is_some() && app.auth_op.is_none() => {
+        KeyCode::Char('r') if app.account.is_some() => {
             app.action_tx.send(Action::Logout).ok();
         }
         _ => {}
@@ -288,7 +288,7 @@ mod tests {
     use ipatool_core::model::Platform;
 
     use super::*;
-    use crate::tui::app::{ActiveTab, App_, AuthOp, InputMode};
+    use crate::tui::app::{ActiveTab, App_, InputMode};
 
     fn test_app_with_rx() -> (App_, UnboundedReceiver<Action>) {
         let (action_tx, action_rx) = mpsc::unbounded_channel();
@@ -319,9 +319,6 @@ mod tests {
             download_semaphore: Arc::new(Semaphore::new(3)),
             next_download_id: 0,
             account: None,
-            auth_op: None,
-            auth_generation: Arc::new(std::sync::atomic::AtomicU64::new(1)),
-            auth_store_lock: Arc::new(Mutex::new(())),
             login_email: Input::default(),
             login_password: String::new(),
             login_auth_code: Input::default(),
@@ -393,32 +390,5 @@ mod tests {
 
         handle_key(&mut app, key(KeyCode::Up, KeyEventKind::Press));
         assert_eq!(app.input_mode, InputMode::LoginEmail);
-    }
-
-    #[test]
-    fn sign_in_and_out_keys_wait_for_a_running_auth_operation() {
-        let (mut app, mut action_rx) = test_app_with_rx();
-        app.active_tab = ActiveTab::Account;
-        app.auth_op = Some(AuthOp::LoggingOut);
-
-        handle_key(&mut app, key(KeyCode::Char('l'), KeyEventKind::Press));
-        assert_eq!(app.input_mode, InputMode::Normal);
-
-        app.account = Some(ipatool_core::model::Account {
-            email: "u@example.com".into(),
-            password_token: "tok".into(),
-            directory_services_id: "1".into(),
-            name: "User".into(),
-            store_front: "143441".into(),
-            pod: None,
-            password: None,
-        });
-        app.auth_op = Some(AuthOp::LoggingIn);
-        handle_key(&mut app, key(KeyCode::Char('r'), KeyEventKind::Press));
-        assert!(action_rx.try_recv().is_err());
-
-        app.auth_op = None;
-        handle_key(&mut app, key(KeyCode::Char('r'), KeyEventKind::Press));
-        assert!(matches!(action_rx.try_recv(), Ok(Action::Logout)));
     }
 }

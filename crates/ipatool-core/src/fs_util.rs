@@ -71,28 +71,12 @@ pub fn ensure_restricted_dir(dir: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Generates a randomized sibling `.partial` path for atomic writes.
-///
-/// Uses cryptographic randomness instead of `<pid>.<seq>` so container restarts
-/// where `ipatool` runs as PID 1 never collide with a crashed run's leftover
-/// file.
+/// A sibling `.partial` path for writing a file before renaming it into place.
 pub fn unique_temp_path(path: &Path) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-
-    let mut rand_bytes = [0u8; 8];
-    if getrandom::fill(&mut rand_bytes).is_err() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-        let fallback = nanos ^ ((std::process::id() as u64) << 32) ^ seq;
-        rand_bytes = fallback.to_le_bytes();
-    }
-
-    let token = u64::from_le_bytes(rand_bytes);
     let mut name = path.as_os_str().to_os_string();
-    name.push(format!(".{token:016x}.partial"));
+    name.push(format!(".{}.{seq}.partial", std::process::id()));
     PathBuf::from(name)
 }
 

@@ -38,21 +38,13 @@ pub enum Action {
 
     SubmitLogin,
     LoginSuccess {
-        generation: u64,
         account: Account,
         location: StoreLocation,
     },
-    LoginError {
-        generation: u64,
-        error: String,
-    },
+    LoginError(String),
     Logout,
-    LogoutComplete(LogoutOutcome),
-    AccountRefreshed {
-        generation: u64,
-        account: Account,
-        location: StoreLocation,
-    },
+    LogoutComplete(Result<(), String>),
+    AccountRefreshed(Account),
 
     Purchase(i64, String),
     PurchaseSuccess(String),
@@ -61,16 +53,4 @@ pub enum Action {
     ShowPopup(String),
     ClosePopup,
     StatusMessage(String),
-}
-
-#[derive(Debug)]
-pub enum LogoutOutcome {
-    /// No credentials remain stored. `warning` reports a partial failure that did
-    /// not leave a usable credential behind.
-    Done { warning: Option<String> },
-    /// Credentials are still stored; the session stays signed in as `account`.
-    Failed {
-        error: String,
-        account: Box<Account>,
-    },
 }

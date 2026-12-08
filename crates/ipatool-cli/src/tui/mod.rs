@@ -8,7 +8,6 @@ pub mod theme;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
@@ -25,6 +24,7 @@ use tokio::sync::Mutex;
 use tokio::sync::mpsc;
 
 use ipatool_core::client::AppleClient;
+use ipatool_core::credential::StoreLocation;
 
 use tokio_util::sync::CancellationToken;
 
@@ -33,21 +33,17 @@ use tokio::io::AsyncWriteExt;
 
 use crate::data_dir;
 
-use self::action::{Action, LogoutOutcome};
-use self::app::{ActiveTab, App_, AuthOp, DownloadStage, InputMode};
+use self::action::Action;
+use self::app::{ActiveTab, App_, DownloadStage, InputMode};
 use self::event::{Event, EventHandler};
 
 pub async fn run() -> Result<()> {
-    ipatool_core::credential::validate_store_config()
-        .context("invalid credential store configuration")?;
-
     let machine =
         ipatool_core::guid::generate_machine_identity().context("failed to generate GUID")?;
     let data_dir = data_dir()?;
     let cookie_path = data_dir.join("cookies.json");
-    let cache_dir = data_dir.join("cache");
 
-    let client = AppleClient::new(machine, Some(&cookie_path), cache_dir)
+    let client = AppleClient::new(machine, Some(&cookie_path), data_dir.join("cache"))
         .context("failed to create client")?;
 
     let (action_tx, action_rx) = mpsc::unbounded_channel::<Action>();
@@ -57,7 +53,7 @@ pub async fn run() -> Result<()> {
     eprintln!("Loading saved credentials...");
     let mut app = App_::new(client, action_tx.clone());
     // Ask for the credentials-file passphrase while the terminal is still free;
-    // without one, saving falls back to an error shown inside the TUI.
+    // without one, saving fails with an error shown inside the TUI.
     if let Err(err) = ipatool_core::credential::unlock_file_store() {
         tracing::debug!("credentials file stays locked: {err}");
     }
@@ -213,9 +209,6 @@ async fn process_action(app: &mut App_, action: Action) {
             let tx = app.action_tx.clone();
             let account = app.account.clone().unwrap();
             let semaphore = Arc::clone(&app.download_semaphore);
-            let auth_gen = Arc::clone(&app.auth_generation);
-            let auth_lock = Arc::clone(&app.auth_store_lock);
-            let generation = auth_gen.load(Ordering::SeqCst);
 
             tokio::spawn(async move {
                 let _permit = match semaphore.acquire().await {
@@ -235,9 +228,6 @@ async fn process_action(app: &mut App_, action: Action) {
                     tx,
                     id,
                     cancel_token,
-                    generation,
-                    auth_gen,
-                    auth_lock,
                 )
                 .await;
             });
@@ -292,10 +282,6 @@ async fn process_action(app: &mut App_, action: Action) {
             app.status_message = "Cleared finished downloads".to_string();
         }
         Action::SubmitLogin => {
-            if app.auth_op.is_some() {
-                app.status_message = "Another sign-in or sign-out is still in progress".to_string();
-                return;
-            }
             let email = app.login_email.value().to_string();
             let password = app.login_password.clone();
             if email.is_empty() || password.is_empty() {
@@ -317,16 +303,11 @@ async fn process_action(app: &mut App_, action: Action) {
 
             app.status_message = "Logging in...".to_string();
             app.login_error = None;
-            app.auth_op = Some(AuthOp::LoggingIn);
 
-            let generation = app.auth_generation.fetch_add(1, Ordering::SeqCst) + 1;
-            let auth_gen = Arc::clone(&app.auth_generation);
-            let auth_lock = Arc::clone(&app.auth_store_lock);
             let client = Arc::clone(&app.client);
             let tx = app.action_tx.clone();
-            let watcher_tx = tx.clone();
 
-            let login = tokio::spawn(async move {
+            tokio::spawn(async move {
                 let account = {
                     let c = client.lock().await;
 
@@ -360,36 +341,11 @@ async fn process_action(app: &mut App_, action: Action) {
                 match account {
                     Ok(mut account) => {
                         account.password = Some(password);
-                        let _store_guard = auth_lock.lock().await;
-                        if auth_gen.load(Ordering::SeqCst) != generation {
-                            tx.send(Action::LoginError {
-                                generation,
-                                error: "sign-in was superseded".to_string(),
-                            })
-                            .ok();
-                            return;
-                        }
-                        let account_to_store = account.clone();
-                        let store_res = tokio::task::spawn_blocking(move || {
-                            ipatool_core::credential::store_account(&account_to_store)
-                        })
-                        .await;
-                        let location = match store_res {
-                            Ok(Ok(loc)) => loc,
-                            Ok(Err(e)) => {
-                                tx.send(Action::LoginError {
-                                    generation,
-                                    error: format!("save failed: {e}"),
-                                })
-                                .ok();
-                                return;
-                            }
+                        let location = match store_account_blocking(account.clone()).await {
+                            Ok(location) => location,
                             Err(e) => {
-                                tx.send(Action::LoginError {
-                                    generation,
-                                    error: format!("save failed: {e}"),
-                                })
-                                .ok();
+                                tx.send(Action::LoginError(format!("save failed: {e:#}")))
+                                    .ok();
                                 return;
                             }
                         };
@@ -397,12 +353,7 @@ async fn process_action(app: &mut App_, action: Action) {
                             let mut c = client.lock().await;
                             c.set_account(account.clone());
                         }
-                        tx.send(Action::LoginSuccess {
-                            generation,
-                            account,
-                            location,
-                        })
-                        .ok();
+                        tx.send(Action::LoginSuccess { account, location }).ok();
                     }
                     Err(e)
                         if matches!(
@@ -412,45 +363,15 @@ async fn process_action(app: &mut App_, action: Action) {
                             )
                         ) =>
                     {
-                        tx.send(Action::LoginError {
-                            generation,
-                            error: auth_code_hint,
-                        })
-                        .ok();
+                        tx.send(Action::LoginError(auth_code_hint)).ok();
                     }
                     Err(e) => {
-                        tx.send(Action::LoginError {
-                            generation,
-                            error: e.to_string(),
-                        })
-                        .ok();
+                        tx.send(Action::LoginError(e.to_string())).ok();
                     }
-                }
-            });
-            // A sign-in task that panics never reports back; without this the TUI
-            // would stay "Logging in..." and refuse every later sign-in or sign-out.
-            tokio::spawn(async move {
-                if let Err(err) = login.await {
-                    watcher_tx
-                        .send(Action::LoginError {
-                            generation,
-                            error: format!("sign-in task failed: {err}"),
-                        })
-                        .ok();
                 }
             });
         }
-        Action::LoginSuccess {
-            generation,
-            account,
-            location,
-        } => {
-            if app.auth_op == Some(AuthOp::LoggingIn) {
-                app.auth_op = None;
-            }
-            if generation != app.auth_generation.load(Ordering::SeqCst) {
-                return;
-            }
+        Action::LoginSuccess { account, location } => {
             if let Some(country) =
                 ipatool_core::model::storefront::country_code_from_store_front(&account.store_front)
             {
@@ -460,111 +381,44 @@ async fn process_action(app: &mut App_, action: Action) {
             app.login_password.clear();
             app.login_auth_code = tui_input::Input::default();
             app.status_message = match location {
-                ipatool_core::credential::StoreLocation::Native => {
-                    "Logged in successfully".to_string()
-                }
-                ipatool_core::credential::StoreLocation::File(path) => {
+                StoreLocation::Native => "Logged in successfully".to_string(),
+                StoreLocation::File(path) => {
                     format!("Logged in (saved to encrypted file {})", path.display())
                 }
             };
         }
-        Action::LoginError { generation, error } => {
-            if app.auth_op == Some(AuthOp::LoggingIn) {
-                app.auth_op = None;
-            }
-            if generation != app.auth_generation.load(Ordering::SeqCst) {
-                return;
-            }
+        Action::LoginError(err) => {
             if app.login_auth_code.value().trim().is_empty() {
                 app.input_mode = InputMode::LoginPassword;
             } else {
                 app.input_mode = InputMode::LoginAuthCode;
             }
-            app.login_error = Some(error.clone());
-            app.status_message = format!("Login failed: {error}");
+            app.login_error = Some(err.clone());
+            app.status_message = format!("Login failed: {err}");
         }
-        Action::AccountRefreshed {
-            generation,
-            account,
-            location,
-        } => {
-            // During a logout the UI already shows the session as gone; a failed
-            // logout reloads whatever is still stored.
-            if generation != app.auth_generation.load(Ordering::SeqCst)
-                || app.auth_op == Some(AuthOp::LoggingOut)
-            {
-                return;
-            }
+        Action::AccountRefreshed(account) => {
             app.account = Some(account);
-            if let ipatool_core::credential::StoreLocation::File(path) = location {
-                app.status_message = format!(
-                    "Refreshed credentials saved to encrypted file {}",
-                    path.display()
-                );
-            }
         }
         Action::Logout => {
-            if app.auth_op.is_some() {
-                return;
-            }
-            // Clear the session right away so no new download or purchase starts
-            // for it while the credentials are being deleted.
-            let Some(previous) = app.account.take() else {
-                return;
-            };
-            app.auth_op = Some(AuthOp::LoggingOut);
+            // Secret Service can block on an unlock prompt; keep the UI responsive.
             app.status_message = "Logging out...".to_string();
             let tx = app.action_tx.clone();
-            let auth_gen = Arc::clone(&app.auth_generation);
-            let auth_lock = Arc::clone(&app.auth_store_lock);
-            let client = Arc::clone(&app.client);
             tokio::spawn(async move {
-                // Lock order everywhere: the store lock, then the client.
-                let _store_guard = auth_lock.lock().await;
-                let fallback = previous.clone();
-                let outcome =
-                    tokio::task::spawn_blocking(move || logout_and_probe_remaining(previous))
-                        .await
-                        .unwrap_or_else(|e| LogoutOutcome::Failed {
-                            error: e.to_string(),
-                            account: Box::new(fallback),
-                        });
-
-                let mut c = client.lock().await;
-                match &outcome {
-                    LogoutOutcome::Done { .. } => {
-                        // Bumped under the store lock and only once the credentials are
-                        // gone: a refresh still running for the old session cannot write
-                        // them back, and a failed logout leaves running tasks alone.
-                        auth_gen.fetch_add(1, Ordering::SeqCst);
-                        c.clear_account();
-                    }
-                    LogoutOutcome::Failed { account, .. } => c.set_account((**account).clone()),
-                }
-                drop(c);
-                tx.send(Action::LogoutComplete(outcome)).ok();
+                let result = tokio::task::spawn_blocking(ipatool_core::credential::delete_account)
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r.map_err(|e| e.to_string()));
+                tx.send(Action::LogoutComplete(result)).ok();
             });
         }
-        Action::LogoutComplete(outcome) => {
-            app.auth_op = None;
-            match outcome {
-                LogoutOutcome::Done { warning } => {
-                    app.account = None;
-                    app.login_error = None;
-                    app.login_auth_code = tui_input::Input::default();
-                    app.status_message = match warning {
-                        None => "Logged out".to_string(),
-                        Some(w) => format!("Logged out (warning: {w})"),
-                    };
-                }
-                LogoutOutcome::Failed { error, account } => {
-                    app.account = Some(*account);
-                    let msg = format!("Logout failed: {error}");
-                    app.login_error = Some(msg.clone());
-                    app.status_message = msg;
-                }
+        Action::LogoutComplete(result) => match result {
+            Ok(()) => {
+                app.account = None;
+                app.login_auth_code = tui_input::Input::default();
+                app.status_message = "Logged out".to_string();
             }
-        }
+            Err(e) => app.status_message = format!("Logout failed: {e}"),
+        },
         Action::Purchase(app_id, name) => {
             if app.account.is_none() {
                 app.status_message = "Login required to purchase".to_string();
@@ -575,9 +429,6 @@ async fn process_action(app: &mut App_, action: Action) {
             let client = Arc::clone(&app.client);
             let tx = app.action_tx.clone();
             let account = app.account.clone().unwrap();
-            let auth_gen = Arc::clone(&app.auth_generation);
-            let auth_lock = Arc::clone(&app.auth_store_lock);
-            let generation = auth_gen.load(Ordering::SeqCst);
 
             tokio::spawn(async move {
                 let result = {
@@ -589,16 +440,15 @@ async fn process_action(app: &mut App_, action: Action) {
                         tx.send(Action::PurchaseSuccess(name)).ok();
                     }
                     Err(e) if e.is_token_expired() => {
-                        match tui_reauth(&client, &account, generation, &auth_gen, &auth_lock).await
-                        {
-                            Ok((new_acc, location)) => {
-                                tx.send(Action::AccountRefreshed {
-                                    generation,
-                                    account: new_acc.clone(),
-                                    location,
-                                })
-                                .ok();
-                                let c = client.lock().await;
+                        let reauth_result = {
+                            let c = client.lock().await;
+                            tui_reauth(&c, &account).await
+                        };
+                        match reauth_result {
+                            Ok(new_acc) => {
+                                tx.send(Action::AccountRefreshed(new_acc.clone())).ok();
+                                let mut c = client.lock().await;
+                                c.set_account(new_acc.clone());
                                 match ipatool_core::api::purchase::purchase(&c, app_id, &new_acc)
                                     .await
                                 {
@@ -781,104 +631,27 @@ pub(super) fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn logout_and_probe_remaining(previous: ipatool_core::model::Account) -> LogoutOutcome {
-    let Err(err) = ipatool_core::credential::delete_account() else {
-        return LogoutOutcome::Done { warning: None };
-    };
-    match ipatool_core::credential::load_account() {
-        Ok(None) => LogoutOutcome::Done {
-            warning: Some(err.to_string()),
-        },
-        Ok(Some(account)) => LogoutOutcome::Failed {
-            error: err.to_string(),
-            account: Box::new(account),
-        },
-        // Cannot tell what is still stored: keep the session rather than claim a
-        // logout that may not have happened.
-        Err(probe_err) => LogoutOutcome::Failed {
-            error: format!("{err} (could not check the remaining credentials: {probe_err})"),
-            account: Box::new(previous),
-        },
-    }
-}
-
-/// The part of the client a committed refresh updates; lets tests stand in for
-/// [`AppleClient`].
-trait SessionClient {
-    fn set_session_account(&mut self, account: ipatool_core::model::Account);
-}
-
-impl SessionClient for AppleClient {
-    fn set_session_account(&mut self, account: ipatool_core::model::Account) {
-        self.set_account(account);
-    }
-}
-
-/// Saves a refreshed account and hands it to the client, unless the session it
-/// belongs to was logged out or replaced meanwhile.
-///
-/// Takes the store lock and then the client lock, the order every auth task uses;
-/// callers must not hold the client lock.
-async fn commit_refreshed_account<C, F>(
-    new_account: ipatool_core::model::Account,
-    expected_gen: u64,
-    auth_gen: &AtomicU64,
-    auth_lock: &Mutex<()>,
-    client: &Mutex<C>,
-    store_fn: F,
-) -> Result<(
-    ipatool_core::model::Account,
-    ipatool_core::credential::StoreLocation,
-)>
-where
-    C: SessionClient,
-    F: FnOnce(
-            &ipatool_core::model::Account,
-        )
-            -> Result<ipatool_core::credential::StoreLocation, ipatool_core::error::IpaError>
-        + Send
-        + 'static,
-{
-    let _guard = auth_lock.lock().await;
-    if auth_gen.load(Ordering::SeqCst) != expected_gen {
-        anyhow::bail!("session logged out or changed during re-authentication");
-    }
-    let to_store = new_account.clone();
-    let location = tokio::task::spawn_blocking(move || store_fn(&to_store))
-        .await
-        .context("credential storage task failed")?
-        .context("failed to store refreshed credentials")?;
-    client.lock().await.set_session_account(new_account.clone());
-    Ok((new_account, location))
-}
-
 async fn tui_reauth(
-    client: &Mutex<AppleClient>,
+    client: &AppleClient,
     account: &ipatool_core::model::Account,
-    expected_gen: u64,
-    auth_gen: &AtomicU64,
-    auth_lock: &Mutex<()>,
-) -> Result<(
-    ipatool_core::model::Account,
-    ipatool_core::credential::StoreLocation,
-)> {
-    // Release the client before committing: holding it while waiting for the store
-    // lock would deadlock against a logout that holds the store lock.
-    let new_account = {
-        let c = client.lock().await;
-        ipatool_core::api::reauth::reauthenticate(&c, account)
+) -> Result<ipatool_core::model::Account> {
+    let new_account = ipatool_core::api::reauth::reauthenticate(client, account)
+        .await
+        .context("re-authentication failed")?;
+    store_account_blocking(new_account.clone())
+        .await
+        .context("failed to store refreshed credentials")?;
+    Ok(new_account)
+}
+
+/// Saves credentials off the async runtime: the key derivation for the encrypted
+/// file and a Secret Service unlock prompt can both take a while.
+async fn store_account_blocking(account: ipatool_core::model::Account) -> Result<StoreLocation> {
+    Ok(
+        tokio::task::spawn_blocking(move || ipatool_core::credential::store_account(&account))
             .await
-            .context("re-authentication failed")?
-    };
-    commit_refreshed_account(
-        new_account,
-        expected_gen,
-        auth_gen,
-        auth_lock,
-        client,
-        ipatool_core::credential::store_account,
+            .context("credential storage task failed")??,
     )
-    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -891,24 +664,10 @@ async fn run_download_task(
     tx: mpsc::UnboundedSender<Action>,
     id: usize,
     cancel_token: CancellationToken,
-    generation: u64,
-    auth_gen: Arc<AtomicU64>,
-    auth_lock: Arc<Mutex<()>>,
 ) {
     let mut account = account;
 
-    let item = match acquire_download_item(
-        &client,
-        app_id,
-        &mut account,
-        &tx,
-        id,
-        generation,
-        &auth_gen,
-        &auth_lock,
-    )
-    .await
-    {
+    let item = match acquire_download_item(&client, app_id, &mut account, &tx, id).await {
         Ok(item) => item,
         Err(e) => {
             tx.send(Action::DownloadError { id, error: e }).ok();
@@ -967,16 +726,12 @@ async fn run_download_task(
     .ok();
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn acquire_download_item(
     client: &Arc<Mutex<AppleClient>>,
     app_id: i64,
     account: &mut ipatool_core::model::Account,
     tx: &mpsc::UnboundedSender<Action>,
     id: usize,
-    generation: u64,
-    auth_gen: &AtomicU64,
-    auth_lock: &Mutex<()>,
 ) -> Result<ipatool_core::api::download::DownloadItem, String> {
     let max_attempts = 3;
     let mut purchase_attempted = false;
@@ -999,8 +754,7 @@ async fn acquire_download_item(
                     total: 0,
                 })
                 .ok();
-                purchase_for_download(client, app_id, account, tx, generation, auth_gen, auth_lock)
-                    .await?;
+                purchase_for_download(client, app_id, account, tx).await?;
                 purchase_attempted = true;
                 tx.send(Action::StatusMessage(
                     "Purchase successful, fetching download info...".into(),
@@ -1016,17 +770,15 @@ async fn acquire_download_item(
                     "Token expired, re-authenticating...".into(),
                 ))
                 .ok();
-                let (new_acc, location) =
-                    tui_reauth(client, account, generation, auth_gen, auth_lock)
+                let new_acc = {
+                    let c = client.lock().await;
+                    tui_reauth(&c, account)
                         .await
-                        .map_err(|e| format!("re-auth failed: {e}"))?;
+                        .map_err(|e| format!("re-auth failed: {e}"))?
+                };
                 *account = new_acc.clone();
-                tx.send(Action::AccountRefreshed {
-                    generation,
-                    account: new_acc,
-                    location,
-                })
-                .ok();
+                tx.send(Action::AccountRefreshed(new_acc.clone())).ok();
+                client.lock().await.set_account(new_acc);
             }
             Err(e) => return Err(e.to_string()),
         }
@@ -1038,15 +790,11 @@ async fn acquire_download_item(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn purchase_for_download(
     client: &Arc<Mutex<AppleClient>>,
     app_id: i64,
     account: &mut ipatool_core::model::Account,
     tx: &mpsc::UnboundedSender<Action>,
-    generation: u64,
-    auth_gen: &AtomicU64,
-    auth_lock: &Mutex<()>,
 ) -> Result<(), String> {
     let result = {
         let c = client.lock().await;
@@ -1059,17 +807,16 @@ async fn purchase_for_download(
                 "Token expired, re-authenticating...".into(),
             ))
             .ok();
-            let (new_acc, location) = tui_reauth(client, account, generation, auth_gen, auth_lock)
-                .await
-                .map_err(|e| format!("re-auth failed: {e}"))?;
+            let new_acc = {
+                let c = client.lock().await;
+                tui_reauth(&c, account)
+                    .await
+                    .map_err(|e| format!("re-auth failed: {e}"))?
+            };
             *account = new_acc.clone();
-            tx.send(Action::AccountRefreshed {
-                generation,
-                account: new_acc,
-                location,
-            })
-            .ok();
-            let c = client.lock().await;
+            tx.send(Action::AccountRefreshed(new_acc)).ok();
+            let mut c = client.lock().await;
+            c.set_account(account.clone());
             match ipatool_core::api::purchase::purchase(&c, app_id, account).await {
                 Ok(()) => Ok(()),
                 Err(e) if e.is_license_already_exists() => Ok(()),
@@ -1153,119 +900,4 @@ async fn stream_download(
 
     file.flush().await.map_err(|_| "flush error".to_string())?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::atomic::AtomicBool;
-
-    use ipatool_core::credential::StoreLocation;
-    use ipatool_core::model::Account;
-
-    use super::*;
-
-    fn dummy_account() -> Account {
-        Account {
-            email: "u@example.com".into(),
-            password_token: "tok".into(),
-            directory_services_id: "1".into(),
-            name: "User".into(),
-            store_front: "143441".into(),
-            pod: None,
-            password: Some("pw".into()),
-        }
-    }
-
-    #[derive(Default)]
-    struct FakeClient(Option<Account>);
-
-    impl SessionClient for FakeClient {
-        fn set_session_account(&mut self, account: Account) {
-            self.0 = Some(account);
-        }
-    }
-
-    #[tokio::test]
-    async fn reauth_commit_aborts_without_writing_after_logout_bumps_generation() {
-        let auth_gen = AtomicU64::new(1);
-        let auth_lock = Mutex::new(());
-        let client = Mutex::new(FakeClient::default());
-        let wrote = Arc::new(AtomicBool::new(false));
-        let wrote_clone = Arc::clone(&wrote);
-
-        // Simulate logout bumping generation before in-flight reauth reaches commit.
-        auth_gen.fetch_add(1, Ordering::SeqCst);
-
-        let res = commit_refreshed_account(
-            dummy_account(),
-            1,
-            &auth_gen,
-            &auth_lock,
-            &client,
-            move |_| {
-                wrote_clone.store(true, Ordering::SeqCst);
-                Ok(StoreLocation::Native)
-            },
-        )
-        .await;
-
-        assert!(res.is_err());
-        assert!(
-            !wrote.load(Ordering::SeqCst),
-            "stale reauth must never write credentials back after logout"
-        );
-        assert!(client.lock().await.0.is_none());
-    }
-
-    #[tokio::test]
-    async fn reauth_commit_does_not_deadlock_with_a_concurrent_logout() {
-        let auth_gen = Arc::new(AtomicU64::new(1));
-        let auth_lock = Arc::new(Mutex::new(()));
-        let client = Arc::new(Mutex::new(FakeClient::default()));
-
-        // Logout: holds the store lock, then needs the client.
-        let logout_guard = Arc::clone(&auth_lock).lock_owned().await;
-        let logout = {
-            let client = Arc::clone(&client);
-            let auth_gen = Arc::clone(&auth_gen);
-            tokio::spawn(async move {
-                let _store_guard = logout_guard;
-                tokio::task::yield_now().await;
-                client.lock().await.0 = None;
-                auth_gen.fetch_add(1, Ordering::SeqCst);
-            })
-        };
-
-        let commit =
-            commit_refreshed_account(dummy_account(), 1, &auth_gen, &auth_lock, &client, |_| {
-                Ok(StoreLocation::Native)
-            });
-        let (commit_res, logout_res) =
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                tokio::join!(commit, logout)
-            })
-            .await
-            .expect("refresh commit and logout must not deadlock");
-
-        logout_res.unwrap();
-        assert!(commit_res.is_err(), "logout won the store lock first");
-        assert!(client.lock().await.0.is_none());
-    }
-
-    #[tokio::test]
-    async fn reauth_commit_saves_and_updates_the_client() {
-        let auth_gen = AtomicU64::new(1);
-        let auth_lock = Mutex::new(());
-        let client = Mutex::new(FakeClient::default());
-
-        let (account, location) =
-            commit_refreshed_account(dummy_account(), 1, &auth_gen, &auth_lock, &client, |_| {
-                Ok(StoreLocation::Native)
-            })
-            .await
-            .unwrap();
-
-        assert_eq!(location, StoreLocation::Native);
-        assert_eq!(client.lock().await.0.as_ref().unwrap().email, account.email);
-    }
 }

@@ -16,8 +16,6 @@ pub async fn login(
     non_interactive: bool,
     format: OutputFormat,
 ) -> Result<()> {
-    credential::validate_store_config().context("invalid credential store configuration")?;
-
     let password = match password {
         Some(p) => p.to_string(),
         None => {

@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 
 use ratatui::widgets::{ListState, TableState};
 use tokio::sync::mpsc::UnboundedSender;
@@ -47,14 +46,6 @@ pub enum InputMode {
     LoginPassword,
     LoginAuthCode,
     Popup(String),
-}
-
-/// A sign-in or sign-out still running in the background. Only one runs at a
-/// time, so their credential writes cannot interleave.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AuthOp {
-    LoggingIn,
-    LoggingOut,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,9 +103,6 @@ pub struct App_ {
     pub next_download_id: usize,
 
     pub account: Option<Account>,
-    pub auth_op: Option<AuthOp>,
-    pub auth_generation: Arc<AtomicU64>,
-    pub auth_store_lock: Arc<Mutex<()>>,
     pub login_email: Input,
     pub login_password: String,
     pub login_auth_code: Input,
@@ -127,14 +115,11 @@ pub struct App_ {
 
 impl App_ {
     pub fn new(client: AppleClient, action_tx: UnboundedSender<Action>) -> Self {
-        let (account, login_error, status_message) = match ipatool_core::credential::load_account()
-        {
-            Ok(account) => (account, None, String::new()),
-            Err(err) => {
-                let msg = format!("Failed to load credentials: {err}");
-                (None, Some(msg.clone()), msg)
-            }
+        let (account, login_error) = match ipatool_core::credential::load_account() {
+            Ok(account) => (account, None),
+            Err(err) => (None, Some(format!("Failed to load credentials: {err}"))),
         };
+        let status_message = login_error.clone().unwrap_or_default();
 
         let search_country = account
             .as_ref()
@@ -170,9 +155,6 @@ impl App_ {
             next_download_id: 0,
 
             account,
-            auth_op: None,
-            auth_generation: Arc::new(AtomicU64::new(1)),
-            auth_store_lock: Arc::new(Mutex::new(())),
             login_email: Input::default(),
             login_password: String::new(),
             login_auth_code: Input::default(),
