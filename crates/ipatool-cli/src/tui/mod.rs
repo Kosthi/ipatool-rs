@@ -51,7 +51,17 @@ pub async fn run() -> Result<()> {
         .context("failed to create client")?;
 
     let (action_tx, action_rx) = mpsc::unbounded_channel::<Action>();
+    // Reading Secret Service can wait up to a minute for a keyring unlock prompt;
+    // say so before the screen goes blank.
+    #[cfg(target_os = "linux")]
+    eprintln!("Loading saved credentials...");
     let mut app = App_::new(client, action_tx.clone());
+    // Ask for the credentials-file passphrase while the terminal is still free;
+    // without one, saving falls back to an error shown inside the TUI.
+    if let Err(err) = ipatool_core::credential::unlock_file_store() {
+        tracing::debug!("credentials file stays locked: {err}");
+    }
+    crate::passphrase::disable_prompts();
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -314,8 +324,9 @@ async fn process_action(app: &mut App_, action: Action) {
             let auth_lock = Arc::clone(&app.auth_store_lock);
             let client = Arc::clone(&app.client);
             let tx = app.action_tx.clone();
+            let watcher_tx = tx.clone();
 
-            tokio::spawn(async move {
+            let login = tokio::spawn(async move {
                 let account = {
                     let c = client.lock().await;
 
@@ -416,6 +427,18 @@ async fn process_action(app: &mut App_, action: Action) {
                     }
                 }
             });
+            // A sign-in task that panics never reports back; without this the TUI
+            // would stay "Logging in..." and refuse every later sign-in or sign-out.
+            tokio::spawn(async move {
+                if let Err(err) = login.await {
+                    watcher_tx
+                        .send(Action::LoginError {
+                            generation,
+                            error: format!("sign-in task failed: {err}"),
+                        })
+                        .ok();
+                }
+            });
         }
         Action::LoginSuccess {
             generation,
@@ -441,7 +464,7 @@ async fn process_action(app: &mut App_, action: Action) {
                     "Logged in successfully".to_string()
                 }
                 ipatool_core::credential::StoreLocation::File(path) => {
-                    format!("Logged in (saved in plaintext at {})", path.display())
+                    format!("Logged in (saved to encrypted file {})", path.display())
                 }
             };
         }
@@ -475,7 +498,7 @@ async fn process_action(app: &mut App_, action: Action) {
             app.account = Some(account);
             if let ipatool_core::credential::StoreLocation::File(path) = location {
                 app.status_message = format!(
-                    "Refreshed credentials saved in plaintext at {}",
+                    "Refreshed credentials saved to encrypted file {}",
                     path.display()
                 );
             }

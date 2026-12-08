@@ -260,6 +260,7 @@ ipatool download -b com.tencent.xin --version-id 865432100
 --format <text|json>    Output format (default: text)
 --verbose               Enable debug logging
 --non-interactive       Disable interactive prompts (for scripts/CI)
+--keychain-passphrase   Passphrase for the encrypted credentials file (or set IPATOOL_KEYCHAIN_PASSPHRASE)
 ```
 
 ## Migrating from `majd/ipatool`
@@ -326,7 +327,8 @@ ipatool-rs/
 <details>
 <summary><strong>Is my Apple ID password stored on disk?</strong></summary>
 <br>
-No. After a successful login, <code>ipatool-rs</code> stores a session <code>password_token</code> issued by Apple plus non-sensitive account metadata inside your OS keychain (macOS Keychain, Linux <code>libsecret</code>, or Windows Credential Manager) — never in a plain-text file. If you log in interactively, your password is never persisted; the keychain entry only stores a password when you explicitly pass <code>--password</code> on the CLI for unattended script re-authentication.
+Not in plain text. After a successful login, <code>ipatool-rs</code> saves the session <code>password_token</code> issued by Apple, your account metadata, and your password in the OS keychain (macOS Keychain, Linux Secret Service / <code>libsecret</code>, or Windows Credential Manager). The password is kept there so an expired session can be renewed automatically.<br><br>
+If no keychain is available (for example, a headless Linux server without Secret Service, or a Windows SSH session), <code>ipatool-rs</code> saves the same data to <code>~/.ipatool/credentials.json</code> (mode <code>0600</code>), encrypted with a passphrase you choose (Argon2id key derivation, XChaCha20-Poly1305 encryption). Pass the passphrase with <code>--keychain-passphrase</code> or <code>IPATOOL_KEYCHAIN_PASSPHRASE</code>; otherwise <code>ipatool-rs</code> asks for it when it needs the file. If you forget it, run <code>ipatool auth login</code> again with a new one. Set <code>IPATOOL_CREDENTIAL_STORE=keyring</code> to never use the file, or <code>IPATOOL_CREDENTIAL_STORE=file</code> to always use it.
 </details>
 
 <details>

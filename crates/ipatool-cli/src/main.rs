@@ -1,5 +1,6 @@
 mod commands;
 mod output;
+mod passphrase;
 mod read_password;
 mod tui;
 
@@ -30,7 +31,14 @@ struct Cli {
     verbose: bool,
     #[arg(long, global = true)]
     non_interactive: bool,
-    #[arg(long, global = true)]
+    /// Passphrase for the encrypted credentials file, used when no native
+    /// credential store is available; prompted for when omitted.
+    #[arg(
+        long,
+        global = true,
+        env = "IPATOOL_KEYCHAIN_PASSPHRASE",
+        hide_env_values = true
+    )]
     keychain_passphrase: Option<String>,
 }
 
@@ -121,6 +129,7 @@ async fn main() -> Result<()> {
         .init();
 
     credential::validate_store_config().context("invalid credential store configuration")?;
+    passphrase::install(cli.keychain_passphrase.clone(), cli.non_interactive);
 
     let Some(command) = cli.command else {
         return tui::run().await;

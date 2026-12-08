@@ -2,8 +2,16 @@ use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::error::IpaError;
 use crate::fs_util::{data_dir, ensure_restricted_dir, unique_temp_path};
@@ -25,8 +33,43 @@ const REVOKED_AT_KEY: &str = "revoked_at";
 /// `.partial` files younger than this may belong to a concurrent writer.
 const STALE_PARTIAL_AGE: Duration = Duration::from_secs(10 * 60);
 
+/// Format tag of an encrypted `credentials.json`.
+const SEALED_FORMAT: &str = "argon2id-xchacha20poly1305-v1";
+/// Present only in an encrypted `credentials.json`.
+const CIPHERTEXT_KEY: &str = "ciphertext";
+
+/// Argon2id cost for new files: 64 MiB and 3 passes, the second option RFC 9106
+/// recommends.
+#[cfg(not(test))]
+const KDF_COST: KdfCost = KdfCost {
+    m_cost: 64 * 1024,
+    t_cost: 3,
+    p_cost: 1,
+};
+#[cfg(test)]
+const KDF_COST: KdfCost = KdfCost {
+    m_cost: 8,
+    t_cost: 1,
+    p_cost: 1,
+};
+/// Limits on the cost read back from a file, so a tampered file cannot make a
+/// load allocate or spin without bound.
+const MAX_KDF_COST: KdfCost = KdfCost {
+    m_cost: 1024 * 1024,
+    t_cost: 16,
+    p_cost: 16,
+};
+
+type PassphraseProvider = Box<dyn Fn() -> Result<String, IpaError> + Send + Sync>;
+
+static PASSPHRASE_PROVIDER: Mutex<Option<PassphraseProvider>> = Mutex::new(None);
+static PASSPHRASE: Mutex<Option<Zeroizing<String>>> = Mutex::new(None);
+/// Set once a native store operation in this process has found no native store.
+static NATIVE_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
+
 /// Describes where [`store_account`] persisted credentials so callers (CLI / TUI)
-/// can notify the user whenever credentials had to be written to a plaintext file.
+/// can tell the user when they went to the passphrase-encrypted file instead of
+/// the native store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreLocation {
     Native,
@@ -74,7 +117,7 @@ enum NativeError {
     Unavailable(String),
     /// The native credential store exists, but the operation failed (e.g. Keychain
     /// or keyring locked, user denied or timed out on prompt, payload too large, or
-    /// OS/D-Bus error). `Auto` mode never silently writes plaintext on `Failed`.
+    /// OS/D-Bus error). `Auto` mode never falls back to the file on `Failed`.
     Failed(String),
 }
 
@@ -111,22 +154,41 @@ trait NativeBackend {
 
 /// A decoded native entry or `credentials.json`.
 enum Record {
-    Account { account: Account, saved_at: u64 },
-    Revoked { at: u64 },
+    Account {
+        account: Account,
+        saved_at: u64,
+    },
+    /// An encrypted `credentials.json`. It is decrypted only once it is the record
+    /// in use, so a newer native entry never needs the passphrase.
+    Sealed {
+        saved_at: u64,
+        envelope: Box<Envelope>,
+    },
+    Revoked {
+        at: u64,
+    },
 }
 
 impl Record {
     fn stamp(&self) -> u64 {
         match self {
-            Self::Account { saved_at, .. } => *saved_at,
+            Self::Account { saved_at, .. } | Self::Sealed { saved_at, .. } => *saved_at,
             Self::Revoked { at } => *at,
         }
     }
 
-    fn into_account(self) -> Option<Account> {
+    fn into_account(self) -> Result<Option<Account>, IpaError> {
         match self {
-            Self::Account { account, .. } => Some(account),
-            Self::Revoked { .. } => None,
+            Self::Account { account, .. } => Ok(Some(account)),
+            Self::Revoked { .. } => Ok(None),
+            Self::Sealed { envelope, .. } => {
+                match decode_record(&envelope.open(&file_passphrase()?)?)? {
+                    Self::Account { account, .. } => Ok(Some(account)),
+                    _ => Err(IpaError::Credential(
+                        "the encrypted credentials file does not hold an account".to_string(),
+                    )),
+                }
+            }
         }
     }
 }
@@ -140,6 +202,17 @@ fn decode_record(raw: &str) -> Result<Record, IpaError> {
     {
         return Ok(Record::Revoked { at });
     }
+    if value.get(CIPHERTEXT_KEY).is_some() {
+        let envelope: Envelope = serde_json::from_value(value).map_err(|e| {
+            IpaError::Credential(format!(
+                "failed to parse the encrypted credentials file: {e}"
+            ))
+        })?;
+        return Ok(Record::Sealed {
+            saved_at: envelope.saved_at,
+            envelope: Box::new(envelope),
+        });
+    }
     // Records written before timestamps existed count as the oldest possible.
     let saved_at = value
         .get(SAVED_AT_KEY)
@@ -151,12 +224,211 @@ fn decode_record(raw: &str) -> Result<Record, IpaError> {
 }
 
 fn encode_account(account: &Account) -> Result<String, IpaError> {
+    encode_account_at(account, next_stamp())
+}
+
+fn encode_account_at(account: &Account, saved_at: u64) -> Result<String, IpaError> {
     let mut value = serde_json::to_value(account)
         .map_err(|e| IpaError::Other(format!("failed to serialize account: {e}")))?;
     if let Some(fields) = value.as_object_mut() {
-        fields.insert(SAVED_AT_KEY.to_string(), next_stamp().into());
+        fields.insert(SAVED_AT_KEY.to_string(), saved_at.into());
     }
     Ok(value.to_string())
+}
+
+/// Encrypts an account record for `credentials.json` with the file passphrase.
+fn seal_account(account: &Account) -> Result<String, IpaError> {
+    let passphrase = file_passphrase()?;
+    let saved_at = next_stamp();
+    let json = Zeroizing::new(encode_account_at(account, saved_at)?);
+    let envelope = Envelope::seal(&json, saved_at, &passphrase, KDF_COST)?;
+    serde_json::to_string(&envelope)
+        .map_err(|e| IpaError::Other(format!("failed to serialize credentials: {e}")))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KdfCost {
+    m_cost: u32,
+    t_cost: u32,
+    p_cost: u32,
+}
+
+/// An encrypted `credentials.json`. `saved_at` stays readable so `Auto` mode can
+/// compare it with the native entry without the passphrase; it is authenticated
+/// as associated data, so changing it makes decryption fail.
+#[derive(Serialize, Deserialize)]
+struct Envelope {
+    format: String,
+    saved_at: u64,
+    m_cost: u32,
+    t_cost: u32,
+    p_cost: u32,
+    salt: String,
+    nonce: String,
+    ciphertext: String,
+}
+
+impl Envelope {
+    fn seal(
+        plaintext: &str,
+        saved_at: u64,
+        passphrase: &str,
+        cost: KdfCost,
+    ) -> Result<Self, IpaError> {
+        let mut salt = [0u8; 16];
+        let mut nonce = [0u8; 24];
+        getrandom::fill(&mut salt)
+            .and_then(|()| getrandom::fill(&mut nonce))
+            .map_err(|e| IpaError::Credential(format!("failed to generate random bytes: {e}")))?;
+        let key = derive_key(passphrase, &salt, cost)?;
+        let ciphertext = XChaCha20Poly1305::new(Key::from_slice(key.as_slice()))
+            .encrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: plaintext.as_bytes(),
+                    aad: &associated_data(saved_at),
+                },
+            )
+            .map_err(|_| IpaError::Credential("failed to encrypt credentials".to_string()))?;
+        Ok(Self {
+            format: SEALED_FORMAT.to_string(),
+            saved_at,
+            m_cost: cost.m_cost,
+            t_cost: cost.t_cost,
+            p_cost: cost.p_cost,
+            salt: BASE64.encode(salt),
+            nonce: BASE64.encode(nonce),
+            ciphertext: BASE64.encode(ciphertext),
+        })
+    }
+
+    fn open(&self, passphrase: &str) -> Result<Zeroizing<String>, IpaError> {
+        let malformed =
+            |what: &str| IpaError::Credential(format!("the encrypted credentials file has {what}"));
+        if self.format != SEALED_FORMAT {
+            return Err(malformed(&format!(
+                "an unsupported format '{}'",
+                self.format
+            )));
+        }
+        let cost = KdfCost {
+            m_cost: self.m_cost,
+            t_cost: self.t_cost,
+            p_cost: self.p_cost,
+        };
+        if cost.m_cost > MAX_KDF_COST.m_cost
+            || cost.t_cost > MAX_KDF_COST.t_cost
+            || cost.p_cost > MAX_KDF_COST.p_cost
+        {
+            return Err(malformed("an unreasonable key derivation cost"));
+        }
+        let salt = BASE64
+            .decode(&self.salt)
+            .map_err(|_| malformed("an invalid salt"))?;
+        let nonce = BASE64
+            .decode(&self.nonce)
+            .ok()
+            .filter(|nonce| nonce.len() == 24)
+            .ok_or_else(|| malformed("an invalid nonce"))?;
+        let ciphertext = BASE64
+            .decode(&self.ciphertext)
+            .map_err(|_| malformed("an invalid ciphertext"))?;
+        let key = derive_key(passphrase, &salt, cost)?;
+        let plaintext = XChaCha20Poly1305::new(Key::from_slice(key.as_slice()))
+            .decrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: &ciphertext,
+                    aad: &associated_data(self.saved_at),
+                },
+            )
+            .map_err(|_| {
+                IpaError::Credential(
+                    "could not decrypt the credentials file: wrong passphrase, or the file was \
+                     modified (run `ipatool auth login` to replace it)"
+                        .to_string(),
+                )
+            })?;
+        String::from_utf8(plaintext)
+            .map(Zeroizing::new)
+            .map_err(|_| malformed("a payload that is not UTF-8"))
+    }
+}
+
+fn associated_data(saved_at: u64) -> Vec<u8> {
+    format!("{SEALED_FORMAT}:{saved_at}").into_bytes()
+}
+
+fn derive_key(
+    passphrase: &str,
+    salt: &[u8],
+    cost: KdfCost,
+) -> Result<Zeroizing<[u8; 32]>, IpaError> {
+    let params = argon2::Params::new(cost.m_cost, cost.t_cost, cost.p_cost, Some(32))
+        .map_err(|e| IpaError::Credential(format!("invalid key derivation parameters: {e}")))?;
+    let mut key = Zeroizing::new([0u8; 32]);
+    argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
+        .hash_password_into(passphrase.as_bytes(), salt, key.as_mut_slice())
+        .map_err(|e| IpaError::Credential(format!("failed to derive the credentials key: {e}")))?;
+    Ok(key)
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Registers how to get the passphrase that encrypts `~/.ipatool/credentials.json`,
+/// such as a command-line flag or a terminal prompt. It is called only when the
+/// file is read or written, and not again once it has returned a passphrase.
+pub fn set_passphrase_provider(
+    provider: impl Fn() -> Result<String, IpaError> + Send + Sync + 'static,
+) {
+    *lock(&PASSPHRASE_PROVIDER) = Some(Box::new(provider));
+}
+
+/// Gets the passphrase now if credentials are kept in the encrypted file: always
+/// in `file` mode, and in `auto` mode once this process has found no native
+/// store. Lets an interactive caller prompt before it takes over the terminal.
+pub fn unlock_file_store() -> Result<(), IpaError> {
+    let needed = match StoreMode::from_env()? {
+        StoreMode::File => true,
+        StoreMode::Auto => NATIVE_UNAVAILABLE.load(Ordering::Relaxed),
+        StoreMode::Keyring => false,
+    };
+    if needed {
+        file_passphrase()?;
+    }
+    Ok(())
+}
+
+fn file_passphrase() -> Result<Zeroizing<String>, IpaError> {
+    let mut cached = lock(&PASSPHRASE);
+    if let Some(passphrase) = cached.as_ref() {
+        return Ok(passphrase.clone());
+    }
+    let passphrase = match lock(&PASSPHRASE_PROVIDER).as_ref() {
+        Some(provider) => Zeroizing::new(provider()?),
+        None => {
+            return Err(IpaError::Credential(
+                "the credentials file needs a passphrase, but none was provided".to_string(),
+            ));
+        }
+    };
+    if passphrase.is_empty() {
+        return Err(IpaError::Credential(
+            "the credentials file passphrase must not be empty".to_string(),
+        ));
+    }
+    *cached = Some(passphrase.clone());
+    Ok(passphrase)
+}
+
+/// Adds how to opt out of the native store to an `Auto` mode failure, such as a
+/// keyring that cannot be unlocked from an SSH session.
+fn with_file_mode_hint(err: String) -> IpaError {
+    IpaError::Credential(format!(
+        "{err} (to keep credentials in an encrypted ~/.ipatool/{CREDENTIALS_FILE_NAME} instead, set {STORE_MODE_ENV}=file)"
+    ))
 }
 
 fn encode_tombstone() -> String {
@@ -183,17 +455,24 @@ fn next_stamp() -> u64 {
 
 struct PlatformBackend;
 
+fn note_unavailable<T>(result: Result<T, NativeError>) -> Result<T, NativeError> {
+    if matches!(result, Err(NativeError::Unavailable(_))) {
+        NATIVE_UNAVAILABLE.store(true, Ordering::Relaxed);
+    }
+    result
+}
+
 impl NativeBackend for PlatformBackend {
     fn store(&self, service: &str, account: &str, secret: &str) -> Result<(), NativeError> {
-        native::store(service, account, secret)
+        note_unavailable(native::store(service, account, secret))
     }
 
     fn load(&self, service: &str, account: &str) -> Result<Option<String>, NativeError> {
-        native::load(service, account)
+        note_unavailable(native::load(service, account))
     }
 
     fn delete(&self, service: &str, account: &str) -> Result<(), NativeError> {
-        native::delete(service, account)
+        note_unavailable(native::delete(service, account))
     }
 
     fn read_legacy(&self, service: &str, account: &str) -> Option<String> {
@@ -241,10 +520,9 @@ fn store_account_with(
     match mode {
         StoreMode::File => {
             let path = file_path?;
-            store_to_file(&path, &json)?;
-            if let Err(err) = backend.delete(SERVICE_NAME, ACCOUNT_KEY) {
-                tracing::debug!("unable to clear native credential after file-mode save: {err}");
-            }
+            // No native delete here: it can block on an unlock prompt on every token
+            // refresh, and the newer timestamp already shadows any native entry.
+            store_to_file(&path, &seal_account(account)?)?;
             backend.clear_legacy(SERVICE_NAME, ACCOUNT_KEY);
             Ok(StoreLocation::File(path))
         }
@@ -272,11 +550,13 @@ fn store_account_with(
                     "native credential store unavailable ({native_err}); falling back to {}",
                     path.display()
                 );
-                store_to_file(&path, &json).map_err(|file_err| {
-                    IpaError::Credential(format!(
-                        "native credential store unavailable ({native_err}), and fallback failed ({file_err})"
-                    ))
-                })?;
+                seal_account(account)
+                    .and_then(|sealed| store_to_file(&path, &sealed))
+                    .map_err(|file_err| {
+                        IpaError::Credential(format!(
+                            "native credential store unavailable ({native_err}), and fallback failed ({file_err})"
+                        ))
+                    })?;
                 // An older native entry that cannot be deleted now is still shadowed:
                 // the fallback file carries a newer timestamp.
                 if let Err(del_err) = backend.delete(SERVICE_NAME, ACCOUNT_KEY) {
@@ -287,7 +567,7 @@ fn store_account_with(
                 backend.clear_legacy(SERVICE_NAME, ACCOUNT_KEY);
                 Ok(StoreLocation::File(path))
             }
-            Err(NativeError::Failed(err)) => Err(IpaError::Credential(err)),
+            Err(NativeError::Failed(err)) => Err(with_file_mode_hint(err)),
         },
     }
 }
@@ -297,7 +577,7 @@ fn cleanup_stale_file_best_effort(file_path: Option<&Path>) {
         && let Err(err) = delete_file(path)
     {
         tracing::warn!(
-            "saved credentials to native store, but failed to remove stale fallback file {}: {err}",
+            "failed to remove stale credentials file {}: {err}",
             path.display()
         );
     }
@@ -312,19 +592,21 @@ fn load_account_with(
         StoreMode::File => {
             let path = file_path?;
             if let Some(raw) = load_from_file(&path)? {
-                return Ok(decode_record(&raw)?.into_account());
+                return decode_record(&raw)?.into_account();
             }
-            Ok(migrate_legacy(backend, |json| store_to_file(&path, json)))
+            Ok(migrate_legacy(backend, |account| {
+                store_to_file(&path, &seal_account(account)?)
+            }))
         }
         StoreMode::Keyring => {
             let native = backend
                 .load(SERVICE_NAME, ACCOUNT_KEY)
                 .map_err(|e| IpaError::Credential(e.into_message()))?;
             if let Some(raw) = native {
-                return Ok(decode_record(&raw)?.into_account());
+                return decode_record(&raw)?.into_account();
             }
-            Ok(migrate_legacy(backend, |json| {
-                store_natively(backend, json)
+            Ok(migrate_legacy(backend, |account| {
+                store_natively(backend, account)
             }))
         }
         StoreMode::Auto => load_auto(backend, file_path),
@@ -344,7 +626,7 @@ fn load_auto(
             tracing::debug!("native credential store unavailable ({err})");
             None
         }
-        Err(NativeError::Failed(err)) => return Err(IpaError::Credential(err)),
+        Err(NativeError::Failed(err)) => return Err(with_file_mode_hint(err)),
     };
     let native_reachable = native.is_some();
     let native = native.flatten();
@@ -355,52 +637,61 @@ fn load_auto(
         Err(_) => None,
     };
     let file = match &path {
-        Some(path) => load_from_file(path)?
-            .as_deref()
-            .map(decode_record)
-            .transpose()?,
+        Some(path) => match load_from_file(path)
+            .and_then(|raw| raw.as_deref().map(decode_record).transpose())
+        {
+            Ok(file) => file,
+            // A valid native entry still works when credentials.json cannot be read,
+            // such as a root-owned file left behind by `sudo ipatool auth login`.
+            Err(err) if native.is_some() => {
+                tracing::warn!("ignoring unreadable {}: {err}", path.display());
+                None
+            }
+            Err(err) => return Err(err),
+        },
         None => None,
     };
 
     match (native, file) {
-        (None, None) if native_reachable => Ok(migrate_legacy(backend, |json| {
-            store_natively(backend, json)
+        (None, None) if native_reachable => Ok(migrate_legacy(backend, |account| {
+            store_natively(backend, account)
         })),
         // Without a native store, keep reading the legacy entry in place rather than
-        // silently copying it into a plaintext file.
+        // copying it into the file, which would need a passphrase.
         (None, None) => Ok(backend
             .read_legacy(SERVICE_NAME, ACCOUNT_KEY)
             .and_then(|raw| decode_record(&raw).ok())
-            .and_then(Record::into_account)),
+            .and_then(|record| record.into_account().ok().flatten())),
         (Some(native), Some(file)) if file.stamp() > native.stamp() => {
             // The newer file supersedes the native entry; finish the job a fallback
-            // save or revoke could not do at the time.
-            if backend.delete(SERVICE_NAME, ACCOUNT_KEY).is_ok()
-                && matches!(file, Record::Revoked { .. })
-            {
+            // save or revoke could not do at the time. Decrypt first, so a wrong
+            // passphrase leaves the native entry alone.
+            let revoked = matches!(file, Record::Revoked { .. });
+            let account = file.into_account()?;
+            if backend.delete(SERVICE_NAME, ACCOUNT_KEY).is_ok() && revoked {
                 cleanup_stale_file_best_effort(path.as_deref());
             }
-            Ok(file.into_account())
+            Ok(account)
         }
         (Some(native), file) => {
             if file.is_some() {
                 cleanup_stale_file_best_effort(path.as_deref());
             }
-            Ok(native.into_account())
+            native.into_account()
         }
         (None, Some(file)) => {
             if native_reachable && matches!(file, Record::Revoked { .. }) {
                 // Nothing left for the tombstone to shadow.
                 cleanup_stale_file_best_effort(path.as_deref());
             }
-            Ok(file.into_account())
+            file.into_account()
         }
     }
 }
 
-fn store_natively(backend: &dyn NativeBackend, json: &str) -> Result<(), IpaError> {
+fn store_natively(backend: &dyn NativeBackend, account: &Account) -> Result<(), IpaError> {
     backend
-        .store(SERVICE_NAME, ACCOUNT_KEY, json)
+        .store(SERVICE_NAME, ACCOUNT_KEY, &encode_account(account)?)
         .map_err(|e| IpaError::Credential(e.into_message()))
 }
 
@@ -408,17 +699,17 @@ fn store_natively(backend: &dyn NativeBackend, json: &str) -> Result<(), IpaErro
 /// entry only once that copy is saved, so a failed write never loses it.
 fn migrate_legacy(
     backend: &dyn NativeBackend,
-    persist: impl FnOnce(&str) -> Result<(), IpaError>,
+    persist: impl FnOnce(&Account) -> Result<(), IpaError>,
 ) -> Option<Account> {
     let raw = backend.read_legacy(SERVICE_NAME, ACCOUNT_KEY)?;
     let account = match decode_record(&raw) {
-        Ok(record) => record.into_account()?,
+        Ok(record) => record.into_account().ok().flatten()?,
         Err(err) => {
             tracing::debug!("ignoring unreadable legacy credential: {err}");
             return None;
         }
     };
-    match encode_account(&account).and_then(|json| persist(&json)) {
+    match persist(&account) {
         Ok(()) => backend.clear_legacy(SERVICE_NAME, ACCOUNT_KEY),
         Err(err) => tracing::debug!("keeping legacy credential; migration failed: {err}"),
     }
@@ -795,22 +1086,32 @@ mod native {
         static TAG: OnceLock<String> = OnceLock::new();
         TAG.get_or_init(|| {
             let exe = std::env::current_exe().ok();
-            let bytes = exe
-                .as_ref()
-                .and_then(|p| std::fs::read(p).ok())
+            // An executable that cannot be read gets an empty fingerprint, which
+            // never matches another build's.
+            let hex = exe
+                .as_deref()
+                .and_then(|p| file_fingerprint(p).ok())
                 .unwrap_or_default();
-            let digest = Sha256::digest(&bytes);
-            let mut hex = String::with_capacity(16);
-            for &b in &digest[..8] {
-                use std::fmt::Write;
-                let _ = write!(&mut hex, "{b:02x}");
-            }
             let path = exe
                 .and_then(|p| p.canonicalize().ok())
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default();
             format!("{BINARY_TAG_PREFIX}{hex}:{path}")
         })
+    }
+
+    /// First 8 bytes of the file's SHA-256, in hex, hashed without reading the
+    /// whole file into memory.
+    fn file_fingerprint(path: &std::path::Path) -> std::io::Result<String> {
+        let mut hasher = Sha256::new();
+        std::io::copy(&mut std::fs::File::open(path)?, &mut hasher)?;
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(16);
+        for &b in &digest[..8] {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        Ok(hex)
     }
 
     pub(super) fn store_in_keychain(
@@ -988,7 +1289,9 @@ mod native {
         account: &str,
         binary_tag: &str,
     ) -> Result<EntryState, NativeError> {
-        let current = parse_binary_tag(binary_tag).map(|(fingerprint, _)| fingerprint);
+        let current = parse_binary_tag(binary_tag)
+            .map(|(fingerprint, _)| fingerprint)
+            .filter(|fingerprint| !fingerprint.is_empty());
         match find_entry_comment(keychain, service, account)? {
             None => Ok(EntryState::Missing),
             Some(comment)
@@ -1235,10 +1538,13 @@ mod tests {
         }
     }
 
+    const TEST_PASSPHRASE: &str = "correct horse battery staple";
+
     struct TempTestDir(PathBuf);
 
     impl TempTestDir {
         fn new(label: &str) -> Self {
+            set_passphrase_provider(|| Ok(TEST_PASSPHRASE.to_string()));
             static SEQ: AtomicU64 = AtomicU64::new(0);
             let id = SEQ.fetch_add(1, Ordering::Relaxed);
             let dir = std::env::temp_dir().join(format!(
@@ -1382,11 +1688,21 @@ mod tests {
             assert_eq!(dir_mode, 0o700);
         }
 
+        let raw = std::fs::read_to_string(&file_path).unwrap();
+        assert!(raw.contains(SEALED_FORMAT));
+        for secret in ["s3cr3t!", "token-123", "user@example.com"] {
+            assert!(
+                !raw.contains(secret),
+                "{secret} must only be stored encrypted"
+            );
+        }
+
         let loaded = load_account_with(&backend, StoreMode::Auto, Ok(file_path.clone()))
             .expect("load")
             .expect("account present");
         assert_eq!(loaded.email, account.email);
         assert_eq!(loaded.name, account.name);
+        assert_eq!(loaded.password_token, account.password_token);
         assert_eq!(loaded.password, account.password);
 
         delete_account_with(&backend, StoreMode::Auto, Ok(file_path.clone())).expect("delete");
@@ -1504,7 +1820,88 @@ mod tests {
         .expect_err("denied prompt must not fall back to plaintext file");
 
         assert!(err.to_string().contains("User canceled"));
+        assert!(
+            err.to_string().contains("IPATOOL_CREDENTIAL_STORE=file"),
+            "the error must say how to switch to the file store: {err}"
+        );
         assert!(!file_path.exists());
+    }
+
+    #[test]
+    fn file_mode_save_encrypts_and_leaves_the_native_entry_alone() {
+        let tmp = TempTestDir::new("file-mode-save");
+        let file_path = tmp.cred_file();
+        let backend = MockNative::default();
+        *backend.value.lock().unwrap() = Some(encode_account(&sample_account("Old")).unwrap());
+        *backend.delete_error.lock().unwrap() = Some(NativeError::Failed(
+            "would block on an unlock prompt".to_string(),
+        ));
+
+        store_account_with(
+            &backend,
+            StoreMode::File,
+            Ok(file_path.clone()),
+            &sample_account("File Mode"),
+        )
+        .expect("file-mode save must not depend on the native store");
+        let raw = std::fs::read_to_string(&file_path).unwrap();
+        assert!(raw.contains(SEALED_FORMAT) && !raw.contains("s3cr3t!"));
+        assert!(backend.value.lock().unwrap().is_some());
+
+        // The newer file still shadows the untouched native entry in Auto mode.
+        *backend.delete_error.lock().unwrap() = None;
+        let loaded = load_account_with(&backend, StoreMode::Auto, Ok(file_path))
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.name, "File Mode");
+    }
+
+    #[test]
+    fn sealed_records_open_only_with_the_right_passphrase_and_untouched_stamp() {
+        let json = encode_account_at(&sample_account("Sealed"), 42).unwrap();
+        let envelope = Envelope::seal(&json, 42, "right", KDF_COST).unwrap();
+        assert_eq!(*envelope.open("right").unwrap(), json);
+
+        let err = envelope.open("wrong").unwrap_err();
+        assert!(err.to_string().contains("wrong passphrase"), "{err}");
+
+        // `saved_at` is readable but authenticated: making a stale file look newer
+        // than the native entry breaks it.
+        let mut bumped = serde_json::to_value(&envelope).unwrap();
+        bumped[SAVED_AT_KEY] = 43.into();
+        let bumped: Envelope = serde_json::from_value(bumped).unwrap();
+        assert!(bumped.open("right").is_err());
+
+        let mut costly = serde_json::to_value(&envelope).unwrap();
+        costly["m_cost"] = (MAX_KDF_COST.m_cost + 1).into();
+        let costly: Envelope = serde_json::from_value(costly).unwrap();
+        let err = costly.open("right").unwrap_err();
+        assert!(err.to_string().contains("unreasonable"), "{err}");
+    }
+
+    #[test]
+    fn auto_load_uses_the_native_entry_when_the_file_is_unreadable() {
+        let tmp = TempTestDir::new("unreadable-file");
+        let file_path = tmp.cred_file();
+        let backend = MockNative::default();
+        store_account_with(
+            &backend,
+            StoreMode::Auto,
+            Ok(file_path.clone()),
+            &sample_account("Native"),
+        )
+        .unwrap();
+        store_to_file(&file_path, "not json").unwrap();
+
+        let loaded = load_account_with(&backend, StoreMode::Auto, Ok(file_path.clone()))
+            .expect("a broken credentials.json must not hide the native entry")
+            .unwrap();
+        assert_eq!(loaded.name, "Native");
+
+        // With no native entry the file error is still reported.
+        *backend.value.lock().unwrap() = None;
+        load_account_with(&backend, StoreMode::Auto, Ok(file_path))
+            .expect_err("nothing else to load");
     }
 
     #[test]
@@ -1600,6 +1997,15 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o500)).unwrap();
+        // Restores write access even if an assertion below fails, so
+        // TempTestDir::drop can remove the test credentials.
+        struct RestoreWritable<'a>(&'a Path);
+        impl Drop for RestoreWritable<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let _restore = RestoreWritable(&parent);
 
         let loc = store_account_with(
             &backend,
@@ -1614,9 +2020,6 @@ mod tests {
             .expect("load")
             .expect("account");
         assert_eq!(loaded.name, "Fresh Native");
-
-        // Restore permissions so TempTestDir::drop can clean up.
-        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[test]

@@ -260,6 +260,7 @@ ipatool download -b com.tencent.xin --version-id 865432100
 --format <text|json>    输出格式（默认：text）
 --verbose               开启调试日志
 --non-interactive       禁用交互式输入提示（适用于脚本 / CI）
+--keychain-passphrase   加密凭证文件的口令（也可设置 IPATOOL_KEYCHAIN_PASSPHRASE）
 ```
 
 ## 从 `majd/ipatool` 迁移
@@ -326,7 +327,8 @@ ipatool-rs/
 <details>
 <summary><strong>我的 Apple ID 密码会被明文保存在硬盘上吗？</strong></summary>
 <br>
-不会。登录成功后，<code>ipatool-rs</code> 只会将 Apple 签发的会话令牌（<code>password_token</code>）及非敏感账号信息存入操作系统原生钥匙串（macOS 钥匙串、Linux <code>libsecret</code> 或 Windows 凭据管理器），绝不写入明文文件。如果你通过交互式提示输入密码，明文密码完全不会落盘；仅当你在命令行显式传入 <code>--password</code> 时，钥匙串条目中才会保存密码以便无人值守脚本在会话过期时自动重登。
+不会以明文保存。登录成功后，<code>ipatool-rs</code> 会把 Apple 签发的会话令牌（<code>password_token</code>）、账号信息和你的密码存入操作系统钥匙串（macOS 钥匙串、Linux Secret Service / <code>libsecret</code> 或 Windows 凭据管理器）。保存密码是为了在会话过期时自动重新登录。<br><br>
+如果没有可用的钥匙串（例如没有 Secret Service 的无图形界面 Linux 服务器，或 Windows 的 SSH 会话），<code>ipatool-rs</code> 会把同样的数据存到 <code>~/.ipatool/credentials.json</code>（权限 <code>0600</code>），并用你设定的口令加密（Argon2id 派生密钥，XChaCha20-Poly1305 加密）。口令可通过 <code>--keychain-passphrase</code> 或 <code>IPATOOL_KEYCHAIN_PASSPHRASE</code> 传入；否则 <code>ipatool-rs</code> 会在需要读写该文件时提示输入。忘记口令时，重新执行 <code>ipatool auth login</code> 并设定新口令即可。设置 <code>IPATOOL_CREDENTIAL_STORE=keyring</code> 可禁止使用该文件，设置 <code>IPATOOL_CREDENTIAL_STORE=file</code> 则始终使用该文件。
 </details>
 
 <details>

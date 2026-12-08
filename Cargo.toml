@@ -30,3 +30,10 @@ tokio-util = { version = "0.7", features = ["rt"] }
 [profile.dist]
 inherits = "release"
 lto = "thin"
+
+# Argon2 derives the credentials-file key; unoptimized it takes seconds per run.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

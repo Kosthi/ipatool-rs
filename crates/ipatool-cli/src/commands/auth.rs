@@ -103,7 +103,7 @@ pub async fn login(
     eprintln!("Logged in as {}", account.name);
     if let credential::StoreLocation::File(path) = location {
         eprintln!(
-            "Warning: credentials saved in plaintext at {} (native credential store unavailable or disabled)",
+            "Credentials saved to encrypted file {} (native credential store unavailable or disabled)",
             path.display()
         );
     }
