@@ -1,16 +1,8 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use crate::error::IpaError;
-
-const DATA_DIR_NAME: &str = ".ipatool";
-
 /// Resolves the user's `~/.ipatool` data directory.
-///
-/// Fails if no home directory can be determined from environment variables or
-/// OS user records, rather than silently falling back to the current working
-/// directory.
-pub fn data_dir() -> Result<PathBuf, IpaError> {
+pub fn data_dir() -> PathBuf {
     home_dir_from_env(
         std::env::var_os("HOME"),
         std::env::var_os("USERPROFILE"),
@@ -18,16 +10,11 @@ pub fn data_dir() -> Result<PathBuf, IpaError> {
         std::env::var_os("HOMEPATH"),
     )
     .or_else(std::env::home_dir)
-    .map(|home| home.join(DATA_DIR_NAME))
-    .ok_or_else(|| {
-        IpaError::Io(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "cannot determine home directory; set HOME (or USERPROFILE on Windows)",
-        ))
-    })
+    .unwrap_or_else(|| PathBuf::from("."))
+    .join(".ipatool")
 }
 
-pub fn home_dir_from_env(
+fn home_dir_from_env(
     home: Option<OsString>,
     userprofile: Option<OsString>,
     homedrive: Option<OsString>,

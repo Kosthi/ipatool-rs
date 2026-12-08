@@ -1,6 +1,5 @@
 mod commands;
 mod output;
-mod passphrase;
 mod read_password;
 mod tui;
 
@@ -31,14 +30,7 @@ struct Cli {
     verbose: bool,
     #[arg(long, global = true)]
     non_interactive: bool,
-    /// Passphrase for the encrypted credentials file, used when no native
-    /// credential store is available; prompted for when omitted.
-    #[arg(
-        long,
-        global = true,
-        env = "IPATOOL_KEYCHAIN_PASSPHRASE",
-        hide_env_values = true
-    )]
+    #[arg(long, global = true)]
     keychain_passphrase: Option<String>,
 }
 
@@ -128,21 +120,19 @@ async fn main() -> Result<()> {
         .with_target(false)
         .init();
 
-    credential::validate_store_config().context("invalid credential store configuration")?;
-    passphrase::install(cli.keychain_passphrase.clone(), cli.non_interactive);
-
     let Some(command) = cli.command else {
         return tui::run().await;
     };
 
     let machine = guid::generate_machine_identity().context("failed to generate GUID")?;
 
-    let data_dir = data_dir()?;
+    let data_dir = data_dir();
+    std::fs::create_dir_all(&data_dir).ok();
     let cookie_path = data_dir.join("cookies.json");
-    let cache_dir = data_dir.join("cache");
 
-    let mut client = ipatool_core::client::AppleClient::new(machine, Some(&cookie_path), cache_dir)
-        .context("failed to create client")?;
+    let mut client =
+        ipatool_core::client::AppleClient::new(machine, Some(&cookie_path), cache_dir())
+            .context("failed to create client")?;
 
     match command {
         Commands::Auth { action } => match action {
@@ -240,10 +230,14 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn data_dir() -> Result<PathBuf> {
-    let dir = ipatool_core::fs_util::data_dir().context("failed to resolve data directory")?;
-    std::fs::create_dir_all(&dir).ok();
-    Ok(dir)
+pub(crate) fn data_dir() -> PathBuf {
+    ipatool_core::fs_util::data_dir()
+}
+
+/// Where the SAP runtime keeps its downloads. Separate from the data directory
+/// because it holds tens of megabytes that are reproducible from the network.
+pub(crate) fn cache_dir() -> PathBuf {
+    data_dir().join("cache")
 }
 
 fn load_account() -> Result<ipatool_core::model::Account> {

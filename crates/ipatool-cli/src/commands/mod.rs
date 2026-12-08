@@ -18,10 +18,7 @@ pub async fn reauth_or_fail(client: &AppleClient, account: &Account) -> Result<A
         .context("failed to store refreshed credentials")?;
     eprintln!("Re-authenticated as {}", new_account.name);
     if let ipatool_core::credential::StoreLocation::File(path) = location {
-        eprintln!(
-            "Refreshed credentials saved to encrypted file {}",
-            path.display()
-        );
+        eprintln!("Refreshed credentials saved to {}", path.display());
     }
     Ok(new_account)
 }

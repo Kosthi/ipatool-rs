@@ -1,24 +1,20 @@
 //! Keeps the signed-in account in the platform credential store (macOS Keychain,
 //! Linux Secret Service, Windows Credential Manager) or in
-//! `~/.ipatool/credentials.json`, encrypted with a passphrase.
+//! `~/.ipatool/credentials.json`, a plain-text file created with `0600`
+//! permissions on Unix.
+//!
+//! The password is stored too, so an expired session can be renewed without
+//! a prompt.
 //!
 //! `IPATOOL_CREDENTIAL_STORE` picks the store:
-//! - `auto` (default): the native store. While it fails, the encrypted file
-//!   is used instead, and a failing native store counts as empty.
-//! - `file`: only the encrypted file.
-//! - `keyring`: only the native store.
+//! - `auto` (default): the native store. While it fails, the file is used
+//!   instead.
+//! - `file`: only the file.
 
 use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
-
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64;
-use chacha20poly1305::aead::{Aead, KeyInit};
-use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
-use serde::{Deserialize, Serialize};
 
 use crate::error::IpaError;
 use crate::fs_util::data_dir;
@@ -28,22 +24,6 @@ const SERVICE_NAME: &str = "ipatool-rs";
 const ACCOUNT_KEY: &str = "account";
 const CREDENTIALS_FILE_NAME: &str = "credentials.json";
 const STORE_MODE_ENV: &str = "IPATOOL_CREDENTIAL_STORE";
-
-/// Format of `credentials.json`. It fixes the algorithms and [`KDF_COST`], so
-/// changing either needs a new format.
-const FILE_FORMAT: &str = "argon2id-xchacha20poly1305-v1";
-
-/// Argon2id memory (KiB), passes and lanes: 64 MiB and 3 passes, the second
-/// option RFC 9106 recommends.
-#[cfg(not(test))]
-const KDF_COST: (u32, u32, u32) = (64 * 1024, 3, 1);
-#[cfg(test)]
-const KDF_COST: (u32, u32, u32) = (8, 1, 1);
-
-type PassphraseProvider = Box<dyn Fn() -> Result<String, IpaError> + Send + Sync>;
-
-static PASSPHRASE_PROVIDER: Mutex<Option<PassphraseProvider>> = Mutex::new(None);
-static PASSPHRASE: Mutex<Option<String>> = Mutex::new(None);
 
 /// Where [`store_account`] saved the credentials.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,7 +36,6 @@ pub enum StoreLocation {
 enum StoreMode {
     Auto,
     File,
-    Keyring,
 }
 
 impl StoreMode {
@@ -71,9 +50,8 @@ impl StoreMode {
         match raw.to_string_lossy().trim().to_ascii_lowercase().as_str() {
             "" | "auto" => Ok(Self::Auto),
             "file" => Ok(Self::File),
-            "keyring" | "native" => Ok(Self::Keyring),
             other => Err(IpaError::Credential(format!(
-                "invalid {STORE_MODE_ENV} value '{other}' (expected 'auto', 'file', or 'keyring')"
+                "invalid {STORE_MODE_ENV} value '{other}' (expected 'auto' or 'file')"
             ))),
         }
     }
@@ -102,69 +80,21 @@ impl NativeStore for PlatformStore {
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Registers how to get the passphrase for `~/.ipatool/credentials.json`, such as
-/// a command-line flag or a terminal prompt. It is called the first time the file
-/// is read or written, and not again once it has returned a passphrase.
-pub fn set_passphrase_provider(
-    provider: impl Fn() -> Result<String, IpaError> + Send + Sync + 'static,
-) {
-    *lock(&PASSPHRASE_PROVIDER) = Some(Box::new(provider));
-}
-
-fn file_passphrase() -> Result<String, IpaError> {
-    let mut cached = lock(&PASSPHRASE);
-    if let Some(passphrase) = cached.as_ref() {
-        return Ok(passphrase.clone());
-    }
-    let guard = lock(&PASSPHRASE_PROVIDER);
-    let Some(provider) = guard.as_ref() else {
-        return Err(IpaError::Credential(
-            "the credentials file needs a passphrase, but none was provided".to_string(),
-        ));
-    };
-    let passphrase = provider()?;
-    if passphrase.is_empty() {
-        return Err(IpaError::Credential(
-            "the credentials file passphrase must not be empty".to_string(),
-        ));
-    }
-    *cached = Some(passphrase.clone());
-    Ok(passphrase)
-}
-
-/// Checks `IPATOOL_CREDENTIAL_STORE` before interactive flows such as a
-/// two-factor login.
-pub fn validate_store_config() -> Result<(), IpaError> {
-    StoreMode::from_env().map(|_| ())
-}
-
 pub fn store_account(account: &Account) -> Result<StoreLocation, IpaError> {
     store_account_with(
         &PlatformStore,
         StoreMode::from_env()?,
-        &default_credentials_file()?,
+        &credentials_file(),
         account,
     )
 }
 
 pub fn load_account() -> Result<Option<Account>, IpaError> {
-    load_account_with(
-        &PlatformStore,
-        StoreMode::from_env()?,
-        &default_credentials_file()?,
-    )
+    load_account_with(&PlatformStore, StoreMode::from_env()?, &credentials_file())
 }
 
 pub fn delete_account() -> Result<(), IpaError> {
-    delete_account_with(
-        &PlatformStore,
-        StoreMode::from_env()?,
-        &default_credentials_file()?,
-    )
+    delete_account_with(&PlatformStore, StoreMode::from_env()?, &credentials_file())
 }
 
 fn store_account_with(
@@ -173,32 +103,31 @@ fn store_account_with(
     file: &Path,
     account: &Account,
 ) -> Result<StoreLocation, IpaError> {
-    let native_err = match mode {
-        StoreMode::File => None,
-        StoreMode::Auto | StoreMode::Keyring => match native.store(&to_json(account)?) {
+    let json = serde_json::to_string(account)
+        .map_err(|e| IpaError::Other(format!("failed to serialize account: {e}")))?;
+
+    let mut native_err = None;
+    if mode == StoreMode::Auto {
+        match native.store(&json) {
             Ok(()) => {
                 // A file left by an earlier fallback would otherwise come back
                 // whenever the native store fails.
-                if mode == StoreMode::Auto
-                    && let Err(err) = remove_file(file)
-                {
+                if let Err(err) = remove_file(file) {
                     tracing::warn!("{err}");
                 }
                 return Ok(StoreLocation::Native);
             }
-            Err(err) if mode == StoreMode::Keyring => return Err(IpaError::Credential(err)),
             Err(err) => {
                 tracing::warn!(
-                    "native credential store failed ({err}); using the encrypted credentials file"
+                    "native credential store failed ({err}); using {}",
+                    file.display()
                 );
-                Some(err)
+                native_err = Some(err);
             }
-        },
-    };
+        }
+    }
 
-    let saved =
-        file_passphrase().and_then(|passphrase| write_file(file, &seal(account, &passphrase)?));
-    match (saved, native_err) {
+    match (write_file(file, &json), native_err) {
         (Ok(()), _) => Ok(StoreLocation::File(file.to_path_buf())),
         (Err(err), None) => Err(err),
         (Err(err), Some(native_err)) => Err(IpaError::Credential(format!(
@@ -212,18 +141,25 @@ fn load_account_with(
     mode: StoreMode,
     file: &Path,
 ) -> Result<Option<Account>, IpaError> {
-    if mode != StoreMode::File {
+    let mut native_err = None;
+    if mode == StoreMode::Auto {
         match native.load() {
-            Ok(Some(raw)) => return from_json(raw.as_bytes()).map(Some),
-            Ok(None) if mode == StoreMode::Keyring => return Ok(None),
+            Ok(Some(raw)) => return from_json(&raw).map(Some),
             Ok(None) => {}
-            Err(err) if mode == StoreMode::Keyring => return Err(IpaError::Credential(err)),
-            Err(err) => tracing::debug!("native credential store failed ({err})"),
+            Err(err) => native_err = Some(err),
         }
     }
-    match read_file(file)? {
-        Some(raw) => open(&raw, &file_passphrase()?).map(Some),
-        None => Ok(None),
+
+    match (read_file(file)?, native_err) {
+        (Some(raw), _) => from_json(&raw).map(Some),
+        // Reported rather than treated as signed out: the account may still be
+        // in a keyring that is only locked.
+        (None, Some(err)) => Err(IpaError::Credential(format!(
+            "native credential store failed ({err}); unlock it, or run `ipatool auth login` \
+             to save the credentials to {}",
+            file.display()
+        ))),
+        (None, None) => Ok(None),
     }
 }
 
@@ -232,32 +168,21 @@ fn delete_account_with(
     mode: StoreMode,
     file: &Path,
 ) -> Result<(), IpaError> {
-    if mode != StoreMode::File
+    if mode == StoreMode::Auto
         && let Err(err) = native.delete()
     {
-        if mode == StoreMode::Keyring {
-            return Err(IpaError::Credential(err));
-        }
         tracing::warn!("native credential store failed ({err})");
     }
-    if mode != StoreMode::Keyring {
-        remove_file(file)?;
-    }
-    Ok(())
+    remove_file(file)
 }
 
-fn to_json(account: &Account) -> Result<String, IpaError> {
-    serde_json::to_string(account)
-        .map_err(|e| IpaError::Other(format!("failed to serialize account: {e}")))
-}
-
-fn from_json(raw: &[u8]) -> Result<Account, IpaError> {
-    serde_json::from_slice(raw)
+fn from_json(raw: &str) -> Result<Account, IpaError> {
+    serde_json::from_str(raw)
         .map_err(|e| IpaError::Other(format!("failed to parse stored account: {e}")))
 }
 
-fn default_credentials_file() -> Result<PathBuf, IpaError> {
-    Ok(data_dir()?.join(CREDENTIALS_FILE_NAME))
+fn credentials_file() -> PathBuf {
+    data_dir().join(CREDENTIALS_FILE_NAME)
 }
 
 /// Writes the file, created with `0600` permissions on Unix.
@@ -300,78 +225,6 @@ fn remove_file(path: &Path) -> Result<(), IpaError> {
             path.display()
         ))),
     }
-}
-
-/// The contents of `credentials.json`.
-#[derive(Serialize, Deserialize)]
-struct SealedFile {
-    format: String,
-    salt: String,
-    nonce: String,
-    ciphertext: String,
-}
-
-fn seal(account: &Account, passphrase: &str) -> Result<String, IpaError> {
-    let mut salt = [0u8; 16];
-    let mut nonce = [0u8; 24];
-    getrandom::fill(&mut salt)
-        .and_then(|()| getrandom::fill(&mut nonce))
-        .map_err(|e| IpaError::Credential(format!("failed to generate random bytes: {e}")))?;
-    let ciphertext = file_cipher(passphrase, &salt)?
-        .encrypt(XNonce::from_slice(&nonce), to_json(account)?.as_bytes())
-        .map_err(|_| IpaError::Credential("failed to encrypt credentials".to_string()))?;
-    let sealed = SealedFile {
-        format: FILE_FORMAT.to_string(),
-        salt: BASE64.encode(salt),
-        nonce: BASE64.encode(nonce),
-        ciphertext: BASE64.encode(ciphertext),
-    };
-    serde_json::to_string(&sealed)
-        .map_err(|e| IpaError::Other(format!("failed to serialize credentials: {e}")))
-}
-
-fn open(raw: &str, passphrase: &str) -> Result<Account, IpaError> {
-    let damaged = || {
-        IpaError::Credential(
-            "the credentials file is damaged (run `ipatool auth login` to replace it)".to_string(),
-        )
-    };
-    let sealed: SealedFile = serde_json::from_str(raw).map_err(|_| damaged())?;
-    if sealed.format != FILE_FORMAT {
-        return Err(IpaError::Credential(format!(
-            "unsupported credentials file format '{}'",
-            sealed.format
-        )));
-    }
-    let salt = BASE64.decode(&sealed.salt).map_err(|_| damaged())?;
-    let nonce = BASE64
-        .decode(&sealed.nonce)
-        .ok()
-        .filter(|nonce| nonce.len() == 24)
-        .ok_or_else(damaged)?;
-    let ciphertext = BASE64.decode(&sealed.ciphertext).map_err(|_| damaged())?;
-    let plaintext = file_cipher(passphrase, &salt)?
-        .decrypt(XNonce::from_slice(&nonce), ciphertext.as_slice())
-        .map_err(|_| {
-            IpaError::Credential(
-                "could not decrypt the credentials file: wrong passphrase? (run `ipatool auth \
-                 login` to replace it)"
-                    .to_string(),
-            )
-        })?;
-    from_json(&plaintext)
-}
-
-fn file_cipher(passphrase: &str, salt: &[u8]) -> Result<XChaCha20Poly1305, IpaError> {
-    let (m_cost, t_cost, p_cost) = KDF_COST;
-    let mut key = [0u8; 32];
-    argon2::Params::new(m_cost, t_cost, p_cost, Some(key.len()))
-        .and_then(|params| {
-            argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
-                .hash_password_into(passphrase.as_bytes(), salt, &mut key)
-        })
-        .map_err(|e| IpaError::Credential(format!("failed to derive the credentials key: {e}")))?;
-    Ok(XChaCha20Poly1305::new(Key::from_slice(&key)))
 }
 
 /// How long to wait for Secret Service: long enough for someone at the desktop to
@@ -517,30 +370,12 @@ mod native {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-mod native {
-    const UNSUPPORTED: &str = "no native credential store on this platform";
-
-    pub fn store(_secret: &str) -> Result<(), String> {
-        Err(UNSUPPORTED.to_string())
-    }
-
-    pub fn load() -> Result<Option<String>, String> {
-        Err(UNSUPPORTED.to_string())
-    }
-
-    pub fn delete() -> Result<(), String> {
-        Err(UNSUPPORTED.to_string())
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
-
-    const TEST_PASSPHRASE: &str = "correct horse battery staple";
 
     fn sample_account(name: &str) -> Account {
         Account {
@@ -554,11 +389,14 @@ mod tests {
         }
     }
 
+    fn to_json(account: &Account) -> String {
+        serde_json::to_string(account).unwrap()
+    }
+
     struct TempDir(PathBuf);
 
     impl TempDir {
         fn new() -> Self {
-            set_passphrase_provider(|| Ok(TEST_PASSPHRASE.to_string()));
             static SEQ: AtomicU64 = AtomicU64::new(0);
             let dir = std::env::temp_dir().join(format!(
                 "ipatool-rs-cred-test-{}-{}",
@@ -583,24 +421,22 @@ mod tests {
     #[derive(Default)]
     struct MockNative {
         value: Mutex<Option<String>>,
-        error: Mutex<Option<String>>,
+        failing: bool,
     }
 
     impl MockNative {
         fn holding(account: &Account) -> Self {
-            let native = Self::default();
-            *native.value.lock().unwrap() = Some(to_json(account).unwrap());
-            native
+            Self {
+                value: Mutex::new(Some(to_json(account))),
+                failing: false,
+            }
         }
 
         fn failing() -> Self {
-            let native = Self::default();
-            native.set_failing(true);
-            native
-        }
-
-        fn set_failing(&self, failing: bool) {
-            *self.error.lock().unwrap() = failing.then(|| "keyring is locked".to_string());
+            Self {
+                failing: true,
+                ..Self::default()
+            }
         }
 
         fn value(&self) -> Option<String> {
@@ -608,7 +444,11 @@ mod tests {
         }
 
         fn check(&self) -> Result<(), String> {
-            self.error.lock().unwrap().clone().map_or(Ok(()), Err)
+            if self.failing {
+                Err("keyring is locked".to_string())
+            } else {
+                Ok(())
+            }
         }
     }
 
@@ -646,10 +486,6 @@ mod tests {
             StoreMode::parse_env_value(Some(OsString::from("file"))).unwrap(),
             StoreMode::File
         );
-        assert_eq!(
-            StoreMode::parse_env_value(Some(OsString::from("keyring"))).unwrap(),
-            StoreMode::Keyring
-        );
         let err = StoreMode::parse_env_value(Some(OsString::from("keychain"))).unwrap_err();
         assert!(err.to_string().contains("invalid IPATOOL_CREDENTIAL_STORE"));
     }
@@ -678,11 +514,7 @@ mod tests {
         let dir = TempDir::new();
         let path = dir.cred_file();
         let native = MockNative::holding(&sample_account("Native"));
-        write_file(
-            &path,
-            &seal(&sample_account("File"), TEST_PASSPHRASE).unwrap(),
-        )
-        .unwrap();
+        write_file(&path, &to_json(&sample_account("File"))).unwrap();
 
         assert_eq!(
             name_of(load_account_with(&native, StoreMode::Auto, &path).unwrap()),
@@ -691,7 +523,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_falls_back_to_the_encrypted_file_while_native_fails() {
+    fn auto_falls_back_to_the_file_while_native_fails() {
         let dir = TempDir::new();
         let path = dir.cred_file();
         let native = MockNative::failing();
@@ -699,18 +531,6 @@ mod tests {
 
         let location = store_account_with(&native, StoreMode::Auto, &path, &account).unwrap();
         assert_eq!(location, StoreLocation::File(path.clone()));
-
-        let raw = std::fs::read_to_string(&path).unwrap();
-        for secret in [
-            account.email.as_str(),
-            account.password_token.as_str(),
-            account.password.as_deref().unwrap(),
-        ] {
-            assert!(
-                !raw.contains(secret),
-                "{secret} must not be stored in clear"
-            );
-        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -718,31 +538,28 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
 
+        // The password is kept so an expired session can be renewed unattended.
         let loaded = load_account_with(&native, StoreMode::Auto, &path)
             .unwrap()
             .unwrap();
-        assert_eq!(to_json(&loaded).unwrap(), to_json(&account).unwrap());
+        assert_eq!(to_json(&loaded), to_json(&account));
+
         delete_account_with(&native, StoreMode::Auto, &path).unwrap();
         assert!(!path.exists());
-        assert!(
-            load_account_with(&native, StoreMode::Auto, &path)
-                .unwrap()
-                .is_none()
-        );
     }
 
     #[test]
-    fn keyring_mode_reports_native_failures_and_never_writes_the_file() {
+    fn auto_load_reports_a_native_failure_when_there_is_no_file() {
         let dir = TempDir::new();
         let path = dir.cred_file();
-        let native = MockNative::failing();
 
-        let err = store_account_with(&native, StoreMode::Keyring, &path, &sample_account("A"))
-            .unwrap_err();
+        let err = load_account_with(&MockNative::failing(), StoreMode::Auto, &path).unwrap_err();
         assert!(err.to_string().contains("keyring is locked"));
-        assert!(!path.exists());
-        assert!(load_account_with(&native, StoreMode::Keyring, &path).is_err());
-        assert!(delete_account_with(&native, StoreMode::Keyring, &path).is_err());
+        assert!(
+            load_account_with(&MockNative::default(), StoreMode::Auto, &path)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -762,33 +579,6 @@ mod tests {
         delete_account_with(&native, StoreMode::File, &path).unwrap();
         assert!(!path.exists());
         assert_eq!(native.value(), before);
-    }
-
-    #[test]
-    fn sealed_file_opens_only_with_its_passphrase_and_unmodified() {
-        let account = sample_account("Sealed");
-        let raw = seal(&account, "right").unwrap();
-        assert_eq!(
-            to_json(&open(&raw, "right").unwrap()).unwrap(),
-            to_json(&account).unwrap()
-        );
-
-        let err = open(&raw, "wrong").unwrap_err();
-        assert!(err.to_string().contains("wrong passphrase"));
-
-        let mut sealed: SealedFile = serde_json::from_str(&raw).unwrap();
-        let mut ciphertext = BASE64.decode(&sealed.ciphertext).unwrap();
-        ciphertext[0] ^= 1;
-        sealed.ciphertext = BASE64.encode(ciphertext);
-        assert!(open(&serde_json::to_string(&sealed).unwrap(), "right").is_err());
-
-        sealed.nonce = BASE64.encode([0u8; 3]);
-        assert!(
-            open(&serde_json::to_string(&sealed).unwrap(), "right")
-                .unwrap_err()
-                .to_string()
-                .contains("damaged")
-        );
     }
 
     #[test]
@@ -820,13 +610,13 @@ mod tests {
             .expect("create an isolated keychain");
         keychain.unlock(Some("ipatool-test-pass")).unwrap();
 
-        let first = to_json(&sample_account("中文账号")).unwrap();
+        let first = to_json(&sample_account("中文账号"));
         native::store_in(&keychain, &first).unwrap();
         assert_eq!(native::load_from(&keychain).unwrap(), Some(first));
 
         let mut large = sample_account("Large");
         large.password_token = "T".repeat(6000);
-        let large = to_json(&large).unwrap();
+        let large = to_json(&large);
         native::store_in(&keychain, &large).unwrap();
         assert_eq!(native::load_from(&keychain).unwrap(), Some(large));
 

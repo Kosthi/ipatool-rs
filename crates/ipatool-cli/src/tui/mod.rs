@@ -40,16 +40,15 @@ use self::event::{Event, EventHandler};
 pub async fn run() -> Result<()> {
     let machine =
         ipatool_core::guid::generate_machine_identity().context("failed to generate GUID")?;
-    let data_dir = data_dir()?;
+    let data_dir = data_dir();
+    std::fs::create_dir_all(&data_dir).ok();
     let cookie_path = data_dir.join("cookies.json");
 
-    let client = AppleClient::new(machine, Some(&cookie_path), data_dir.join("cache"))
+    let client = AppleClient::new(machine, Some(&cookie_path), crate::cache_dir())
         .context("failed to create client")?;
 
     let (action_tx, action_rx) = mpsc::unbounded_channel::<Action>();
     let mut app = App_::new(client, action_tx.clone());
-    // The TUI is about to take over the terminal, where a prompt cannot be shown.
-    crate::passphrase::disable_prompts();
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -333,10 +332,10 @@ async fn process_action(app: &mut App_, action: Action) {
                 match account {
                     Ok(mut account) => {
                         account.password = Some(password);
-                        let location = match store_account_blocking(account.clone()).await {
+                        let location = match ipatool_core::credential::store_account(&account) {
                             Ok(location) => location,
                             Err(e) => {
-                                tx.send(Action::LoginError(format!("save failed: {e:#}")))
+                                tx.send(Action::LoginError(format!("save failed: {e}")))
                                     .ok();
                                 return;
                             }
@@ -375,7 +374,7 @@ async fn process_action(app: &mut App_, action: Action) {
             app.status_message = match location {
                 StoreLocation::Native => "Logged in successfully".to_string(),
                 StoreLocation::File(path) => {
-                    format!("Logged in (saved to encrypted file {})", path.display())
+                    format!("Logged in (saved to {})", path.display())
                 }
             };
         }
@@ -392,25 +391,14 @@ async fn process_action(app: &mut App_, action: Action) {
             app.account = Some(account);
         }
         Action::Logout => {
-            // Secret Service can block on an unlock prompt; keep the UI responsive.
-            app.status_message = "Logging out...".to_string();
-            let tx = app.action_tx.clone();
-            tokio::spawn(async move {
-                let result = tokio::task::spawn_blocking(ipatool_core::credential::delete_account)
-                    .await
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| r.map_err(|e| e.to_string()));
-                tx.send(Action::LogoutComplete(result)).ok();
-            });
-        }
-        Action::LogoutComplete(result) => match result {
-            Ok(()) => {
+            if let Err(e) = ipatool_core::credential::delete_account() {
+                app.status_message = format!("Logout failed: {e}");
+            } else {
                 app.account = None;
                 app.login_auth_code = tui_input::Input::default();
                 app.status_message = "Logged out".to_string();
             }
-            Err(e) => app.status_message = format!("Logout failed: {e}"),
-        },
+        }
         Action::Purchase(app_id, name) => {
             if app.account.is_none() {
                 app.status_message = "Login required to purchase".to_string();
@@ -630,20 +618,9 @@ async fn tui_reauth(
     let new_account = ipatool_core::api::reauth::reauthenticate(client, account)
         .await
         .context("re-authentication failed")?;
-    store_account_blocking(new_account.clone())
-        .await
+    ipatool_core::credential::store_account(&new_account)
         .context("failed to store refreshed credentials")?;
     Ok(new_account)
-}
-
-/// Saves credentials off the async runtime: the key derivation for the encrypted
-/// file and a Secret Service unlock prompt can both take a while.
-async fn store_account_blocking(account: ipatool_core::model::Account) -> Result<StoreLocation> {
-    Ok(
-        tokio::task::spawn_blocking(move || ipatool_core::credential::store_account(&account))
-            .await
-            .context("credential storage task failed")??,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]

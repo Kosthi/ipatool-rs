@@ -260,7 +260,6 @@ ipatool download -b com.tencent.xin --version-id 865432100
 --format <text|json>    Output format (default: text)
 --verbose               Enable debug logging
 --non-interactive       Disable interactive prompts (for scripts/CI)
---keychain-passphrase   Passphrase for the encrypted credentials file (or set IPATOOL_KEYCHAIN_PASSPHRASE)
 ```
 
 ## Migrating from `majd/ipatool`
@@ -327,8 +326,8 @@ ipatool-rs/
 <details>
 <summary><strong>Is my Apple ID password stored on disk?</strong></summary>
 <br>
-Not in plain text. After a successful login, <code>ipatool-rs</code> saves the session <code>password_token</code> issued by Apple, your account metadata, and your password in the OS keychain (macOS Keychain, Linux Secret Service / <code>libsecret</code>, or Windows Credential Manager). The password is kept there so an expired session can be renewed automatically.<br><br>
-If the keychain is unavailable or fails (for example, a headless Linux server without Secret Service, a locked keyring over SSH, or a Windows SSH session), <code>ipatool-rs</code> saves the same data to <code>~/.ipatool/credentials.json</code> (mode <code>0600</code>), encrypted with a passphrase you choose (Argon2id key derivation, XChaCha20-Poly1305 encryption). Pass the passphrase with <code>--keychain-passphrase</code> or <code>IPATOOL_KEYCHAIN_PASSPHRASE</code>; otherwise <code>ipatool-rs</code> asks for it when it needs the file. If you forget it, run <code>ipatool auth login</code> again with a new one. Set <code>IPATOOL_CREDENTIAL_STORE=keyring</code> to never use the file, or <code>IPATOOL_CREDENTIAL_STORE=file</code> to always use it.
+Only when the OS keychain is unavailable. After a successful login, <code>ipatool-rs</code> saves the session <code>password_token</code> issued by Apple, your account metadata, and your password in the OS keychain (macOS Keychain, Linux Secret Service / <code>libsecret</code>, or Windows Credential Manager). The password is kept so an expired session can be renewed automatically, which unattended downloads rely on.<br><br>
+If the keychain is unavailable or fails (for example, a headless Linux server without Secret Service, a locked keyring over SSH, or a Windows SSH session), <code>ipatool-rs</code> saves the same data, password included, in plain text to <code>~/.ipatool/credentials.json</code>, created with mode <code>0600</code> so only your user can read it; <code>ipatool auth login</code> tells you when this happens. Set <code>IPATOOL_CREDENTIAL_STORE=file</code> to always use the file. <code>ipatool auth revoke</code> deletes it.
 </details>
 
 <details>

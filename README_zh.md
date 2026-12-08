@@ -260,7 +260,6 @@ ipatool download -b com.tencent.xin --version-id 865432100
 --format <text|json>    输出格式（默认：text）
 --verbose               开启调试日志
 --non-interactive       禁用交互式输入提示（适用于脚本 / CI）
---keychain-passphrase   加密凭证文件的口令（也可设置 IPATOOL_KEYCHAIN_PASSPHRASE）
 ```
 
 ## 从 `majd/ipatool` 迁移
@@ -327,8 +326,8 @@ ipatool-rs/
 <details>
 <summary><strong>我的 Apple ID 密码会被明文保存在硬盘上吗？</strong></summary>
 <br>
-不会以明文保存。登录成功后，<code>ipatool-rs</code> 会把 Apple 签发的会话令牌（<code>password_token</code>）、账号信息和你的密码存入操作系统钥匙串（macOS 钥匙串、Linux Secret Service / <code>libsecret</code> 或 Windows 凭据管理器）。保存密码是为了在会话过期时自动重新登录。<br><br>
-如果钥匙串不可用或操作失败（例如没有 Secret Service 的无图形界面 Linux 服务器、通过 SSH 访问已锁定的钥匙环，或 Windows 的 SSH 会话），<code>ipatool-rs</code> 会把同样的数据存到 <code>~/.ipatool/credentials.json</code>（权限 <code>0600</code>），并用你设定的口令加密（Argon2id 派生密钥，XChaCha20-Poly1305 加密）。口令可通过 <code>--keychain-passphrase</code> 或 <code>IPATOOL_KEYCHAIN_PASSPHRASE</code> 传入；否则 <code>ipatool-rs</code> 会在需要读写该文件时提示输入。忘记口令时，重新执行 <code>ipatool auth login</code> 并设定新口令即可。设置 <code>IPATOOL_CREDENTIAL_STORE=keyring</code> 可禁止使用该文件，设置 <code>IPATOOL_CREDENTIAL_STORE=file</code> 则始终使用该文件。
+仅在系统钥匙串不可用时才会。登录成功后，<code>ipatool-rs</code> 会把 Apple 签发的会话令牌（<code>password_token</code>）、账号信息和你的密码存入操作系统钥匙串（macOS 钥匙串、Linux Secret Service / <code>libsecret</code> 或 Windows 凭据管理器）。保存密码是为了在会话过期时自动重新登录，无人值守下载依赖这一点。<br><br>
+如果钥匙串不可用或操作失败（例如没有 Secret Service 的无图形界面 Linux 服务器、通过 SSH 访问已锁定的钥匙环，或 Windows 的 SSH 会话），<code>ipatool-rs</code> 会把同样的数据（包括密码）以明文存到 <code>~/.ipatool/credentials.json</code>，文件权限为 <code>0600</code>，只有你的用户可以读取；发生这种情况时 <code>ipatool auth login</code> 会提示。设置 <code>IPATOOL_CREDENTIAL_STORE=file</code> 可始终使用该文件，<code>ipatool auth revoke</code> 会删除它。
 </details>
 
 <details>
