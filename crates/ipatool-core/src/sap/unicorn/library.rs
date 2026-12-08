@@ -2,6 +2,7 @@
 
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use libloading::Library;
 
@@ -221,8 +222,16 @@ fn extract_tar_zstd(archive: &[u8], member: &str) -> Extracted {
     None
 }
 
+fn unique_temp_path(path: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".{}.{seq}.partial", std::process::id()));
+    PathBuf::from(name)
+}
+
 fn write(path: &Path, data: &[u8]) -> Result<(), ClientError> {
-    let temporary = crate::fs_util::unique_temp_path(path);
+    let temporary = unique_temp_path(path);
 
     if let Err(e) = std::fs::write(&temporary, data) {
         let _ = std::fs::remove_file(&temporary);

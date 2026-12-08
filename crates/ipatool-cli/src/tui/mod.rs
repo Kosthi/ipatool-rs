@@ -47,16 +47,8 @@ pub async fn run() -> Result<()> {
         .context("failed to create client")?;
 
     let (action_tx, action_rx) = mpsc::unbounded_channel::<Action>();
-    // Reading Secret Service can wait up to a minute for a keyring unlock prompt;
-    // say so before the screen goes blank.
-    #[cfg(target_os = "linux")]
-    eprintln!("Loading saved credentials...");
     let mut app = App_::new(client, action_tx.clone());
-    // Ask for the credentials-file passphrase while the terminal is still free;
-    // without one, saving fails with an error shown inside the TUI.
-    if let Err(err) = ipatool_core::credential::unlock_file_store() {
-        tracing::debug!("credentials file stays locked: {err}");
-    }
+    // The TUI is about to take over the terminal, where a prompt cannot be shown.
     crate::passphrase::disable_prompts();
 
     enable_raw_mode()?;

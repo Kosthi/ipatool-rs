@@ -16,6 +16,7 @@ pub mod xar;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bzip2::{Decompress, Status};
 use futures_util::StreamExt;
@@ -342,13 +343,21 @@ fn read_cache(directory: &Path) -> Result<Bundle, ClientError> {
     Ok(bundle)
 }
 
+fn unique_temp_path(path: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".{}.{seq}.partial", std::process::id()));
+    PathBuf::from(name)
+}
+
 fn write_cache(directory: &Path, bundle: &Bundle) -> Result<(), ClientError> {
     std::fs::create_dir_all(directory)
         .map_err(|e| ClientError::Sap(format!("create SAP asset cache: {e}")))?;
 
     for (name, data) in files(bundle) {
         let path = cache_path(directory, name);
-        let temporary = crate::fs_util::unique_temp_path(&path);
+        let temporary = unique_temp_path(&path);
 
         if let Err(e) = std::fs::write(&temporary, data) {
             let _ = std::fs::remove_file(&temporary);

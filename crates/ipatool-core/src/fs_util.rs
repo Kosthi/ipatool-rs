@@ -1,6 +1,5 @@
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::PathBuf;
 
 use crate::error::IpaError;
 
@@ -53,33 +52,6 @@ pub fn home_dir_from_env(
     None
 }
 
-/// Creates `dir` (and any missing parents) and enforces `0700` permissions on
-/// `dir` on Unix — even if `dir` already existed with looser permissions.
-pub fn ensure_restricted_dir(dir: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true).mode(0o700);
-        builder.create(dir)?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir_all(dir)
-    }
-}
-
-/// A sibling `.partial` path for writing a file before renaming it into place.
-pub fn unique_temp_path(path: &Path) -> PathBuf {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mut name = path.as_os_str().to_os_string();
-    name.push(format!(".{}.{seq}.partial", std::process::id()));
-    PathBuf::from(name)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,28 +102,5 @@ mod tests {
             home_dir_from_env(None, None, Some(OsString::from("C:")), None),
             None
         );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn ensure_restricted_dir_tightens_existing_permissive_directory() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = unique_temp_path(&std::env::temp_dir().join("ipatool-rs-perm-test"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(
-            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
-            0o755
-        );
-
-        ensure_restricted_dir(&dir).unwrap();
-        assert_eq!(
-            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -242,13 +242,7 @@ async fn main() -> Result<()> {
 
 pub(crate) fn data_dir() -> Result<PathBuf> {
     let dir = ipatool_core::fs_util::data_dir().context("failed to resolve data directory")?;
-    // Best effort: cookies and caches still work where permissions cannot be
-    // tightened (root-owned directory, CIFS/vfat mounts); writing credentials.json
-    // enforces 0700/0600 on its own.
-    if let Err(err) = ipatool_core::fs_util::ensure_restricted_dir(&dir) {
-        tracing::warn!("could not restrict permissions on {}: {err}", dir.display());
-        std::fs::create_dir_all(&dir).ok();
-    }
+    std::fs::create_dir_all(&dir).ok();
     Ok(dir)
 }
 

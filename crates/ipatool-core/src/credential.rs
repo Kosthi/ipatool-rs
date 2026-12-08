@@ -12,7 +12,6 @@ use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use base64::Engine;
@@ -22,7 +21,7 @@ use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 use serde::{Deserialize, Serialize};
 
 use crate::error::IpaError;
-use crate::fs_util::{data_dir, ensure_restricted_dir, unique_temp_path};
+use crate::fs_util::data_dir;
 use crate::model::account::Account;
 
 const SERVICE_NAME: &str = "ipatool-rs";
@@ -45,8 +44,6 @@ type PassphraseProvider = Box<dyn Fn() -> Result<String, IpaError> + Send + Sync
 
 static PASSPHRASE_PROVIDER: Mutex<Option<PassphraseProvider>> = Mutex::new(None);
 static PASSPHRASE: Mutex<Option<String>> = Mutex::new(None);
-/// Set once a native store operation in this process has failed.
-static NATIVE_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// Where [`store_account`] saved the credentials.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,24 +88,17 @@ trait NativeStore {
 
 struct PlatformStore;
 
-fn note_failure<T>(result: Result<T, String>) -> Result<T, String> {
-    if result.is_err() {
-        NATIVE_FAILED.store(true, Ordering::Relaxed);
-    }
-    result
-}
-
 impl NativeStore for PlatformStore {
     fn store(&self, secret: &str) -> Result<(), String> {
-        note_failure(native::store(secret))
+        native::store(secret)
     }
 
     fn load(&self) -> Result<Option<String>, String> {
-        note_failure(native::load())
+        native::load()
     }
 
     fn delete(&self) -> Result<(), String> {
-        note_failure(native::delete())
+        native::delete()
     }
 }
 
@@ -123,21 +113,6 @@ pub fn set_passphrase_provider(
     provider: impl Fn() -> Result<String, IpaError> + Send + Sync + 'static,
 ) {
     *lock(&PASSPHRASE_PROVIDER) = Some(Box::new(provider));
-}
-
-/// Gets the passphrase now if credentials go to the encrypted file: always in
-/// `file` mode, and in `auto` mode once the native store has failed in this
-/// process. Lets an interactive caller prompt before it takes over the terminal.
-pub fn unlock_file_store() -> Result<(), IpaError> {
-    let needed = match StoreMode::from_env()? {
-        StoreMode::File => true,
-        StoreMode::Auto => NATIVE_FAILED.load(Ordering::Relaxed),
-        StoreMode::Keyring => false,
-    };
-    if needed {
-        file_passphrase()?;
-    }
-    Ok(())
 }
 
 fn file_passphrase() -> Result<String, IpaError> {
@@ -161,20 +136,17 @@ fn file_passphrase() -> Result<String, IpaError> {
     Ok(passphrase)
 }
 
-/// Checks `IPATOOL_CREDENTIAL_STORE` (and, in `file` mode, that the home directory
-/// resolves) before interactive flows such as a two-factor login.
+/// Checks `IPATOOL_CREDENTIAL_STORE` before interactive flows such as a
+/// two-factor login.
 pub fn validate_store_config() -> Result<(), IpaError> {
-    if StoreMode::from_env()? == StoreMode::File {
-        default_credentials_file()?;
-    }
-    Ok(())
+    StoreMode::from_env().map(|_| ())
 }
 
 pub fn store_account(account: &Account) -> Result<StoreLocation, IpaError> {
     store_account_with(
         &PlatformStore,
         StoreMode::from_env()?,
-        default_credentials_file(),
+        &default_credentials_file()?,
         account,
     )
 }
@@ -183,7 +155,7 @@ pub fn load_account() -> Result<Option<Account>, IpaError> {
     load_account_with(
         &PlatformStore,
         StoreMode::from_env()?,
-        default_credentials_file(),
+        &default_credentials_file()?,
     )
 }
 
@@ -191,14 +163,14 @@ pub fn delete_account() -> Result<(), IpaError> {
     delete_account_with(
         &PlatformStore,
         StoreMode::from_env()?,
-        default_credentials_file(),
+        &default_credentials_file()?,
     )
 }
 
 fn store_account_with(
     native: &dyn NativeStore,
     mode: StoreMode,
-    file: Result<PathBuf, IpaError>,
+    file: &Path,
     account: &Account,
 ) -> Result<StoreLocation, IpaError> {
     let native_err = match mode {
@@ -208,8 +180,7 @@ fn store_account_with(
                 // A file left by an earlier fallback would otherwise come back
                 // whenever the native store fails.
                 if mode == StoreMode::Auto
-                    && let Ok(path) = &file
-                    && let Err(err) = remove_file(path)
+                    && let Err(err) = remove_file(file)
                 {
                     tracing::warn!("{err}");
                 }
@@ -225,12 +196,10 @@ fn store_account_with(
         },
     };
 
-    let saved = file.and_then(|path| {
-        write_file(&path, &seal(account, &file_passphrase()?)?)?;
-        Ok(path)
-    });
+    let saved =
+        file_passphrase().and_then(|passphrase| write_file(file, &seal(account, &passphrase)?));
     match (saved, native_err) {
-        (Ok(path), _) => Ok(StoreLocation::File(path)),
+        (Ok(()), _) => Ok(StoreLocation::File(file.to_path_buf())),
         (Err(err), None) => Err(err),
         (Err(err), Some(native_err)) => Err(IpaError::Credential(format!(
             "native credential store failed ({native_err}), and so did the credentials file ({err})"
@@ -241,7 +210,7 @@ fn store_account_with(
 fn load_account_with(
     native: &dyn NativeStore,
     mode: StoreMode,
-    file: Result<PathBuf, IpaError>,
+    file: &Path,
 ) -> Result<Option<Account>, IpaError> {
     if mode != StoreMode::File {
         match native.load() {
@@ -252,7 +221,7 @@ fn load_account_with(
             Err(err) => tracing::debug!("native credential store failed ({err})"),
         }
     }
-    match read_file(&file?)? {
+    match read_file(file)? {
         Some(raw) => open(&raw, &file_passphrase()?).map(Some),
         None => Ok(None),
     }
@@ -261,7 +230,7 @@ fn load_account_with(
 fn delete_account_with(
     native: &dyn NativeStore,
     mode: StoreMode,
-    file: Result<PathBuf, IpaError>,
+    file: &Path,
 ) -> Result<(), IpaError> {
     if mode != StoreMode::File
         && let Err(err) = native.delete()
@@ -272,7 +241,7 @@ fn delete_account_with(
         tracing::warn!("native credential store failed ({err})");
     }
     if mode != StoreMode::Keyring {
-        remove_file(&file?)?;
+        remove_file(file)?;
     }
     Ok(())
 }
@@ -291,33 +260,24 @@ fn default_credentials_file() -> Result<PathBuf, IpaError> {
     Ok(data_dir()?.join(CREDENTIALS_FILE_NAME))
 }
 
-/// Writes through a temporary file, so a crash never leaves a truncated file,
-/// with `0600` permissions on Unix.
+/// Writes the file, created with `0600` permissions on Unix.
 fn write_file(path: &Path, contents: &str) -> Result<(), IpaError> {
-    let fail = |e: std::io::Error| {
+    let write = || -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options.open(path)?.write_all(contents.as_bytes())
+    };
+    write().map_err(|e| {
         IpaError::Credential(format!(
             "failed to write credentials file {}: {e}",
             path.display()
         ))
-    };
-    if let Some(parent) = path.parent() {
-        ensure_restricted_dir(parent).map_err(fail)?;
-    }
-    let temp = unique_temp_path(path);
-    let result = (|| -> std::io::Result<()> {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.open(&temp)?;
-        file.write_all(contents.as_bytes())?;
-        file.sync_all()?;
-        std::fs::rename(&temp, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    result.map_err(fail)
+    })
 }
 
 fn read_file(path: &Path) -> Result<Option<String>, IpaError> {
@@ -576,7 +536,7 @@ mod native {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
 
@@ -700,26 +660,15 @@ mod tests {
         let path = dir.cred_file();
         let native = MockNative::default();
 
-        store_account_with(
-            &native,
-            StoreMode::File,
-            Ok(path.clone()),
-            &sample_account("Old"),
-        )
-        .unwrap();
+        store_account_with(&native, StoreMode::File, &path, &sample_account("Old")).unwrap();
         assert!(path.exists());
 
-        let location = store_account_with(
-            &native,
-            StoreMode::Auto,
-            Ok(path.clone()),
-            &sample_account("New"),
-        )
-        .unwrap();
+        let location =
+            store_account_with(&native, StoreMode::Auto, &path, &sample_account("New")).unwrap();
         assert_eq!(location, StoreLocation::Native);
         assert!(!path.exists());
         assert_eq!(
-            name_of(load_account_with(&native, StoreMode::Auto, Ok(path)).unwrap()),
+            name_of(load_account_with(&native, StoreMode::Auto, &path).unwrap()),
             Some("New".to_string())
         );
     }
@@ -736,7 +685,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            name_of(load_account_with(&native, StoreMode::Auto, Ok(path)).unwrap()),
+            name_of(load_account_with(&native, StoreMode::Auto, &path).unwrap()),
             Some("Native".to_string())
         );
     }
@@ -748,8 +697,7 @@ mod tests {
         let native = MockNative::failing();
         let account = sample_account("Fallback");
 
-        let location =
-            store_account_with(&native, StoreMode::Auto, Ok(path.clone()), &account).unwrap();
+        let location = store_account_with(&native, StoreMode::Auto, &path, &account).unwrap();
         assert_eq!(location, StoreLocation::File(path.clone()));
 
         let raw = std::fs::read_to_string(&path).unwrap();
@@ -770,14 +718,14 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
 
-        let loaded = load_account_with(&native, StoreMode::Auto, Ok(path.clone()))
+        let loaded = load_account_with(&native, StoreMode::Auto, &path)
             .unwrap()
             .unwrap();
         assert_eq!(to_json(&loaded).unwrap(), to_json(&account).unwrap());
-        delete_account_with(&native, StoreMode::Auto, Ok(path.clone())).unwrap();
+        delete_account_with(&native, StoreMode::Auto, &path).unwrap();
         assert!(!path.exists());
         assert!(
-            load_account_with(&native, StoreMode::Auto, Ok(path))
+            load_account_with(&native, StoreMode::Auto, &path)
                 .unwrap()
                 .is_none()
         );
@@ -789,17 +737,12 @@ mod tests {
         let path = dir.cred_file();
         let native = MockNative::failing();
 
-        let err = store_account_with(
-            &native,
-            StoreMode::Keyring,
-            Ok(path.clone()),
-            &sample_account("A"),
-        )
-        .unwrap_err();
+        let err = store_account_with(&native, StoreMode::Keyring, &path, &sample_account("A"))
+            .unwrap_err();
         assert!(err.to_string().contains("keyring is locked"));
         assert!(!path.exists());
-        assert!(load_account_with(&native, StoreMode::Keyring, Ok(path.clone())).is_err());
-        assert!(delete_account_with(&native, StoreMode::Keyring, Ok(path)).is_err());
+        assert!(load_account_with(&native, StoreMode::Keyring, &path).is_err());
+        assert!(delete_account_with(&native, StoreMode::Keyring, &path).is_err());
     }
 
     #[test]
@@ -809,19 +752,14 @@ mod tests {
         let native = MockNative::holding(&sample_account("Native"));
         let before = native.value();
 
-        let location = store_account_with(
-            &native,
-            StoreMode::File,
-            Ok(path.clone()),
-            &sample_account("File"),
-        )
-        .unwrap();
+        let location =
+            store_account_with(&native, StoreMode::File, &path, &sample_account("File")).unwrap();
         assert_eq!(location, StoreLocation::File(path.clone()));
         assert_eq!(
-            name_of(load_account_with(&native, StoreMode::File, Ok(path.clone())).unwrap()),
+            name_of(load_account_with(&native, StoreMode::File, &path).unwrap()),
             Some("File".to_string())
         );
-        delete_account_with(&native, StoreMode::File, Ok(path.clone())).unwrap();
+        delete_account_with(&native, StoreMode::File, &path).unwrap();
         assert!(!path.exists());
         assert_eq!(native.value(), before);
     }
