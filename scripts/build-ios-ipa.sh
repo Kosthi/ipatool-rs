@@ -94,5 +94,10 @@ cp -R "$APP_PATH" "$STAGE_DIR/Payload/IpatoolIOS.app"
 )
 
 file "$APP_PATH/IpatoolIOS"
+otool -L "$APP_PATH/IpatoolIOS"
+if otool -L "$APP_PATH/IpatoolIOS" | grep -E "libipatool_ffi|libunicorn"; then
+    echo "error: IpatoolIOS unexpectedly linked a dynamic Rust/Unicorn library instead of static archives!" >&2
+    exit 1
+fi
 ls -lh "$OUT_IPA"
 echo "==> Successfully packaged unsigned iOS archive: $OUT_IPA"

@@ -62,8 +62,8 @@ targets:
           - "$(PROJECT_DIR)/../target/unicorn-tci-ios"
         OTHER_LDFLAGS:
           - "$(inherited)"
-          - "-lipatool_ffi"
-          - "-lunicorn"
+          - "$(PROJECT_DIR)/../target/aarch64-apple-ios/release/libipatool_ffi.a"
+          - "$(PROJECT_DIR)/../target/unicorn-tci-ios/libunicorn.a"
           - "-lm"
           - "-lpthread"
           - "-lresolv"
