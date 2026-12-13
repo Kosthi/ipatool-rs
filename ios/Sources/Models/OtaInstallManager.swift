@@ -1,0 +1,278 @@
+import Foundation
+import SwiftUI
+import UIKit
+
+private final class OtaEventBridge: FfiOtaEventCallback {
+    private let handler: @Sendable (FfiOtaEvent) -> Void
+
+    init(handler: @escaping @Sendable (FfiOtaEvent) -> Void) {
+        self.handler = handler
+    }
+
+    func onEvent(event: FfiOtaEvent) {
+        handler(event)
+    }
+}
+
+enum OtaInstallPhase: Equatable {
+    case idle
+    case startingServer
+    case awaitingCaTrust
+    case promptingSystemInstall
+    case transferring(sent: UInt64, total: UInt64, speed: UInt64)
+    case completed
+    case failed(String)
+}
+
+@MainActor
+final class OtaInstallManager: ObservableObject {
+    @Published var isTrollStoreAvailable: Bool = false
+    @Published var activeSession: FfiOtaSessionInfo?
+    @Published var phase: OtaInstallPhase = .idle
+    @Published var showCaGuideSheet: Bool = false
+    @Published var isCheckingTrust: Bool = false
+
+    private var serverHandle: FfiOtaServerHandle?
+    private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
+    private var autoShutdownTask: Task<Void, Never>?
+    private var pendingModeIsTrollStore: Bool = false
+
+    init() {
+        refreshCapabilities()
+    }
+
+    func refreshCapabilities() {
+        if let url = URL(string: "apple-magnifier://") {
+            isTrollStoreAvailable = UIApplication.shared.canOpenURL(url)
+        } else {
+            isTrollStoreAvailable = false
+        }
+    }
+
+    /// Starts a 127.0.0.1 (`localhost`) loopback OTA session, checks whether iOS trusts our
+    /// persistent local Root CA via `URLSession` against `ping_url`, guides the user through
+    /// one-time CA trust if untrusted, and launches `itms-services://` with background keep-alive.
+    func startLoopbackOtaInstall(ipa: FfiDownloadedIpa, core: IpatoolCore?) {
+        guard let core else {
+            phase = .failed("核心服务未初始化")
+            return
+        }
+        pendingModeIsTrollStore = false
+        Task {
+            await prepareSession(ipaPath: ipa.filePath, core: core)
+            guard let info = activeSession else { return }
+
+            let trusted = await checkHttpsCaTrusted(pingUrl: info.pingUrl)
+            if trusted {
+                showCaGuideSheet = false
+                triggerItmsInstall(info: info)
+            } else {
+                phase = .awaitingCaTrust
+                showCaGuideSheet = true
+            }
+        }
+    }
+
+    /// Pre-starts a local loopback OTA server solely to install/verify the Root CA from Account tab.
+    func openCaSetupForDownload(_ ipa: FfiDownloadedIpa, core: IpatoolCore?) {
+        startLoopbackOtaInstall(ipa: ipa, core: core)
+    }
+
+    /// One-tap zero-CA direct installation via TrollStore (`apple-magnifier://install?url=http://127.0.0.1...`).
+    func installViaTrollStore(ipa: FfiDownloadedIpa, core: IpatoolCore?) {
+        guard let core else {
+            phase = .failed("核心服务未初始化")
+            return
+        }
+        pendingModeIsTrollStore = true
+        Task {
+            await prepareSession(ipaPath: ipa.filePath, core: core)
+            guard let info = activeSession else { return }
+
+            var allowed = CharacterSet.alphanumerics
+            allowed.insert(charactersIn: "-._~")
+            guard let encodedHttpUrl = info.httpIpaUrl.addingPercentEncoding(withAllowedCharacters: allowed),
+                  let magnifierUrl = URL(string: "apple-magnifier://install?url=\(encodedHttpUrl)")
+            else {
+                phase = .failed("构造 TrollStore URL 失败")
+                return
+            }
+
+            phase = .promptingSystemInstall
+            UIApplication.shared.open(magnifierUrl)
+        }
+    }
+
+    /// Opens `http://localhost:{port}/{token}/ca.cer` in Safari to trigger iOS Profile Download.
+    func downloadCaProfileInSafari() {
+        guard let raw = activeSession?.caUrl, let url = URL(string: raw) else { return }
+        beginKeepAliveBackgroundTask()
+        UIApplication.shared.open(url)
+    }
+
+    /// Re-verifies `ping_url` when user taps "Verify & Install" or returns from iOS Settings.
+    func verifyCaTrustAndProceed() async {
+        guard let info = activeSession, !isCheckingTrust else { return }
+        isCheckingTrust = true
+        let trusted = await checkHttpsCaTrusted(pingUrl: info.pingUrl)
+        isCheckingTrust = false
+
+        if trusted {
+            showCaGuideSheet = false
+            triggerItmsInstall(info: info)
+        }
+    }
+
+    /// Automatically re-checks CA trust when returning to foreground while the CA guide is open.
+    func handleAppDidBecomeActive() async {
+        if showCaGuideSheet || phase == .awaitingCaTrust {
+            await verifyCaTrustAndProceed()
+        }
+    }
+
+    func retriggerSystemPrompt() {
+        guard let info = activeSession else { return }
+        if pendingModeIsTrollStore {
+            var allowed = CharacterSet.alphanumerics
+            allowed.insert(charactersIn: "-._~")
+            if let encoded = info.httpIpaUrl.addingPercentEncoding(withAllowedCharacters: allowed),
+               let url = URL(string: "apple-magnifier://install?url=\(encoded)")
+            {
+                UIApplication.shared.open(url)
+            }
+        } else {
+            triggerItmsInstall(info: info)
+        }
+    }
+
+    func stopSession() {
+        autoShutdownTask?.cancel()
+        autoShutdownTask = nil
+        showCaGuideSheet = false
+        let handle = serverHandle
+        serverHandle = nil
+        activeSession = nil
+        phase = .idle
+        endKeepAliveBackgroundTask()
+
+        if let handle {
+            Task {
+                await handle.shutdown()
+            }
+        }
+    }
+
+    // MARK: - Private Helpers
+
+    private func prepareSession(ipaPath: String, core: IpatoolCore) async {
+        autoShutdownTask?.cancel()
+        autoShutdownTask = nil
+        if let prev = serverHandle {
+            serverHandle = nil
+            await prev.shutdown()
+        }
+
+        phase = .startingServer
+        beginKeepAliveBackgroundTask()
+
+        let bridge = OtaEventBridge { [weak self] event in
+            Task { @MainActor [weak self] in
+                self?.handleOtaEvent(event)
+            }
+        }
+
+        do {
+            let handle = try await core.startLocalOta(ipaPath: ipaPath, port: nil, listener: bridge)
+            self.serverHandle = handle
+            self.activeSession = handle.info()
+        } catch {
+            self.activeSession = nil
+            self.phase = .failed(Formatters.friendlyError(error))
+            endKeepAliveBackgroundTask()
+        }
+    }
+
+    private func triggerItmsInstall(info: FfiOtaSessionInfo) {
+        guard let itmsUrl = URL(string: info.itmsUrl) else {
+            phase = .failed("无效的 itms-services 地址")
+            return
+        }
+        beginKeepAliveBackgroundTask()
+        phase = .promptingSystemInstall
+        UIApplication.shared.open(itmsUrl)
+    }
+
+    /// Probes `https://localhost:{port}/{token}/ping` using an ephemeral `URLSession` backed by
+    /// iOS's system `SecTrust` store — matching `installd`'s exact Root CA trust check.
+    private func checkHttpsCaTrusted(pingUrl: String) async -> Bool {
+        guard let url = URL(string: pingUrl) else { return false }
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 4
+        config.timeoutIntervalForResource = 4
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        do {
+            let (data, response) = try await session.data(from: url)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+                return false
+            }
+            let body = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return body == "ok"
+        } catch {
+            return false
+        }
+    }
+
+    private func handleOtaEvent(_ event: FfiOtaEvent) {
+        switch event {
+        case .landingVisited, .caDownloaded:
+            break
+        case .httpsVerified:
+            if showCaGuideSheet {
+                showCaGuideSheet = false
+            }
+        case .manifestRequested:
+            phase = .promptingSystemInstall
+        case let .transferStarted(totalBytes):
+            phase = .transferring(sent: 0, total: totalBytes, speed: 0)
+        case let .transferProgress(sentBytes, totalBytes, bytesPerSec):
+            phase = .transferring(sent: sentBytes, total: totalBytes, speed: bytesPerSec)
+        case .transferComplete:
+            phase = .completed
+            scheduleGracefulPostInstallShutdown()
+        }
+    }
+
+    private func scheduleGracefulPostInstallShutdown() {
+        autoShutdownTask?.cancel()
+        autoShutdownTask = Task { @MainActor [weak self] in
+            // Allow 6 seconds for `installd` to finish any trailing TLS close/range checks.
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            let handle = self.serverHandle
+            self.serverHandle = nil
+            self.activeSession = nil
+            self.endKeepAliveBackgroundTask()
+            if let handle {
+                await handle.shutdown()
+            }
+        }
+    }
+
+    private func beginKeepAliveBackgroundTask() {
+        guard backgroundTaskId == .invalid else { return }
+        backgroundTaskId = UIApplication.shared.beginBackgroundTask(withName: "ipatool-local-ota-install") { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.stopSession()
+            }
+        }
+    }
+
+    private func endKeepAliveBackgroundTask() {
+        guard backgroundTaskId != .invalid else { return }
+        let id = backgroundTaskId
+        backgroundTaskId = .invalid
+        UIApplication.shared.endBackgroundTask(id)
+    }
+}

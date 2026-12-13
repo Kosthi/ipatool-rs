@@ -1,0 +1,76 @@
+name: iOS Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/ipatool-core/**"
+      - "crates/ipatool-ffi/**"
+      - "patches/**"
+      - "scripts/**"
+      - "ios/**"
+      - ".github/workflows/ios.yml"
+  pull_request:
+    branches: [master]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/ipatool-core/**"
+      - "crates/ipatool-ffi/**"
+      - "patches/**"
+      - "scripts/**"
+      - "ios/**"
+      - ".github/workflows/ios.yml"
+
+env:
+  CARGO_TERM_COLOR: always
+  IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+
+jobs:
+  build-ios:
+    name: Build Unsigned iOS IPA (arm64 / Unicorn-TCI)
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (aarch64-apple-ios)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Cache Unicorn-TCI iOS static archive
+        id: unicorn-cache
+        uses: actions/cache@v4
+        with:
+          path: target/unicorn-tci-ios
+          key: unicorn-tci-ios-2.1.4-${{ hashFiles('patches/unicorn-2.1.4-tci.patch', 'scripts/build-unicorn-tci-ios.sh') }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ios-aarch64
+
+      - name: Install CMake and XcodeGen
+        run: |
+          brew list cmake >/dev/null 2>&1 || brew install cmake
+          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+
+      - name: Build Unicorn-TCI, ipatool-ffi, Swift bindings, and unsigned IPA
+        run: ./scripts/build-ios-ipa.sh
+
+      - name: Verify packaged IPA structure
+        run: |
+          unzip -l build/ipatool-ios.ipa | grep "Payload/IpatoolIOS.app/IpatoolIOS"
+          shasum -a 256 build/ipatool-ios.ipa
+
+      - name: Upload unsigned ipatool-ios.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipatool-ios.ipa
+          path: build/ipatool-ios.ipa
+          if-no-files-found: error
