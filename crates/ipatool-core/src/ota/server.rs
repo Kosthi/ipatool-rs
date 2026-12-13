@@ -1,6 +1,6 @@
 use std::convert::Infallible;
 use std::io::SeekFrom;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -10,7 +10,7 @@ use futures_util::stream;
 use http::header::{
     ACCEPT_LANGUAGE, ACCEPT_RANGES, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
     CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HOST, RANGE,
-    USER_AGENT, VARY,
+    VARY,
 };
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::combinators::BoxBody;
@@ -18,6 +18,7 @@ use http_body_util::{BodyExt, Empty, Full, StreamBody};
 use hyper::body::{Frame as BodyFrame, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
+use hyper_util::server::graceful::{GracefulShutdown, Watcher};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -33,12 +34,12 @@ use super::manifest::{build_itms_services_url, build_manifest_plist};
 
 const DEFAULT_PREFERRED_PORT: u16 = 8443;
 const STREAM_CHUNK_SIZE: usize = 64 * 1024;
+/// How long `OtaServer::shutdown` lets open connections finish before dropping them.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OtaEvent {
-    LandingVisited {
-        user_agent: Option<String>,
-    },
+    LandingVisited,
     CaDownloaded,
     HttpsVerified,
     ManifestRequested,
@@ -84,7 +85,6 @@ pub struct LanCandidate {
 
 #[derive(Debug, Clone)]
 pub struct OtaSessionInfo {
-    pub ipa_path: PathBuf,
     pub metadata: IpaMetadata,
     pub host: String,
     pub interface: Option<String>,
@@ -97,7 +97,6 @@ pub struct OtaSessionInfo {
     pub ipa_url: String,
     pub itms_url: String,
     pub ca_fingerprint: String,
-    pub ca_cert_path: Option<PathBuf>,
 }
 
 impl OtaSessionInfo {
@@ -110,7 +109,8 @@ impl OtaSessionInfo {
 #[derive(Debug)]
 pub struct OtaServer {
     info: OtaSessionInfo,
-    cancel_token: CancellationToken,
+    stop: CancellationToken,
+    stopped: CancellationToken,
 }
 
 impl OtaServer {
@@ -146,7 +146,13 @@ impl OtaServer {
         let tls_config = ca.build_tls_server_config_for_hosts(&san_hosts)?;
         let tls_acceptor = TlsAcceptor::from(tls_config);
 
-        let listener = bind_listener(config.bind_ip, config.port).await?;
+        // An IPv6 literal host is unreachable through the default 0.0.0.0 listener.
+        let bind_ip = if host.contains(':') {
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+        } else {
+            config.bind_ip
+        };
+        let listener = bind_listener(bind_ip, config.port).await?;
         let local_port = listener.local_addr()?.port();
 
         let token = generate_session_token()?;
@@ -162,10 +168,8 @@ impl OtaServer {
         let ca_fingerprint = ca.fingerprint_sha256().to_string();
 
         let (event_tx, event_rx) = mpsc::unbounded_channel();
-        let cancel_token = CancellationToken::new();
 
         let info = OtaSessionInfo {
-            ipa_path: config.ipa_path.clone(),
             metadata: metadata.clone(),
             host,
             interface,
@@ -178,7 +182,6 @@ impl OtaServer {
             ipa_url,
             itms_url,
             ca_fingerprint: ca_fingerprint.clone(),
-            ca_cert_path: ca.cert_path().map(PathBuf::from),
         };
 
         let shared = Arc::new(ServerState {
@@ -194,26 +197,50 @@ impl OtaServer {
             tracker: Mutex::new(TransferTracker::default()),
         });
 
-        let loop_cancel = cancel_token.clone();
-        tokio::spawn(async move {
-            run_accept_loop(listener, tls_acceptor, shared, loop_cancel).await;
-        });
+        let stop = CancellationToken::new();
+        let stopped = CancellationToken::new();
+        tokio::spawn(run_accept_loop(
+            listener,
+            tls_acceptor,
+            shared,
+            stop.clone(),
+            stopped.clone(),
+        ));
 
-        Ok((Self { info, cancel_token }, event_rx))
+        Ok((
+            Self {
+                info,
+                stop,
+                stopped,
+            },
+            event_rx,
+        ))
     }
 
     pub fn info(&self) -> &OtaSessionInfo {
         &self.info
     }
 
+    /// Stops accepting connections and gracefully stops the open ones in the background:
+    /// in-flight responses finish and flush, idle keep-alive connections close. Connections
+    /// still open after `SHUTDOWN_TIMEOUT` are dropped.
     pub fn shutdown(&self) {
-        self.cancel_token.cancel();
+        self.stop.cancel();
+    }
+
+    /// Resolves once the server has fully stopped after `shutdown()`.
+    pub async fn stopped(&self) {
+        self.stopped.cancelled().await;
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.is_cancelled()
     }
 }
 
 impl Drop for OtaServer {
     fn drop(&mut self) {
-        self.cancel_token.cancel();
+        self.shutdown();
     }
 }
 
@@ -255,11 +282,13 @@ async fn run_accept_loop(
     listener: TcpListener,
     tls_acceptor: TlsAcceptor,
     state: Arc<ServerState>,
-    cancel_token: CancellationToken,
+    stop: CancellationToken,
+    stopped: CancellationToken,
 ) {
+    let graceful = GracefulShutdown::new();
     loop {
         tokio::select! {
-            _ = cancel_token.cancelled() => break,
+            _ = stop.cancelled() => break,
             accepted = listener.accept() => {
                 let Ok((stream, _peer)) = accepted else {
                     continue;
@@ -267,25 +296,38 @@ async fn run_accept_loop(
                 let _ = stream.set_nodelay(true);
                 let acceptor = tls_acceptor.clone();
                 let state = Arc::clone(&state);
-                let conn_cancel = cancel_token.clone();
+                let watcher = graceful.watcher();
+                let (stop, stopped) = (stop.clone(), stopped.clone());
                 tokio::spawn(async move {
                     tokio::select! {
-                        _ = conn_cancel.cancelled() => {}
-                        _ = handle_connection(stream, acceptor, state) => {}
+                        // Cancelled once the graceful stop finishes or times out.
+                        _ = stopped.cancelled() => {}
+                        _ = handle_connection(stream, acceptor, state, watcher, stop) => {}
                     }
                 });
             }
         }
     }
+
+    drop(listener);
+    let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, graceful.shutdown()).await;
+    stopped.cancel();
 }
 
 async fn handle_connection(
     stream: TcpStream,
     tls_acceptor: TlsAcceptor,
     state: Arc<ServerState>,
+    watcher: Watcher,
+    stop: CancellationToken,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut first_byte = [0u8; 1];
-    let n = tokio::time::timeout(Duration::from_secs(10), stream.peek(&mut first_byte)).await??;
+    let peek = tokio::time::timeout(Duration::from_secs(10), stream.peek(&mut first_byte));
+    let n = tokio::select! {
+        // No request has arrived yet, so there is nothing to finish.
+        _ = stop.cancelled() => return Ok(()),
+        n = peek => n??,
+    };
     if n == 0 {
         return Ok(());
     }
@@ -297,17 +339,17 @@ async fn handle_connection(
             let st = Arc::clone(&state);
             async move { handle_http_request(req, st, true).await }
         });
-        hyper::server::conn::http1::Builder::new()
-            .serve_connection(TokioIo::new(tls_stream), service)
-            .await?;
+        let conn = hyper::server::conn::http1::Builder::new()
+            .serve_connection(TokioIo::new(tls_stream), service);
+        watcher.watch(conn).await?;
     } else {
         let service = service_fn(move |req| {
             let st = Arc::clone(&state);
             async move { handle_http_request(req, st, false).await }
         });
-        hyper::server::conn::http1::Builder::new()
-            .serve_connection(TokioIo::new(stream), service)
-            .await?;
+        let conn = hyper::server::conn::http1::Builder::new()
+            .serve_connection(TokioIo::new(stream), service);
+        watcher.watch(conn).await?;
     }
 
     Ok(())
@@ -342,20 +384,13 @@ async fn handle_http_request(
 
     match (method, subpath) {
         (Method::GET, "" | "/") => {
-            let ua = req
-                .headers()
-                .get(USER_AGENT)
-                .and_then(|v| v.to_str().ok())
-                .map(String::from);
-            let _ = state
-                .event_tx
-                .send(OtaEvent::LandingVisited { user_agent: ua });
+            let _ = state.event_tx.send(OtaEvent::LandingVisited);
 
             let accept_lang = req
                 .headers()
                 .get(ACCEPT_LANGUAGE)
                 .and_then(|v| v.to_str().ok());
-            let lang = detect_landing_lang(req.uri().query(), accept_lang);
+            let lang = detect_landing_lang(accept_lang);
             let authority = resolve_request_authority(&req, &state);
             let token = &state.token;
             let https_ping_url = format!("https://{authority}/{token}/ping");
@@ -444,15 +479,6 @@ async fn handle_http_request(
 
 async fn serve_ipa_stream(req: &Request<Incoming>, state: Arc<ServerState>) -> Response<OtaBody> {
     let total = state.file_size;
-    if total == 0 {
-        return Response::builder()
-            .status(StatusCode::OK)
-            .header(CONTENT_TYPE, "application/octet-stream")
-            .header(CONTENT_LENGTH, 0)
-            .body(empty_body())
-            .unwrap();
-    }
-
     let range_header = req.headers().get(RANGE).and_then(|v| v.to_str().ok());
     let (status, start, end, is_partial) =
         match range_header.and_then(|h| parse_byte_range(h, total)) {
@@ -679,11 +705,6 @@ struct RawIpv4Iface {
     has_broadcast: bool,
 }
 
-pub fn detect_lan_ip() -> Result<IpAddr, IpaError> {
-    let candidates = detect_lan_candidates()?;
-    Ok(candidates[0].ip)
-}
-
 pub fn detect_lan_candidates() -> Result<Vec<LanCandidate>, IpaError> {
     if let Ok(ifaces) = if_addrs::get_if_addrs() {
         let raw: Vec<RawIpv4Iface> = ifaces
@@ -705,42 +726,10 @@ pub fn detect_lan_candidates() -> Result<Vec<LanCandidate>, IpaError> {
         }
     }
 
-    // Fallback to UDP routing probe only if interface enumeration returned nothing,
-    // still filtering out proxy Fake-IP / benchmark ranges.
-    let probes = [
-        "192.168.1.1:80",
-        "192.168.0.1:80",
-        "10.0.0.1:80",
-        "172.16.0.1:80",
-        "8.8.8.8:80",
-    ];
-
-    for target in probes {
-        if let Ok(socket) = UdpSocket::bind("0.0.0.0:0")
-            && socket.connect(target).is_ok()
-            && let Ok(local_addr) = socket.local_addr()
-        {
-            let ip = local_addr.ip();
-            if is_usable_lan_ip(ip) {
-                return Ok(vec![LanCandidate {
-                    interface: "auto".into(),
-                    ip,
-                }]);
-            }
-        }
-    }
-
     Err(IpaError::Other(
-        "could not auto-detect physical LAN IP address; pass --host <YOUR_LAN_IP> explicitly"
+        "could not auto-detect a LAN IP address; run `ipatool install <IPA> --host <LAN_IP>`"
             .into(),
     ))
-}
-
-fn is_usable_lan_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => !is_excluded_ipv4(v4),
-        IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unspecified(),
-    }
 }
 
 fn is_excluded_ipv4(ip: Ipv4Addr) -> bool {
@@ -780,7 +769,6 @@ fn rank_ipv4_interfaces(ifaces: &[RawIpv4Iface]) -> Vec<LanCandidate> {
             || lower.starts_with("gif")
             || lower.starts_with("stf")
             || lower == "ap1"
-            || lower.starts_with("lo")
         {
             continue;
         }
@@ -1071,11 +1059,7 @@ mod tests {
         while let Ok(ev) = rx.try_recv() {
             events.push(ev);
         }
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(e, OtaEvent::LandingVisited { .. }))
-        );
+        assert!(events.contains(&OtaEvent::LandingVisited));
         assert!(events.contains(&OtaEvent::CaDownloaded));
         assert!(events.contains(&OtaEvent::HttpsVerified));
         assert!(events.contains(&OtaEvent::ManifestRequested));
@@ -1088,7 +1072,11 @@ mod tests {
             total: expected_ipa_bytes.len() as u64,
         }));
 
+        // Both clients still hold idle keep-alive connections; a graceful stop closes them.
         server.shutdown();
+        tokio::time::timeout(Duration::from_secs(2), server.stopped())
+            .await
+            .expect("idle keep-alive connections should not delay the stop");
         let _ = std::fs::remove_dir_all(&base_dir);
     }
 
@@ -1144,6 +1132,24 @@ mod tests {
                     ip: IpAddr::V4(Ipv4Addr::new(100, 81, 157, 17)),
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn keeps_windows_mobile_hotspot_adapter() {
+        // Windows reports FriendlyNames; Mobile Hotspot uses "Local Area Connection* N".
+        let hotspot = RawIpv4Iface {
+            name: "Local Area Connection* 10".into(),
+            ip: Ipv4Addr::new(192, 168, 137, 1),
+            netmask: Ipv4Addr::new(255, 255, 255, 0),
+            has_broadcast: true,
+        };
+        assert_eq!(
+            rank_ipv4_interfaces(&[hotspot]),
+            vec![LanCandidate {
+                interface: "Local Area Connection* 10".into(),
+                ip: IpAddr::V4(Ipv4Addr::new(192, 168, 137, 1)),
+            }]
         );
     }
 }

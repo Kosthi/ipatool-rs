@@ -1,6 +1,5 @@
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
-use std::time::Duration;
 
 use anyhow::{Context, Result};
 use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
@@ -97,7 +96,7 @@ async fn run_interactive_tui(
 
     let completed = state.completed_count;
     let app_name = state.info().metadata.display_name.clone();
-    state.server.shutdown();
+    stop_server(&state.server).await;
 
     loop_res?;
 
@@ -115,7 +114,6 @@ async fn run_tui_loop(
 ) -> Result<()> {
     let mut events = EventHandler::new();
     let mut needs_redraw = true;
-    let mut auto_exit_deadline: Option<tokio::time::Instant> = None;
 
     loop {
         if needs_redraw {
@@ -123,17 +121,7 @@ async fn run_tui_loop(
             needs_redraw = false;
         }
 
-        let exit_sleep = async {
-            match auto_exit_deadline {
-                Some(deadline) => tokio::time::sleep_until(deadline).await,
-                None => std::future::pending::<()>().await,
-            }
-        };
-
         tokio::select! {
-            _ = exit_sleep => {
-                break;
-            }
             ev = events.next() => {
                 match ev? {
                     Event::Key(key) if key.kind != KeyEventKind::Release => {
@@ -159,9 +147,8 @@ async fn run_tui_loop(
                 let is_complete = matches!(ota_ev, OtaEvent::TransferComplete { .. });
                 state.apply_event(ota_ev);
                 needs_redraw = true;
-                if once && is_complete && auto_exit_deadline.is_none() {
-                    // Allow TCP/TLS buffers to finish flushing to iOS before closing listener
-                    auto_exit_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(1200));
+                if once && is_complete {
+                    break;
                 }
             }
         }
@@ -202,9 +189,10 @@ async fn run_headless(
                 eprintln!();
                 eprint!("{}", state.qr.to_ansi_string());
                 eprintln!();
-                eprintln!("  Scan URL:  {}", info.landing_url);
-                eprintln!("  CA Cert:   {}", info.ca_cert_url);
-                eprintln!("  Manifest:  {}", info.manifest_url);
+                eprintln!("  Scan URL:    {}", info.landing_url);
+                eprintln!("  CA Cert:     {}", info.ca_cert_url);
+                eprintln!("  CA SHA-256:  {}", info.ca_fingerprint);
+                eprintln!("  Manifest:    {}", info.manifest_url);
                 eprintln!();
                 eprintln!("Scan the QR code with iPhone Camera (press Ctrl+C to stop)...");
             }
@@ -215,16 +203,13 @@ async fn run_headless(
 
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                eprintln!("Stopping OTA server...");
-                break;
-            }
+            _ = tokio::signal::ctrl_c() => break,
             maybe_ev = event_rx.recv() => {
                 let Some(ev) = maybe_ev else {
                     break;
                 };
                 match &ev {
-                    OtaEvent::LandingVisited { .. } => {
+                    OtaEvent::LandingVisited => {
                         eprintln!("[OTA] Device opened install page");
                     }
                     OtaEvent::CaDownloaded => {
@@ -251,8 +236,6 @@ async fn run_headless(
                     OtaEvent::TransferComplete { .. } => {
                         eprintln!("[OTA] IPA transfer complete! Check iPhone Home Screen.");
                         if once {
-                            state.apply_event(ev);
-                            tokio::time::sleep(Duration::from_millis(1200)).await;
                             break;
                         }
                     }
@@ -263,6 +246,19 @@ async fn run_headless(
         }
     }
 
-    state.server.shutdown();
+    stop_server(&state.server).await;
     Ok(())
+}
+
+/// Stops the OTA server and waits until the device has received what is still in flight
+/// (bounded by the server's shutdown timeout). Ctrl+C quits right away.
+pub(crate) async fn stop_server(server: &OtaServer) {
+    server.shutdown();
+    eprintln!(
+        "Stopping OTA server; waiting for the device to finish receiving data (Ctrl+C to quit now)..."
+    );
+    tokio::select! {
+        _ = server.stopped() => {}
+        _ = tokio::signal::ctrl_c() => {}
+    }
 }

@@ -352,6 +352,7 @@ mod tests {
             client: Arc::new(Mutex::new(client)),
             ota_session: None,
             next_ota_session_id: 0,
+            closing_ota: None,
             status_message: String::new(),
         };
 

@@ -23,58 +23,19 @@ impl LandingLang {
     }
 }
 
-/// Resolves the initial landing page language from an optional URL query string
-/// (`?lang=en` / `?lang=zh`) and HTTP `Accept-Language` header, defaulting to English.
-pub fn detect_landing_lang(query: Option<&str>, accept_language: Option<&str>) -> LandingLang {
-    if let Some(q) = query {
-        for pair in q.split('&') {
-            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            if k.eq_ignore_ascii_case("lang")
-                && let Some(lang) = classify_lang_tag(v.trim())
-            {
-                return lang;
-            }
-        }
-    }
-
-    if let Some(header) = accept_language {
-        let mut best: Option<(LandingLang, f32)> = None;
-        for raw_item in header.split(',') {
-            let item = raw_item.trim();
-            if item.is_empty() {
-                continue;
-            }
-            let mut parts = item.split(';');
-            let tag = parts.next().unwrap_or("").trim();
-            let Some(lang) = classify_lang_tag(tag) else {
-                continue;
-            };
-            let mut q = 1.0_f32;
-            for param in parts {
-                if let Some(val) = param.trim().strip_prefix("q=")
-                    && let Ok(parsed) = val.trim().parse::<f32>()
-                {
-                    q = parsed;
-                }
-            }
-            if q <= 0.0 {
-                continue;
-            }
-            if best.is_none_or(|(_, best_q)| q > best_q) {
-                best = Some((lang, q));
-            }
-        }
-        if let Some((lang, _)) = best {
-            return lang;
-        }
-    }
-
-    LandingLang::En
+/// Picks the landing page language from the first `zh`/`en` tag in the HTTP `Accept-Language`
+/// header, defaulting to English.
+pub fn detect_landing_lang(accept_language: Option<&str>) -> LandingLang {
+    accept_language
+        .unwrap_or_default()
+        .split(',')
+        .find_map(|item| classify_lang_tag(item.split(';').next().unwrap_or_default().trim()))
+        .unwrap_or_default()
 }
 
 fn classify_lang_tag(tag: &str) -> Option<LandingLang> {
     let lower = tag.to_ascii_lowercase();
-    if lower == "zh" || lower.starts_with("zh-") || lower.starts_with("zh_") || lower == "cn" {
+    if lower == "zh" || lower.starts_with("zh-") || lower.starts_with("zh_") {
         Some(LandingLang::Zh)
     } else if lower == "en" || lower.starts_with("en-") || lower.starts_with("en_") {
         Some(LandingLang::En)
@@ -288,7 +249,7 @@ pub fn render_landing_html(params: &LandingPageParams<'_>) -> String {
   <div id="ca-card" class="card">
     <div class="steps-title">
       <span class="lang-en">First-Time Setup: Trust Local Certificate</span>
-      <span class="lang-zh">首次使用：信任一次性本地证书</span>
+      <span class="lang-zh">首次使用：信任本地证书（每台设备只需一次）</span>
     </div>
     <div class="meta">
       <span class="lang-en">iOS wireless installation (itms-services) requires a trusted HTTPS connection. Complete this one-time setup on this device for instant installs in the future:</span>
@@ -348,27 +309,15 @@ pub fn render_landing_html(params: &LandingPageParams<'_>) -> String {
   var launched = false;
   var pollTimer = null;
 
-  function applyLang(lang, persist) {{
+  function applyLang(lang) {{
     currentLang = lang === "zh" ? "zh" : "en";
     root.setAttribute("data-lang", currentLang);
     root.setAttribute("lang", currentLang === "zh" ? "zh-CN" : "en");
     badge.textContent = STATUS_TEXT[currentLang][trustState];
-    if (persist) {{
-      try {{ localStorage.setItem("ipatool_ota_lang", currentLang); }} catch (e) {{}}
-    }}
-  }}
-
-  if (!/[?&]lang=(en|zh|cn)/i.test(window.location.search)) {{
-    try {{
-      var saved = localStorage.getItem("ipatool_ota_lang");
-      if (saved === "en" || saved === "zh") {{
-        applyLang(saved, false);
-      }}
-    }} catch (e) {{}}
   }}
 
   langBtn.addEventListener("click", function() {{
-    applyLang(currentLang === "zh" ? "en" : "zh", true);
+    applyLang(currentLang === "zh" ? "en" : "zh");
   }});
 
   reinstallLink.addEventListener("click", function() {{
@@ -470,38 +419,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detects_landing_language_from_query_and_accept_language() {
-        assert_eq!(detect_landing_lang(None, None), LandingLang::En);
+    fn detects_landing_language_from_first_zh_or_en_accept_language_tag() {
+        assert_eq!(detect_landing_lang(None), LandingLang::En);
+        assert_eq!(detect_landing_lang(Some("en-US,en;q=0.9")), LandingLang::En);
         assert_eq!(
-            detect_landing_lang(None, Some("en-US,en;q=0.9")),
-            LandingLang::En
-        );
-        assert_eq!(
-            detect_landing_lang(None, Some("zh-CN,zh-Hans;q=0.9,en;q=0.8")),
+            detect_landing_lang(Some("zh-CN,zh-Hans;q=0.9,en;q=0.8")),
             LandingLang::Zh
         );
         assert_eq!(
-            detect_landing_lang(None, Some("en-US,en;q=0.9,zh-CN;q=0.8")),
+            detect_landing_lang(Some("en-US,en;q=0.9,zh-CN;q=0.8")),
             LandingLang::En
         );
         assert_eq!(
-            detect_landing_lang(None, Some("fr-FR,zh-TW;q=0.7,en;q=0.5")),
+            detect_landing_lang(Some("fr-FR,zh-TW;q=0.7,en;q=0.5")),
             LandingLang::Zh
         );
-        assert_eq!(
-            detect_landing_lang(None, Some("ja-JP,fr;q=0.8")),
-            LandingLang::En
-        );
-
-        // Explicit query parameter overrides Accept-Language
-        assert_eq!(
-            detect_landing_lang(Some("lang=en"), Some("zh-CN,zh;q=0.9")),
-            LandingLang::En
-        );
-        assert_eq!(
-            detect_landing_lang(Some("foo=1&lang=zh"), Some("en-US,en;q=0.9")),
-            LandingLang::Zh
-        );
+        assert_eq!(detect_landing_lang(Some("ja-JP,fr;q=0.8")), LandingLang::En);
     }
 
     #[test]

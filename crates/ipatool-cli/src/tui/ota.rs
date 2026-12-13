@@ -9,8 +9,10 @@ use ipatool_core::ota::{OtaEvent, OtaServer, OtaSessionInfo};
 
 use super::{format_bytes, theme};
 
-const QR_DARK: Color = Color::Rgb(0x10, 0x11, 0x18);
-const QR_LIGHT: Color = Color::Rgb(0xFF, 0xFF, 0xFF);
+// Fixed xterm-256 black/white: 24-bit colour is dropped by GNU screen and pre-macOS 26
+// Terminal.app, and the basic 16 colours follow the terminal theme.
+const QR_DARK: Color = Color::Indexed(16);
+const QR_LIGHT: Color = Color::Indexed(231);
 const QUIET_ZONE: isize = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,11 +73,11 @@ impl RenderedQr {
         })
     }
 
-    /// Format QR code with ANSI true-color black-on-white blocks for plain terminal output.
+    /// Format QR code with ANSI xterm-256 black-on-white blocks for plain terminal output.
     pub fn to_ansi_string(&self) -> String {
         let mut out = String::new();
         for line in &self.lines {
-            out.push_str("  \x1b[38;2;16;17;24;48;2;255;255;255m");
+            out.push_str("  \x1b[38;5;16;48;5;231m");
             out.push_str(line);
             out.push_str("\x1b[0m\n");
         }
@@ -167,7 +169,7 @@ impl OtaUiState {
 
     pub fn apply_event(&mut self, event: OtaEvent) {
         match event {
-            OtaEvent::LandingVisited { .. } => {
+            OtaEvent::LandingVisited => {
                 if matches!(self.stage, OtaUiStage::WaitingForScan) {
                     self.stage = OtaUiStage::DeviceConnected;
                 }
@@ -422,6 +424,10 @@ fn render_info_column(f: &mut Frame, state: &OtaUiState, area: Rect, close_hint:
                 " 3. Return to Safari — install prompt opens automatically",
                 theme::label(),
             )));
+            lines.push(Line::from(Span::styled(
+                format!(" CA SHA-256: {}", info.ca_fingerprint),
+                theme::label(),
+            )));
         }
         _ => {
             lines.push(Line::from(""));
@@ -533,6 +539,7 @@ mod tests {
         assert_eq!(qr.lines.len(), 15);
         // Quiet zone top row is half-white/half-white (' ')
         assert!(qr.lines[0].chars().all(|c| c == ' '));
+        assert!(qr.to_ansi_string().starts_with("  \x1b[38;5;16;48;5;231m"));
     }
 
     #[tokio::test]
@@ -580,6 +587,20 @@ mod tests {
 
         let (server, _rx) = OtaServer::start(cfg).await.unwrap();
         let mut state = OtaUiState::new(server).unwrap();
+
+        // The CA fingerprint stays visible while the user compares it in iOS Settings.
+        state.apply_event(OtaEvent::CaDownloaded);
+        let mut ca_term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        ca_term.draw(|f| render_ota_fullscreen(f, &state)).unwrap();
+        let screen: String = ca_term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(screen.contains("CA SHA-256:"));
+
         state.apply_event(OtaEvent::TransferProgress {
             sent: 512,
             total: 1024,

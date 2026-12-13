@@ -100,7 +100,7 @@ ipatool download -b com.tencent.xin --version-id 865432100
 - **多区商店搜索**：支持按任意国家或地区代码（如 `--country CN`、`US`、`JP`）检索对应 App Store 目录。
 - **零重压缩 IPA 修补**：注入购买元数据（`iTunesMetadata.plist`）与 `SC_Info/*.sinf` 授权信息时直接透传原始 ZIP 压缩流，不对数 GB 应用主体做二次解压重编码。
 - **稳健的下载与会话恢复**：CLI 支持大文件流式传输与 HTTP Range 断点续传；已存凭证有效时遇到过期 Token 会自动刷新重试。
-- **局域网二维码无线安装（OTA）**：内置单端口 HTTP+HTTPS 自签名 `itms-services://` 服务，在 TUI 下载完成项按 `i` 或运行 `ipatool install <app.ipa>` 即可直接在终端渲染二维码，iPhone / iPad 相机一扫即可隔空无线安装（引导页支持中英双语自动识别与切换）。
+- **局域网二维码无线安装（OTA）**：内置单端口 HTTP+HTTPS 自签名 `itms-services://` 服务，在 TUI 搜索结果或下载完成项上按 `i` 或运行 `ipatool install <app.ipa>` 即可直接在终端渲染二维码，iPhone / iPad 相机一扫即可隔空无线安装（引导页支持中英双语自动识别与切换）。
 - **自动化友好**：内置 `--format json` 结构化输出与 `--non-interactive` 无交互模式。
 
 ## 安装
@@ -191,6 +191,7 @@ ipatool
 | **搜索页** | `/` 或 `s` | 聚焦搜索输入框 |
 | | `Enter` | 执行搜索 |
 | | `d` | 下载选中应用 |
+| | `i` | 按需先下载选中应用，再打开局域网扫码无线安装弹窗 |
 | | `p` | 获取选中应用的免费授权（Purchase） |
 | **下载页** | `i` | 打开已完成下载项的局域网扫码无线安装弹窗（按 `n` 切换网卡 IP） |
 | | `x` | 取消选中的下载任务 |
@@ -271,6 +272,8 @@ ipatool install ./app.ipa --host 192.168.1.50 --port 8443
 ```
 
 使用 iPhone 原生相机扫描终端二维码即可打开中英双语引导页；首次在同一设备上按提示信任一次本地持久根证书（`~/.ipatool/ota/`）后，后续扫码即可自动弹出系统安装确认框。
+
+日后如需从 iPhone 移除该证书：**设置 → 通用 → VPN 与设备管理 → ipatool Local OTA Root CA → 移除描述文件**。
 
 #### 全局参数
 

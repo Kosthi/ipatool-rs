@@ -66,6 +66,14 @@ pub async fn run() -> Result<()> {
     )?;
     terminal.show_cursor()?;
 
+    // Let the device finish receiving from a session that is still open or was just closed.
+    if let Some((_, ota)) = app.ota_session.take() {
+        app.closing_ota = Some(ota.server);
+    }
+    if let Some(server) = app.closing_ota.take().filter(|s| !s.is_stopped()) {
+        crate::commands::install::stop_server(&server).await;
+    }
+
     result
 }
 
@@ -197,7 +205,9 @@ async fn process_action(app: &mut App_, action: Action) {
                 dl.output_path = Some(path.clone());
                 should_install = dl.auto_install;
             }
-            if should_install {
+            // Auto-open only if that replaces no OTA session and steals no input focus; when it
+            // doesn't open, the "press i on Downloads tab" status message sent next is the hint.
+            if should_install && app.ota_session.is_none() && app.input_mode == InputMode::Normal {
                 spawn_ota_install(app, path);
             }
         }
@@ -238,21 +248,8 @@ async fn process_action(app: &mut App_, action: Action) {
                 return;
             };
 
-            // 1. Reuse a completed download in this session if the IPA still exists on disk
-            if let Some(existing_path) = app
-                .downloads
-                .iter()
-                .rev()
-                .find(|d| d.app_id == selected.id && d.stage == DownloadStage::Complete)
-                .and_then(|d| d.output_path.clone())
-                .filter(|p| p.is_file())
-            {
-                spawn_ota_install(app, existing_path);
-                return;
-            }
-
-            // 2. If an active download is already running for this app, mark it for auto-install.
-            // This must precede the on-disk check: a re-download overwrites the same filename.
+            // 1. If an active download is already running for this app, mark it for auto-install.
+            // This must precede steps 2 and 3: a re-download overwrites the same filename.
             if let Some(active_dl) = app.downloads.iter_mut().find(|d| {
                 d.app_id == selected.id
                     && matches!(
@@ -268,6 +265,19 @@ async fn process_action(app: &mut App_, action: Action) {
                     "OTA QR code will open automatically once {} finishes downloading",
                     selected.name
                 );
+                return;
+            }
+
+            // 2. Reuse a completed download in this session if the IPA still exists on disk
+            if let Some(existing_path) = app
+                .downloads
+                .iter()
+                .rev()
+                .find(|d| d.app_id == selected.id && d.stage == DownloadStage::Complete)
+                .and_then(|d| d.output_path.clone())
+                .filter(|p| p.is_file())
+            {
+                spawn_ota_install(app, existing_path);
                 return;
             }
 
@@ -319,9 +329,6 @@ async fn process_action(app: &mut App_, action: Action) {
                 }
             }
         }
-        Action::StartOtaInstall(path) => {
-            spawn_ota_install(app, path);
-        }
         Action::OtaStarted { session_id, state } => {
             let url = state.info().landing_url.clone();
             let name = state.info().metadata.display_name.clone();
@@ -353,6 +360,7 @@ async fn process_action(app: &mut App_, action: Action) {
         Action::CloseOtaModal => {
             if let Some((_, state)) = app.ota_session.take() {
                 state.server.shutdown();
+                app.closing_ota = Some(state.server);
             }
             if app.input_mode == InputMode::OtaInstall {
                 app.input_mode = InputMode::Normal;
@@ -861,6 +869,7 @@ fn enqueue_download(
 fn spawn_ota_install(app: &mut App_, ipa_path: PathBuf) {
     if let Some((_, prev)) = app.ota_session.take() {
         prev.server.shutdown();
+        app.closing_ota = Some(prev.server);
     }
 
     let session_id = app.next_ota_session_id;

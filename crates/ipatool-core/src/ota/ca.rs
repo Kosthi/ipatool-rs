@@ -1,5 +1,5 @@
 use std::net::{IpAddr, Ipv4Addr};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use base64::Engine;
@@ -17,13 +17,10 @@ use crate::error::IpaError;
 const CA_CERT_FILENAME: &str = "root_ca.pem";
 const CA_KEY_FILENAME: &str = "root_ca_key.pem";
 
-#[derive(Clone)]
 pub struct OtaCa {
-    ca_pem: String,
-    ca_key_pem: String,
+    key: KeyPair,
     ca_der: Vec<u8>,
     fingerprint_sha256: String,
-    cert_path: Option<PathBuf>,
 }
 
 impl OtaCa {
@@ -40,111 +37,60 @@ impl OtaCa {
             return Ok(existing);
         }
 
-        let mut created = Self::generate_ephemeral()?;
-        std::fs::write(&cert_path, &created.ca_pem)?;
-        write_private_key_file(&key_path, created.ca_key_pem.as_bytes())?;
-        created.cert_path = Some(cert_path);
-        Ok(created)
-    }
-
-    /// Generate an in-memory Root CA without touching disk.
-    pub fn generate_ephemeral() -> Result<Self, IpaError> {
-        let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
             .map_err(|e| IpaError::Other(format!("failed to generate CA key: {e}")))?;
-
         let now = OffsetDateTime::now_utc();
-        let mut params = CertificateParams::default();
-        params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
-        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let mut params = ca_params();
         params.not_before = now - Duration::days(1);
         params.not_after = now + Duration::days(3650);
-
-        let mut dn = DistinguishedName::new();
-        dn.push(DnType::CommonName, "ipatool Local OTA Root CA");
-        dn.push(DnType::OrganizationName, "ipatool-rs");
-        params.distinguished_name = dn;
-
         let cert = params
-            .self_signed(&key_pair)
+            .self_signed(&key)
             .map_err(|e| IpaError::Other(format!("failed to self-sign CA cert: {e}")))?;
 
-        let ca_der = cert.der().to_vec();
-        let fingerprint_sha256 = sha256_colon_hex(&ca_der);
-
-        Ok(Self {
-            ca_pem: cert.pem(),
-            ca_key_pem: key_pair.serialize_pem(),
-            ca_der,
-            fingerprint_sha256,
-            cert_path: None,
-        })
+        std::fs::write(&cert_path, cert.pem())?;
+        write_private_key_file(&key_path, key.serialize_pem().as_bytes())?;
+        Ok(Self::new(key, cert.der().to_vec()))
     }
 
     fn load_from_files(cert_path: &Path, key_path: &Path) -> Result<Self, IpaError> {
         let ca_pem = std::fs::read_to_string(cert_path)?;
         let ca_key_pem = std::fs::read_to_string(key_path)?;
-
-        // Validate that both PEMs parse and can sign a certificate.
-        let key_pair = KeyPair::from_pem(&ca_key_pem)
+        let key = KeyPair::from_pem(&ca_key_pem)
             .map_err(|e| IpaError::Other(format!("invalid CA key PEM: {e}")))?;
-        let ca_params = CertificateParams::from_ca_cert_pem(&ca_pem)
-            .map_err(|e| IpaError::Other(format!("invalid CA cert PEM: {e}")))?;
-
-        let now = OffsetDateTime::now_utc();
-        if ca_params.not_after <= now + Duration::days(7) {
-            return Err(IpaError::Other("stored CA certificate is expired".into()));
-        }
-        let _ = ca_params
-            .self_signed(&key_pair)
-            .map_err(|e| IpaError::Other(format!("CA key/cert mismatch: {e}")))?;
-
         let ca_der = decode_pem_block(&ca_pem, "CERTIFICATE")?;
-        let fingerprint_sha256 = sha256_colon_hex(&ca_der);
+        Ok(Self::new(key, ca_der))
+    }
 
-        Ok(Self {
-            ca_pem,
-            ca_key_pem,
+    fn new(key: KeyPair, ca_der: Vec<u8>) -> Self {
+        let fingerprint_sha256 = sha256_colon_hex(&ca_der);
+        Self {
+            key,
             ca_der,
             fingerprint_sha256,
-            cert_path: Some(cert_path.to_path_buf()),
-        })
+        }
     }
 
     pub fn ca_der(&self) -> &[u8] {
         &self.ca_der
     }
 
-    pub fn ca_pem(&self) -> &str {
-        &self.ca_pem
-    }
-
     pub fn fingerprint_sha256(&self) -> &str {
         &self.fingerprint_sha256
     }
 
-    pub fn cert_path(&self) -> Option<&Path> {
-        self.cert_path.as_deref()
-    }
-
     /// Issue an Apple HT210176-compliant short-lived TLS server certificate for `hosts`
     /// and build a `rustls::ServerConfig`.
-    pub fn build_tls_server_config(&self, host: &str) -> Result<Arc<ServerConfig>, IpaError> {
-        self.build_tls_server_config_for_hosts(&[host.to_string()])
-    }
-
     pub fn build_tls_server_config_for_hosts(
         &self,
         hosts: &[String],
     ) -> Result<Arc<ServerConfig>, IpaError> {
         let primary_host = hosts.first().map(String::as_str).unwrap_or("localhost");
 
-        let ca_key = KeyPair::from_pem(&self.ca_key_pem)
-            .map_err(|e| IpaError::Other(format!("failed to parse CA key: {e}")))?;
-        let ca_params = CertificateParams::from_ca_cert_pem(&self.ca_pem)
-            .map_err(|e| IpaError::Other(format!("failed to parse CA cert: {e}")))?;
-        let ca_cert = ca_params
-            .self_signed(&ca_key)
-            .map_err(|e| IpaError::Other(format!("failed to reconstruct CA signer: {e}")))?;
+        // `signed_by` reads only the issuer's DN, key identifier method and key usages, so the
+        // issuer can be rebuilt from the constant CA params and the stored key.
+        let issuer = ca_params()
+            .self_signed(&self.key)
+            .map_err(|e| IpaError::Other(format!("failed to rebuild CA issuer: {e}")))?;
 
         let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
             .map_err(|e| IpaError::Other(format!("failed to generate TLS leaf key: {e}")))?;
@@ -197,7 +143,7 @@ impl OtaCa {
         leaf_params.subject_alt_names = sans;
 
         let leaf_cert = leaf_params
-            .signed_by(&leaf_key, &ca_cert, &ca_key)
+            .signed_by(&leaf_key, &issuer, &self.key)
             .map_err(|e| IpaError::Other(format!("failed to sign TLS server cert: {e}")))?;
 
         let cert_chain = vec![
@@ -217,6 +163,19 @@ impl OtaCa {
         tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(Arc::new(tls_config))
     }
+}
+
+/// The Root CA's constant parameters (validity is set by the caller when generating).
+fn ca_params() -> CertificateParams {
+    let mut params = CertificateParams::default();
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    // Never change this DN: CAs already stored and trusted on phones depend on it.
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, "ipatool Local OTA Root CA");
+    dn.push(DnType::OrganizationName, "ipatool-rs");
+    params.distinguished_name = dn;
+    params
 }
 
 fn write_private_key_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
@@ -292,7 +251,9 @@ mod tests {
         assert_eq!(reloaded_ca.fingerprint_sha256(), original_fp);
 
         // Issue a TLS server config for IP 127.0.0.1 from the reloaded CA
-        let server_cfg = reloaded_ca.build_tls_server_config("127.0.0.1").unwrap();
+        let server_cfg = reloaded_ca
+            .build_tls_server_config_for_hosts(&["127.0.0.1".to_string()])
+            .unwrap();
         let acceptor = TlsAcceptor::from(server_cfg);
 
         // Client trusts ONLY the original Root CA DER saved on first run

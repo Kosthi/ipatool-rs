@@ -100,7 +100,7 @@ While upstream Go [ipatool](https://github.com/majd/ipatool) has also been updat
 - **Multi-storefront search**: Query App Store catalogs across any country code (`--country US`, `JP`, `CN`, etc.).
 - **Zero-recompression IPA patching**: Injects purchase metadata (`iTunesMetadata.plist`) and SINF authorization data by copying compressed ZIP streams directly without re-deflating the app payload.
 - **Resilient downloads & sessions**: Streams large IPA files with HTTP Range resume in CLI mode and automatic token refresh when stored credentials expire.
-- **Wireless LAN QR OTA install**: Spin up a local single-port HTTP/HTTPS `itms-services://` server and render a scannable QR code directly in `ratatui` (press `i` on a finished download) or via `ipatool install <app.ipa>` to install IPAs onto an iPhone/iPad over Wi-Fi without cables.
+- **Wireless LAN QR OTA install**: Spin up a local single-port HTTP/HTTPS `itms-services://` server and render a scannable QR code directly in `ratatui` (press `i` on a search result or a finished download) or via `ipatool install <app.ipa>` to install IPAs onto an iPhone/iPad over Wi-Fi without cables.
 - **Script-friendly CLI**: Structured `--format json` output and `--non-interactive` mode for headless environments.
 
 ## Installation
@@ -191,6 +191,7 @@ Built with [ratatui](https://ratatui.rs/) and [crossterm](https://github.com/cro
 | **Search tab** | `/` or `s` | Focus the search bar |
 | | `Enter` | Run search |
 | | `d` | Download selected app |
+| | `i` | Download selected app if needed, then open the wireless LAN QR code OTA installer |
 | | `p` | Purchase (obtain free license for) selected app |
 | **Downloads tab** | `i` | Open wireless LAN QR code OTA installer for finished download (`n` switches network interface) |
 | | `x` | Cancel selected download |
@@ -271,6 +272,8 @@ ipatool install ./app.ipa --host 192.168.1.50 --port 8443
 ```
 
 Scan the terminal QR code with the iPhone Camera app. On first use, the bilingual (English/Chinese) mobile guide walks through trusting a persistent local Root CA (`~/.ipatool/ota/`); subsequent scans trigger the iOS install prompt immediately.
+
+To remove the CA from the iPhone later: **Settings → General → VPN & Device Management → ipatool Local OTA Root CA → Remove Profile**.
 
 #### Global Flags
 

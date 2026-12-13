@@ -10,6 +10,7 @@ use tui_input::Input;
 use ipatool_core::client::AppleClient;
 use ipatool_core::model::storefront::country_code_from_store_front;
 use ipatool_core::model::{Account, App, Platform};
+use ipatool_core::ota::OtaServer;
 
 use super::action::Action;
 use super::ota::OtaUiState;
@@ -118,6 +119,8 @@ pub struct App_ {
 
     pub ota_session: Option<(usize, OtaUiState)>,
     pub next_ota_session_id: usize,
+    /// The last OTA server closed in the background; quitting waits for it to finish sending.
+    pub closing_ota: Option<OtaServer>,
 
     pub status_message: String,
 }
@@ -169,6 +172,7 @@ impl App_ {
 
             ota_session: None,
             next_ota_session_id: 0,
+            closing_ota: None,
 
             status_message: String::new(),
         }

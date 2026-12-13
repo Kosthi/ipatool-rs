@@ -45,7 +45,6 @@ pub enum Action {
 
     InstallSelectedFromSearch,
     InstallSelectedFromDownloads,
-    StartOtaInstall(PathBuf),
     OtaStarted {
         session_id: usize,
         state: Box<OtaUiState>,
