@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# Reproducible iOS ARM64 static build script for Unicorn 2.1.4 with QEMU 5.0.1 TCI.
+# Produces a zero-JIT (W^X / App Sandbox compliant) libunicorn.a for ipatool-core's
+# `unicorn-tci` feature.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+PATCH_FILE="$REPO_ROOT/patches/unicorn-2.1.4-tci.patch"
+
+UNICORN_VERSION="2.1.4"
+UNICORN_COMMIT="8028ec436f2d9376525352dd38ed9ed6b9f6be10"
+UNICORN_REPO_URL="${UNICORN_REPO_URL:-https://github.com/unicorn-engine/unicorn.git}"
+
+IOS_SDK="${IOS_SDK:-iphoneos}"
+IOS_ARCH="${IOS_ARCH:-arm64}"
+IOS_DEPLOYMENT_TARGET="${IOS_DEPLOYMENT_TARGET:-15.0}"
+UNICORN_ARCH="${UNICORN_ARCH:-x86}"
+
+WORK_DIR="${WORK_DIR:-$REPO_ROOT/target/unicorn-tci-build}"
+SRC_DIR="$WORK_DIR/unicorn-$UNICORN_VERSION"
+BUILD_DIR="$WORK_DIR/build-$IOS_SDK-$IOS_ARCH"
+OUT_DIR="${OUT_DIR:-$REPO_ROOT/target/unicorn-tci-ios}"
+
+if [[ "$(uname -s)" != "Darwin" ]]; then
+    echo "error: iOS cross-compilation requires macOS with Xcode Command Line Tools / Xcode installed." >&2
+    exit 1
+fi
+
+if [[ ! -f "$PATCH_FILE" ]]; then
+    echo "error: patch file not found at $PATCH_FILE" >&2
+    exit 1
+fi
+
+for cmd in git cmake xcrun ranlib; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        echo "error: required command '$cmd' not found in PATH" >&2
+        exit 1
+    fi
+done
+
+SDK_PATH="$(xcrun --sdk "$IOS_SDK" --show-sdk-path)"
+CC_BIN="$(xcrun --sdk "$IOS_SDK" --find clang)"
+AR_BIN="$(xcrun --sdk "$IOS_SDK" --find ar)"
+RANLIB_BIN="$(xcrun --sdk "$IOS_SDK" --find ranlib)"
+JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
+
+echo "==> Preparing Unicorn $UNICORN_VERSION ($UNICORN_COMMIT) for $IOS_SDK ($IOS_ARCH, min iOS $IOS_DEPLOYMENT_TARGET)"
+mkdir -p "$WORK_DIR" "$OUT_DIR"
+
+if [[ ! -d "$SRC_DIR/.git" ]]; then
+    rm -rf "$SRC_DIR"
+    git clone --depth 1 --branch "$UNICORN_VERSION" "$UNICORN_REPO_URL" "$SRC_DIR"
+fi
+
+ACTUAL_COMMIT="$(git -C "$SRC_DIR" rev-parse HEAD)"
+if [[ "$ACTUAL_COMMIT" != "$UNICORN_COMMIT" ]]; then
+    git -C "$SRC_DIR" fetch --depth 1 origin "$UNICORN_COMMIT"
+fi
+
+git -C "$SRC_DIR" reset --hard "$UNICORN_COMMIT"
+git -C "$SRC_DIR" clean -fdx
+
+echo "==> Applying TCI + iOS patch: $PATCH_FILE"
+git -C "$SRC_DIR" apply --check "$PATCH_FILE"
+git -C "$SRC_DIR" apply "$PATCH_FILE"
+
+rm -rf "$BUILD_DIR"
+echo "==> Configuring CMake (UNICORN_TCI=ON, UNICORN_ARCH=$UNICORN_ARCH)"
+cmake -S "$SRC_DIR" -B "$BUILD_DIR" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_SYSTEM_NAME=iOS \
+    -DCMAKE_OSX_SYSROOT="$SDK_PATH" \
+    -DCMAKE_OSX_ARCHITECTURES="$IOS_ARCH" \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET="$IOS_DEPLOYMENT_TARGET" \
+    -DCMAKE_C_COMPILER="$CC_BIN" \
+    -DCMAKE_AR="$AR_BIN" \
+    -DCMAKE_RANLIB="$RANLIB_BIN" \
+    -DBUILD_SHARED_LIBS=OFF \
+    -DUNICORN_LEGACY_STATIC_ARCHIVE=ON \
+    -DUNICORN_BUILD_TESTS=OFF \
+    -DUNICORN_INSTALL=OFF \
+    -DUNICORN_ARCH="$UNICORN_ARCH" \
+    -DUNICORN_TCI=ON
+
+echo "==> Building libunicorn.a ($JOBS parallel jobs)"
+cmake --build "$BUILD_DIR" -j"$JOBS"
+
+ARCHIVE_SRC="$BUILD_DIR/libunicorn.a"
+if [[ ! -f "$ARCHIVE_SRC" ]]; then
+    echo "error: expected static archive not found at $ARCHIVE_SRC" >&2
+    exit 1
+fi
+
+cp -f "$ARCHIVE_SRC" "$OUT_DIR/libunicorn.a"
+"$RANLIB_BIN" "$OUT_DIR/libunicorn.a"
+rm -rf "$OUT_DIR/include"
+mkdir -p "$OUT_DIR/include"
+cp -R "$SRC_DIR/include/unicorn" "$OUT_DIR/include/unicorn"
+
+if command -v lipo >/dev/null 2>&1; then
+    echo "==> Archive architecture info:"
+    lipo -info "$OUT_DIR/libunicorn.a"
+fi
+
+ls -lh "$OUT_DIR/libunicorn.a"
+echo "==> Built Unicorn-TCI iOS static archive successfully."
+echo "    export UNICORN_TCI_LIB_DIR=\"$OUT_DIR\""

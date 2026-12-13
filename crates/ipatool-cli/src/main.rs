@@ -263,7 +263,7 @@ pub(crate) fn data_dir() -> PathBuf {
 /// Where the SAP runtime keeps its downloads. Separate from the data directory
 /// because it holds tens of megabytes that are reproducible from the network.
 pub(crate) fn cache_dir() -> PathBuf {
-    data_dir().join("cache")
+    ipatool_core::fs_util::cache_dir()
 }
 
 fn load_account() -> Result<ipatool_core::model::Account> {

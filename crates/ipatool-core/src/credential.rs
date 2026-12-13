@@ -1,6 +1,6 @@
-//! Keeps the signed-in account in the platform credential store (macOS Keychain,
-//! Linux Secret Service, Windows Credential Manager) or in
-//! `~/.ipatool/credentials.json`, a plain-text file created with `0600`
+//! Keeps the signed-in account in the platform credential store (macOS/iOS
+//! Keychain, Linux Secret Service, Windows Credential Manager) or in
+//! `<data_dir>/credentials.json`, a plain-text file created with `0600`
 //! permissions on Unix.
 //!
 //! The password is stored too, so an expired session can be renewed without
@@ -297,6 +297,232 @@ mod native {
 
     fn failure(op: &str, err: Error) -> String {
         format!("{op}: {err} (OSStatus {})", err.code())
+    }
+}
+
+#[cfg(target_os = "ios")]
+mod native {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    use super::{ACCOUNT_KEY, SERVICE_NAME};
+
+    type CFIndex = isize;
+    type CFTypeRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFDataRef = *const c_void;
+    type CFDictionaryRef = *const c_void;
+    type CFBooleanRef = *const c_void;
+    type CFAllocatorRef = *const c_void;
+    type CFStringEncoding = u32;
+    type OSStatus = i32;
+
+    const K_CF_STRING_ENCODING_UTF8: CFStringEncoding = 0x0800_0100;
+    const ERR_SEC_SUCCESS: OSStatus = 0;
+    const ERR_SEC_ITEM_NOT_FOUND: OSStatus = -25300;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFBooleanTrue: CFBooleanRef;
+        static kCFTypeDictionaryKeyCallBacks: c_void;
+        static kCFTypeDictionaryValueCallBacks: c_void;
+
+        fn CFStringCreateWithBytes(
+            alloc: CFAllocatorRef,
+            bytes: *const u8,
+            num_bytes: CFIndex,
+            encoding: CFStringEncoding,
+            is_external_representation: u8,
+        ) -> CFStringRef;
+        fn CFDataCreate(alloc: CFAllocatorRef, bytes: *const u8, length: CFIndex) -> CFDataRef;
+        fn CFDataGetBytePtr(the_data: CFDataRef) -> *const u8;
+        fn CFDataGetLength(the_data: CFDataRef) -> CFIndex;
+        fn CFDictionaryCreate(
+            allocator: CFAllocatorRef,
+            keys: *const *const c_void,
+            values: *const *const c_void,
+            num_values: CFIndex,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> CFDictionaryRef;
+        fn CFRelease(cf: CFTypeRef);
+    }
+
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        static kSecClass: CFStringRef;
+        static kSecClassGenericPassword: CFStringRef;
+        static kSecAttrService: CFStringRef;
+        static kSecAttrAccount: CFStringRef;
+        static kSecValueData: CFStringRef;
+        static kSecAttrAccessible: CFStringRef;
+        static kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly: CFStringRef;
+        static kSecReturnData: CFStringRef;
+        static kSecMatchLimit: CFStringRef;
+        static kSecMatchLimitOne: CFStringRef;
+
+        fn SecItemAdd(attributes: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
+        fn SecItemCopyMatching(query: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
+        fn SecItemDelete(query: CFDictionaryRef) -> OSStatus;
+    }
+
+    struct CfGuard(CFTypeRef);
+
+    impl CfGuard {
+        fn new(ptr: CFTypeRef, label: &str) -> Result<Self, String> {
+            if ptr.is_null() {
+                Err(format!("CoreFoundation allocation failed for {label}"))
+            } else {
+                Ok(Self(ptr))
+            }
+        }
+
+        fn as_ptr(&self) -> CFTypeRef {
+            self.0
+        }
+    }
+
+    impl Drop for CfGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was created with a Create/Copy rule and is non-null.
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    fn cf_string(s: &str) -> Result<CfGuard, String> {
+        let len = CFIndex::try_from(s.len()).map_err(|_| "CFString length overflow".to_string())?;
+        // SAFETY: `s.as_ptr()` is valid for `s.len()` UTF-8 bytes.
+        let ptr = unsafe {
+            CFStringCreateWithBytes(ptr::null(), s.as_ptr(), len, K_CF_STRING_ENCODING_UTF8, 0)
+        };
+        CfGuard::new(ptr, "CFString")
+    }
+
+    fn cf_data(bytes: &[u8]) -> Result<CfGuard, String> {
+        let len =
+            CFIndex::try_from(bytes.len()).map_err(|_| "CFData length overflow".to_string())?;
+        // SAFETY: `bytes.as_ptr()` is valid for `bytes.len()` bytes.
+        let ptr = unsafe { CFDataCreate(ptr::null(), bytes.as_ptr(), len) };
+        CfGuard::new(ptr, "CFData")
+    }
+
+    fn cf_dictionary(pairs: &[(CFTypeRef, CFTypeRef)]) -> Result<CfGuard, String> {
+        let keys: Vec<*const c_void> = pairs.iter().map(|(k, _)| *k).collect();
+        let values: Vec<*const c_void> = pairs.iter().map(|(_, v)| *v).collect();
+        let count =
+            CFIndex::try_from(pairs.len()).map_err(|_| "CFDictionary size overflow".to_string())?;
+        // SAFETY: `keys` and `values` hold valid CoreFoundation objects for the duration of this call,
+        // and standard CFType callbacks retain them inside the dictionary.
+        let ptr = unsafe {
+            CFDictionaryCreate(
+                ptr::null(),
+                keys.as_ptr(),
+                values.as_ptr(),
+                count,
+                &raw const kCFTypeDictionaryKeyCallBacks,
+                &raw const kCFTypeDictionaryValueCallBacks,
+            )
+        };
+        CfGuard::new(ptr, "CFDictionary")
+    }
+
+    pub fn store(secret: &str) -> Result<(), String> {
+        delete()?;
+
+        let service = cf_string(SERVICE_NAME)?;
+        let account = cf_string(ACCOUNT_KEY)?;
+        let value = cf_data(secret.as_bytes())?;
+
+        // SAFETY: Security.framework string constants are static process-lifetime CFStringRefs.
+        let attrs = unsafe {
+            cf_dictionary(&[
+                (kSecClass, kSecClassGenericPassword),
+                (kSecAttrService, service.as_ptr()),
+                (kSecAttrAccount, account.as_ptr()),
+                (kSecValueData, value.as_ptr()),
+                (
+                    kSecAttrAccessible,
+                    kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+                ),
+            ])?
+        };
+
+        // SAFETY: `attrs` is a valid CFDictionaryRef.
+        let status = unsafe { SecItemAdd(attrs.as_ptr(), ptr::null_mut()) };
+        if status == ERR_SEC_SUCCESS {
+            Ok(())
+        } else {
+            Err(format!("SecItemAdd failed (OSStatus {status})"))
+        }
+    }
+
+    pub fn load() -> Result<Option<String>, String> {
+        let service = cf_string(SERVICE_NAME)?;
+        let account = cf_string(ACCOUNT_KEY)?;
+
+        // SAFETY: Security/CoreFoundation constants are static process-lifetime objects.
+        let query = unsafe {
+            cf_dictionary(&[
+                (kSecClass, kSecClassGenericPassword),
+                (kSecAttrService, service.as_ptr()),
+                (kSecAttrAccount, account.as_ptr()),
+                (kSecReturnData, kCFBooleanTrue),
+                (kSecMatchLimit, kSecMatchLimitOne),
+            ])?
+        };
+
+        let mut result: CFTypeRef = ptr::null();
+        // SAFETY: `query` is a valid CFDictionaryRef and `&raw mut result` receives a +1 retained CFDataRef on success.
+        let status = unsafe { SecItemCopyMatching(query.as_ptr(), &raw mut result) };
+        match status {
+            ERR_SEC_ITEM_NOT_FOUND => Ok(None),
+            ERR_SEC_SUCCESS => {
+                let data_guard = CfGuard::new(result, "SecItemCopyMatching CFData")?;
+                // SAFETY: `kSecReturnData = kCFBooleanTrue` with `kSecMatchLimitOne` returns a CFDataRef.
+                let len = unsafe { CFDataGetLength(data_guard.as_ptr()) };
+                if len < 0 {
+                    return Err("SecItemCopyMatching returned negative CFData length".into());
+                }
+                let bytes = if len == 0 {
+                    Vec::new()
+                } else {
+                    let ptr = unsafe { CFDataGetBytePtr(data_guard.as_ptr()) };
+                    if ptr.is_null() {
+                        return Err("SecItemCopyMatching returned null CFData buffer".into());
+                    }
+                    // SAFETY: `ptr` is valid for `len` bytes until `data_guard` drops.
+                    unsafe { std::slice::from_raw_parts(ptr, len as usize) }.to_vec()
+                };
+                String::from_utf8(bytes)
+                    .map(Some)
+                    .map_err(|e| format!("iOS Keychain entry is not valid UTF-8: {e}"))
+            }
+            _ => Err(format!("SecItemCopyMatching failed (OSStatus {status})")),
+        }
+    }
+
+    pub fn delete() -> Result<(), String> {
+        let service = cf_string(SERVICE_NAME)?;
+        let account = cf_string(ACCOUNT_KEY)?;
+
+        // SAFETY: Security.framework string constants are static process-lifetime CFStringRefs.
+        let query = unsafe {
+            cf_dictionary(&[
+                (kSecClass, kSecClassGenericPassword),
+                (kSecAttrService, service.as_ptr()),
+                (kSecAttrAccount, account.as_ptr()),
+            ])?
+        };
+
+        // SAFETY: `query` is a valid CFDictionaryRef.
+        let status = unsafe { SecItemDelete(query.as_ptr()) };
+        if status == ERR_SEC_SUCCESS || status == ERR_SEC_ITEM_NOT_FOUND {
+            Ok(())
+        } else {
+            Err(format!("SecItemDelete failed (OSStatus {status})"))
+        }
     }
 }
 
