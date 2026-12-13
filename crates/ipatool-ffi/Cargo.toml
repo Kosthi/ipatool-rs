@@ -9,7 +9,7 @@ publish = false
 
 [lib]
 name = "ipatool_ffi"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["staticlib", "rlib"]
 
 [[bin]]
 name = "uniffi-bindgen"

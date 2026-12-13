@@ -35,6 +35,8 @@ jobs:
     runs-on: macos-latest
     permissions:
       contents: read
+    env:
+      UNICORN_TCI_LIB_DIR: ${{ github.workspace }}/.cache/unicorn-tci-ios
     steps:
       - uses: actions/checkout@v4
 
@@ -47,8 +49,8 @@ jobs:
         id: unicorn-cache
         uses: actions/cache@v4
         with:
-          path: target/unicorn-tci-ios
-          key: unicorn-tci-ios-2.1.4-${{ hashFiles('patches/unicorn-2.1.4-tci.patch', 'scripts/build-unicorn-tci-ios.sh') }}
+          path: .cache/unicorn-tci-ios
+          key: unicorn-tci-ios-v2-2.1.4-${{ hashFiles('patches/unicorn-2.1.4-tci.patch', 'scripts/build-unicorn-tci-ios.sh') }}
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2

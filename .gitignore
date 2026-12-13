@@ -25,7 +25,8 @@ target
 *.ipa.tmp
 *.ipa.partial
 
-# Local release packaging output
+# Local release packaging and build caches
+.cache/
 dist/
 build/
 

@@ -5,8 +5,21 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+PREPARE_ONLY=0
+for arg in "$@"; do
+    case "$arg" in
+        --prepare-only)
+            PREPARE_ONLY=1
+            ;;
+        *)
+            echo "error: unknown argument '$arg' (supported: --prepare-only)" >&2
+            exit 1
+            ;;
+    esac
+done
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
 PATCH_FILE="$REPO_ROOT/patches/unicorn-2.1.4-tci.patch"
 
 UNICORN_VERSION="2.1.4"
@@ -18,14 +31,16 @@ IOS_ARCH="${IOS_ARCH:-arm64}"
 IOS_DEPLOYMENT_TARGET="${IOS_DEPLOYMENT_TARGET:-15.0}"
 UNICORN_ARCH="${UNICORN_ARCH:-x86}"
 
-WORK_DIR="${WORK_DIR:-$REPO_ROOT/target/unicorn-tci-build}"
+WORK_DIR="${WORK_DIR:-$REPO_ROOT/.cache/unicorn-tci-build}"
+if [[ "$WORK_DIR" != /* ]]; then
+    WORK_DIR="$REPO_ROOT/$WORK_DIR"
+fi
 SRC_DIR="$WORK_DIR/unicorn-$UNICORN_VERSION"
 BUILD_DIR="$WORK_DIR/build-$IOS_SDK-$IOS_ARCH"
-OUT_DIR="${OUT_DIR:-$REPO_ROOT/target/unicorn-tci-ios}"
 
-if [[ "$(uname -s)" != "Darwin" ]]; then
-    echo "error: iOS cross-compilation requires macOS with Xcode Command Line Tools / Xcode installed." >&2
-    exit 1
+OUT_DIR="${OUT_DIR:-${UNICORN_TCI_LIB_DIR:-$REPO_ROOT/.cache/unicorn-tci-ios}}"
+if [[ "$OUT_DIR" != /* ]]; then
+    OUT_DIR="$REPO_ROOT/$OUT_DIR"
 fi
 
 if [[ ! -f "$PATCH_FILE" ]]; then
@@ -33,38 +48,66 @@ if [[ ! -f "$PATCH_FILE" ]]; then
     exit 1
 fi
 
-for cmd in git cmake xcrun ranlib; do
-    if ! command -v "$cmd" >/dev/null 2>&1; then
-        echo "error: required command '$cmd' not found in PATH" >&2
+if ! command -v git >/dev/null 2>&1; then
+    echo "error: required command 'git' not found in PATH" >&2
+    exit 1
+fi
+
+if [[ "$PREPARE_ONLY" -ne 1 ]]; then
+    if [[ "$(uname -s)" != "Darwin" ]]; then
+        echo "error: iOS cross-compilation requires macOS with Xcode Command Line Tools / Xcode installed." >&2
         exit 1
     fi
-done
 
-SDK_PATH="$(xcrun --sdk "$IOS_SDK" --show-sdk-path)"
-CC_BIN="$(xcrun --sdk "$IOS_SDK" --find clang)"
-AR_BIN="$(xcrun --sdk "$IOS_SDK" --find ar)"
-RANLIB_BIN="$(xcrun --sdk "$IOS_SDK" --find ranlib)"
-JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
+    for cmd in cmake xcrun ranlib; do
+        if ! command -v "$cmd" >/dev/null 2>&1; then
+            echo "error: required command '$cmd' not found in PATH" >&2
+            exit 1
+        fi
+    done
+
+    SDK_PATH="$(xcrun --sdk "$IOS_SDK" --show-sdk-path)"
+    CC_BIN="$(xcrun --sdk "$IOS_SDK" --find clang)"
+    AR_BIN="$(xcrun --sdk "$IOS_SDK" --find ar)"
+    RANLIB_BIN="$(xcrun --sdk "$IOS_SDK" --find ranlib)"
+    JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
+fi
 
 echo "==> Preparing Unicorn $UNICORN_VERSION ($UNICORN_COMMIT) for $IOS_SDK ($IOS_ARCH, min iOS $IOS_DEPLOYMENT_TARGET)"
-mkdir -p "$WORK_DIR" "$OUT_DIR"
+mkdir -p "$WORK_DIR"
 
-if [[ ! -d "$SRC_DIR/.git" ]]; then
+# Prevent git commands inside $SRC_DIR from ever traversing upward into $REPO_ROOT/.git
+# if $SRC_DIR/.git was interrupted or partially cleaned.
+export GIT_CEILING_DIRECTORIES="$WORK_DIR"
+
+if [[ ! -f "$SRC_DIR/.git/HEAD" ]] || [[ "$(git -C "$SRC_DIR" rev-parse --git-dir 2>/dev/null || true)" != ".git" ]]; then
     rm -rf "$SRC_DIR"
     git clone --depth 1 --branch "$UNICORN_VERSION" "$UNICORN_REPO_URL" "$SRC_DIR"
+else
+    git -C "$SRC_DIR" remote set-url origin "$UNICORN_REPO_URL"
+    if [[ "$(git -C "$SRC_DIR" rev-parse --verify "refs/tags/$UNICORN_VERSION^{commit}" 2>/dev/null || true)" != "$UNICORN_COMMIT" ]]; then
+        git -C "$SRC_DIR" fetch --depth 1 --force origin "refs/tags/$UNICORN_VERSION:refs/tags/$UNICORN_VERSION"
+    fi
 fi
+
+git -C "$SRC_DIR" checkout --force --detach "refs/tags/$UNICORN_VERSION"
+git -C "$SRC_DIR" reset --hard "refs/tags/$UNICORN_VERSION"
+git -C "$SRC_DIR" clean -fdx
 
 ACTUAL_COMMIT="$(git -C "$SRC_DIR" rev-parse HEAD)"
 if [[ "$ACTUAL_COMMIT" != "$UNICORN_COMMIT" ]]; then
-    git -C "$SRC_DIR" fetch --depth 1 origin "$UNICORN_COMMIT"
+    echo "error: Unicorn tag '$UNICORN_VERSION' resolved to $ACTUAL_COMMIT, expected $UNICORN_COMMIT" >&2
+    exit 1
 fi
-
-git -C "$SRC_DIR" reset --hard "$UNICORN_COMMIT"
-git -C "$SRC_DIR" clean -fdx
 
 echo "==> Applying TCI + iOS patch: $PATCH_FILE"
 git -C "$SRC_DIR" apply --check "$PATCH_FILE"
 git -C "$SRC_DIR" apply "$PATCH_FILE"
+
+if [[ "$PREPARE_ONLY" -eq 1 ]]; then
+    echo "==> Unicorn $UNICORN_VERSION ($ACTUAL_COMMIT) source prepared and patched successfully at $SRC_DIR"
+    exit 0
+fi
 
 rm -rf "$BUILD_DIR"
 echo "==> Configuring CMake (UNICORN_TCI=ON, UNICORN_ARCH=$UNICORN_ARCH)"
@@ -88,11 +131,12 @@ echo "==> Building libunicorn.a ($JOBS parallel jobs)"
 cmake --build "$BUILD_DIR" -j"$JOBS"
 
 ARCHIVE_SRC="$BUILD_DIR/libunicorn.a"
-if [[ ! -f "$ARCHIVE_SRC" ]]; then
+if [[ ! -s "$ARCHIVE_SRC" ]]; then
     echo "error: expected static archive not found at $ARCHIVE_SRC" >&2
     exit 1
 fi
 
+mkdir -p "$OUT_DIR"
 cp -f "$ARCHIVE_SRC" "$OUT_DIR/libunicorn.a"
 "$RANLIB_BIN" "$OUT_DIR/libunicorn.a"
 rm -rf "$OUT_DIR/include"

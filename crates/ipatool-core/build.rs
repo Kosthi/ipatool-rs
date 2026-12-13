@@ -26,7 +26,7 @@ fn main() {
         let workspace_default = manifest_dir
             .parent()
             .and_then(|p| p.parent())
-            .map(|root| root.join("target").join("unicorn-tci-ios"));
+            .map(|root| root.join(".cache").join("unicorn-tci-ios"));
         match workspace_default {
             Some(dir) if target_os == "ios" && dir.join("libunicorn.a").is_file() => Some(dir),
             _ => None,

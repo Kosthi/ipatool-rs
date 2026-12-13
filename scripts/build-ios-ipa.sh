@@ -7,8 +7,8 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
 cd "$REPO_ROOT"
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
@@ -24,14 +24,22 @@ for cmd in cargo rustup cmake xcodegen xcodebuild ditto; do
 done
 
 export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-15.0}"
-UNICORN_OUT_DIR="${UNICORN_TCI_LIB_DIR:-$REPO_ROOT/target/unicorn-tci-ios}"
+UNICORN_OUT_DIR="${UNICORN_TCI_LIB_DIR:-$REPO_ROOT/.cache/unicorn-tci-ios}"
+if [[ "$UNICORN_OUT_DIR" != /* ]]; then
+    UNICORN_OUT_DIR="$REPO_ROOT/$UNICORN_OUT_DIR"
+fi
 
-if [[ ! -f "$UNICORN_OUT_DIR/libunicorn.a" ]]; then
+if [[ ! -s "$UNICORN_OUT_DIR/libunicorn.a" ]]; then
     echo "==> [1/5] Building Unicorn-TCI static archive for iOS arm64"
     OUT_DIR="$UNICORN_OUT_DIR" IOS_DEPLOYMENT_TARGET="$IPHONEOS_DEPLOYMENT_TARGET" \
         "$REPO_ROOT/scripts/build-unicorn-tci-ios.sh"
 else
     echo "==> [1/5] Reusing cached Unicorn-TCI archive at $UNICORN_OUT_DIR/libunicorn.a"
+fi
+
+if [[ ! -s "$UNICORN_OUT_DIR/libunicorn.a" ]]; then
+    echo "error: expected Unicorn-TCI static archive not found at $UNICORN_OUT_DIR/libunicorn.a" >&2
+    exit 1
 fi
 
 export UNICORN_TCI_LIB_DIR="$UNICORN_OUT_DIR"
@@ -69,6 +77,7 @@ xcodebuild \
     -sdk iphoneos \
     -arch arm64 \
     -derivedDataPath "$DERIVED_DATA" \
+    UNICORN_TCI_LIB_DIR="$UNICORN_OUT_DIR" \
     CODE_SIGN_IDENTITY="" \
     CODE_SIGNING_REQUIRED=NO \
     CODE_SIGNING_ALLOWED=NO \
