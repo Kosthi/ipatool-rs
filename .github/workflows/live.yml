@@ -32,8 +32,10 @@ jobs:
           key: ${{ matrix.os }}
 
       # Not cached: the point is to prove the downloads still work.
+      # Serialized so heavy download/emulation tests don't contend on CPU or
+      # the shared test cache.
       - name: Run live tests
-        run: cargo test -p ipatool-core -- --ignored --nocapture live_
+        run: cargo test -p ipatool-core -- --ignored --nocapture --test-threads=1 live_
 
   report:
     name: Report

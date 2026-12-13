@@ -200,10 +200,15 @@ fn render_login_form(f: &mut Frame, app: &App_, area: Rect) {
         Paragraph::new(vec![
             Line::from(""),
             Line::from(Span::styled(
-                "  Credentials are stored in the system keychain.",
+                "  Credentials are stored in the system keychain, or in plain text",
                 theme::label(),
             )),
-        ]),
+            Line::from(Span::styled(
+                "  at ~/.ipatool/credentials.json when the keychain is unavailable.",
+                theme::label(),
+            )),
+        ])
+        .wrap(Wrap { trim: false }),
         chunks[8],
     );
 }

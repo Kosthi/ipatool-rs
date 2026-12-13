@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-08
+
+### 🐛 Bug Fixes
+
+- **credential:** add file fallback and avoid macOS Keychain prompts ([#30](https://github.com/Kosthi/ipatool-rs/issues/30)) [**BREAKING**]
+- **sap:** avoid concurrent cache write races and increase SAP call timeout
+### 📚 Documentation
+
+- add Telegram community group links
+- add Scoop bucket installation instructions for Windows
+### 🎨 Style
+
+- format library test with rustfmt
+### ⚙️ Miscellaneous
+
+- announce releases in the Telegram group
 ## [0.2.0] - 2026-11-30
 
 ### 🐛 Bug Fixes
@@ -133,6 +149,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - add installable release artifacts
 - add CI and release workflows
 - add commit convention and changelog tooling
+[0.3.0]: https://github.com/Kosthi/ipatool-rs/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Kosthi/ipatool-rs/compare/v0.1.9...v0.2.0
 [0.1.9]: https://github.com/Kosthi/ipatool-rs/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/Kosthi/ipatool-rs/compare/v0.1.7...v0.1.8

@@ -42,7 +42,7 @@ const MAX_OUTPUT: u64 = 16 << 20;
 
 /// Bounds on a single guest call, so a fault inside Apple's code cannot hang
 /// the process.
-const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const CALL_INSTRUCTION_LIMIT: usize = 100_000_000;
 
 /// CoreFP entry points the guest reaches through `dlsym`.
