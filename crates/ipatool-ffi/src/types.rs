@@ -1,0 +1,336 @@
+use std::sync::Arc;
+
+use ipatool_core::model::Account;
+use ipatool_core::model::app::App;
+use ipatool_core::model::storefront::country_code_from_store_front;
+use ipatool_core::ota::{OtaEvent, OtaServer, OtaSessionInfo};
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
+
+/// Signed-in Apple Account summary (never exposes raw password or token to UI).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAccountInfo {
+    pub email: String,
+    pub name: String,
+    pub directory_services_id: String,
+    pub store_front: String,
+    pub country_code: String,
+    pub pod: Option<String>,
+}
+
+impl From<&Account> for FfiAccountInfo {
+    fn from(account: &Account) -> Self {
+        let country_code = country_code_from_store_front(&account.store_front)
+            .unwrap_or("US")
+            .to_string();
+        let display_name = if account.name.trim().is_empty() {
+            account.email.clone()
+        } else {
+            account.name.clone()
+        };
+        Self {
+            email: account.email.clone(),
+            name: display_name,
+            directory_services_id: account.directory_services_id.clone(),
+            store_front: account.store_front.clone(),
+            country_code,
+            pod: account.pod.clone(),
+        }
+    }
+}
+
+/// Supported App Store country storefront entry.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiStorefront {
+    pub country_code: String,
+    pub store_front_id: String,
+}
+
+/// App Store search / lookup result enriched with artwork & metadata for mobile UI.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiApp {
+    pub id: i64,
+    pub bundle_id: String,
+    pub name: String,
+    pub version: Option<String>,
+    pub price: f64,
+    pub formatted_price: Option<String>,
+    pub seller_name: Option<String>,
+    pub artwork_url: Option<String>,
+    pub description: Option<String>,
+    pub release_notes: Option<String>,
+    pub file_size_bytes: Option<u64>,
+    pub minimum_os_version: Option<String>,
+    pub primary_genre: Option<String>,
+    pub average_rating: Option<f64>,
+    pub current_version_release_date: Option<String>,
+}
+
+impl From<App> for FfiApp {
+    fn from(app: App) -> Self {
+        let str_field = |keys: &[&str]| -> Option<String> {
+            keys.iter().find_map(|k| {
+                app.extra
+                    .get(*k)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            })
+        };
+
+        let file_size_bytes = app.extra.get("fileSizeBytes").and_then(|v| match v {
+            serde_json::Value::String(s) => s.trim().parse::<u64>().ok(),
+            serde_json::Value::Number(n) => n.as_u64(),
+            _ => None,
+        });
+
+        let average_rating = app
+            .extra
+            .get("averageUserRating")
+            .and_then(serde_json::Value::as_f64);
+
+        Self {
+            id: app.id,
+            bundle_id: app.bundle_id,
+            name: app.name,
+            version: app.version,
+            price: app.price,
+            formatted_price: str_field(&["formattedPrice"]),
+            seller_name: str_field(&["artistName", "sellerName"]),
+            artwork_url: str_field(&["artworkUrl512", "artworkUrl100", "artworkUrl60"]),
+            description: str_field(&["description"]),
+            release_notes: str_field(&["releaseNotes"]),
+            file_size_bytes,
+            minimum_os_version: str_field(&["minimumOsVersion"]),
+            primary_genre: str_field(&["primaryGenreName"]),
+            average_rating,
+            current_version_release_date: str_field(&["currentVersionReleaseDate"]),
+        }
+    }
+}
+
+/// Historical version entry for an App Store application.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiVersionEntry {
+    pub external_version_id: String,
+    pub display_version: Option<String>,
+    pub is_latest: bool,
+}
+
+/// Complete historical version list returned by Apple's download catalog.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiVersionList {
+    pub app_id: i64,
+    pub latest_external_version_id: Option<String>,
+    pub versions: Vec<FfiVersionEntry>,
+}
+
+/// Detailed version string and release date resolved via HTTP Range partial-ZIP inspection.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiVersionMetadata {
+    pub external_version_id: String,
+    pub bundle_short_version: Option<String>,
+    pub bundle_version: Option<String>,
+    pub release_date: Option<String>,
+}
+
+/// Stages emitted during `download_ipa`.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiDownloadStage {
+    Preparing,
+    PurchasingLicense,
+    Downloading {
+        received_bytes: u64,
+        total_bytes: Option<u64>,
+        bytes_per_sec: u64,
+    },
+    Patching,
+    Completed,
+}
+
+/// Callback implemented in Swift to receive live download progress updates.
+#[uniffi::export(with_foreign)]
+pub trait FfiDownloadProgressCallback: Send + Sync {
+    fn on_progress(&self, stage: FfiDownloadStage);
+}
+
+/// Thread-safe cancellation token allowing Swift UI to abort an in-flight download.
+#[derive(uniffi::Object)]
+pub struct FfiCancelToken {
+    inner: CancellationToken,
+}
+
+#[uniffi::export]
+impl FfiCancelToken {
+    #[uniffi::constructor]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: CancellationToken::new(),
+        })
+    }
+
+    pub fn cancel(&self) {
+        self.inner.cancel();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.is_cancelled()
+    }
+}
+
+impl FfiCancelToken {
+    pub(crate) fn token(&self) -> CancellationToken {
+        self.inner.clone()
+    }
+}
+
+/// Persisted record for a locally downloaded and patched `.ipa` package.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct FfiDownloadedIpa {
+    pub id: String,
+    pub app_id: i64,
+    pub display_name: String,
+    pub bundle_id: String,
+    pub version: String,
+    pub build_version: Option<String>,
+    pub external_version_id: Option<String>,
+    pub artwork_url: Option<String>,
+    pub apple_id: Option<String>,
+    pub file_path: String,
+    pub file_size: u64,
+    pub downloaded_at_unix: i64,
+    pub has_sinf: bool,
+}
+
+/// Session endpoints and metadata for a running loopback `OtaServer` (`127.0.0.1` / `localhost`).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiOtaSessionInfo {
+    pub port: u16,
+    pub token: String,
+    pub manifest_url: String,
+    pub itms_url: String,
+    pub ca_url: String,
+    pub ipa_url: String,
+    /// Plain HTTP loopback IPA URL (`http://127.0.0.1:{port}/{token}/app.ipa`) for
+    /// CA-free installation via TrollStore (`apple-magnifier://install?url=...`).
+    pub http_ipa_url: String,
+    /// HTTPS probe endpoint (`https://localhost:{port}/{token}/ping`) used by iOS
+    /// `URLSession` to verify system Root CA trust before launching `itms-services://`.
+    pub ping_url: String,
+    pub landing_url: String,
+    pub ca_fingerprint: String,
+    pub display_name: String,
+    pub bundle_id: String,
+    pub bundle_version: String,
+    pub file_size: u64,
+}
+
+impl From<&OtaSessionInfo> for FfiOtaSessionInfo {
+    fn from(info: &OtaSessionInfo) -> Self {
+        let ping_url = format!("https://{}:{}/{}/ping", info.host, info.port, info.token);
+        let http_ipa_url = format!("http://127.0.0.1:{}/{}/app.ipa", info.port, info.token);
+        Self {
+            port: info.port,
+            token: info.token.clone(),
+            manifest_url: info.manifest_url.clone(),
+            itms_url: info.itms_url.clone(),
+            ca_url: info.ca_cert_url.clone(),
+            ipa_url: info.ipa_url.clone(),
+            http_ipa_url,
+            ping_url,
+            landing_url: info.landing_url.clone(),
+            ca_fingerprint: info.ca_fingerprint.clone(),
+            display_name: info.metadata.display_name.clone(),
+            bundle_id: info.metadata.bundle_id.clone(),
+            bundle_version: info.metadata.bundle_version.clone(),
+            file_size: info.metadata.file_size,
+        }
+    }
+}
+
+/// Lifecycle & byte-level progress events emitted by the local `OtaServer`.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiOtaEvent {
+    LandingVisited,
+    CaDownloaded,
+    HttpsVerified,
+    ManifestRequested,
+    TransferStarted {
+        total_bytes: u64,
+    },
+    TransferProgress {
+        sent_bytes: u64,
+        total_bytes: u64,
+        bytes_per_sec: u64,
+    },
+    TransferComplete {
+        total_bytes: u64,
+    },
+}
+
+impl From<OtaEvent> for FfiOtaEvent {
+    fn from(ev: OtaEvent) -> Self {
+        match ev {
+            OtaEvent::LandingVisited => Self::LandingVisited,
+            OtaEvent::CaDownloaded => Self::CaDownloaded,
+            OtaEvent::HttpsVerified => Self::HttpsVerified,
+            OtaEvent::ManifestRequested => Self::ManifestRequested,
+            OtaEvent::TransferStarted { total } => Self::TransferStarted { total_bytes: total },
+            OtaEvent::TransferProgress {
+                sent,
+                total,
+                bytes_per_sec,
+            } => Self::TransferProgress {
+                sent_bytes: sent,
+                total_bytes: total,
+                bytes_per_sec,
+            },
+            OtaEvent::TransferComplete { total } => Self::TransferComplete { total_bytes: total },
+        }
+    }
+}
+
+/// Callback implemented in Swift to observe `installd` / TrollStore OTA transfer events.
+#[uniffi::export(with_foreign)]
+pub trait FfiOtaEventCallback: Send + Sync {
+    fn on_event(&self, event: FfiOtaEvent);
+}
+
+/// Handle controlling a running loopback `OtaServer`.
+#[derive(uniffi::Object)]
+pub struct FfiOtaServerHandle {
+    info: FfiOtaSessionInfo,
+    server: Mutex<Option<OtaServer>>,
+}
+
+impl FfiOtaServerHandle {
+    pub(crate) fn new(server: OtaServer) -> Arc<Self> {
+        let info = FfiOtaSessionInfo::from(server.info());
+        Arc::new(Self {
+            info,
+            server: Mutex::new(Some(server)),
+        })
+    }
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl FfiOtaServerHandle {
+    pub fn info(&self) -> FfiOtaSessionInfo {
+        self.info.clone()
+    }
+
+    /// Signals graceful shutdown and awaits completion of any in-flight HTTP/TLS transfers.
+    pub async fn shutdown(&self) {
+        let taken = self.server.lock().await.take();
+        if let Some(srv) = taken {
+            let _ = crate::run_on_tokio(async move {
+                srv.shutdown();
+                srv.stopped().await;
+                Ok(())
+            })
+            .await;
+        }
+    }
+}

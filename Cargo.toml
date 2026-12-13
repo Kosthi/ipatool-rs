@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ipatool-core", "crates/ipatool-cli"]
+members = ["crates/ipatool-core", "crates/ipatool-cli", "crates/ipatool-ffi"]
 
 [workspace.package]
 edition = "2024"

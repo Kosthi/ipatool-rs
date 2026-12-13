@@ -1,0 +1,45 @@
+[package]
+name = "ipatool-ffi"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "UniFFI mobile bindings for ipatool-core (iOS / Swift)."
+repository.workspace = true
+publish = false
+
+[lib]
+name = "ipatool_ffi"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen-cli"]
+
+[features]
+default = []
+unicorn-tci = ["ipatool-core/unicorn-tci"]
+bindgen-cli = ["uniffi/cli"]
+
+[dependencies]
+tokio.workspace = true
+tokio-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+time.workspace = true
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "cookies", "stream"] }
+uniffi = { version = "0.33", features = ["tokio"] }
+
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+ipatool-core = { path = "../ipatool-core" }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+ipatool-core = { path = "../ipatool-core", default-features = false, features = ["unicorn-tci"] }
+
+[dev-dependencies]
+plist = "1"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
