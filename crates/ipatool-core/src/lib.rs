@@ -7,4 +7,5 @@ pub mod fs_util;
 pub mod guid;
 pub mod ipa;
 pub mod model;
+pub mod ota;
 pub mod sap;

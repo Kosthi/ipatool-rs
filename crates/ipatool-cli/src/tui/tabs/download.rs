@@ -19,7 +19,7 @@ pub fn render(f: &mut Frame, app: &mut App_, area: Rect) {
             Line::from(""),
             Line::from(Span::styled("  No active downloads.", theme::label())),
             Line::from(Span::styled(
-                "  Search for an app and press d to download.",
+                "  Search for an app and press d to download or i to install.",
                 theme::label(),
             )),
         ];
@@ -43,16 +43,22 @@ pub fn render(f: &mut Frame, app: &mut App_, area: Rect) {
                     let empty = bar_width.saturating_sub(filled);
                     let bar = format!("{}{}", "█".repeat(filled), "░".repeat(empty),);
 
+                    let auto_hint = if dl.auto_install {
+                        "  [OTA queued]"
+                    } else {
+                        ""
+                    };
                     let line = Line::from(vec![
                         Span::styled(format!("  {}", dl.app_name), theme::value()),
                         Span::styled("  ", theme::label()),
                         Span::styled(bar, theme::progress_gauge()),
                         Span::styled(
                             format!(
-                                "  {} / {} ({}%)",
+                                "  {} / {} ({}%){}",
                                 format_bytes(dl.progress),
                                 format_bytes(dl.total),
-                                pct
+                                pct,
+                                auto_hint
                             ),
                             theme::label(),
                         ),
@@ -85,11 +91,27 @@ pub fn render(f: &mut Frame, app: &mut App_, area: Rect) {
                         _ => theme::label(),
                     };
 
-                    let line = Line::from(vec![
+                    let mut spans = vec![
                         Span::styled(format!("  {}", dl.app_name), theme::value()),
                         Span::styled(" — ", theme::label()),
                         Span::styled(dl.stage.to_string(), status_style),
-                    ]);
+                    ];
+                    if dl.stage == DownloadStage::Complete {
+                        spans.push(Span::styled(
+                            "  (press i to wireless install)",
+                            theme::label(),
+                        ));
+                    } else if dl.auto_install
+                        && matches!(
+                            dl.stage,
+                            DownloadStage::Queued
+                                | DownloadStage::Purchasing
+                                | DownloadStage::Patching
+                        )
+                    {
+                        spans.push(Span::styled("  [OTA queued]", theme::label()));
+                    }
+                    let line = Line::from(spans);
                     ListItem::new(line)
                 }
             }

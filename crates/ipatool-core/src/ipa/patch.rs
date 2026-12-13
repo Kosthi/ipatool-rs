@@ -5,7 +5,27 @@ use std::path::Path;
 use crate::api::download::{DownloadItem, Sinf};
 use crate::error::IpaError;
 
+/// Writes the patched IPA to a sibling `.partial` file and renames it onto `dest` only once
+/// it is complete, so `dest` never holds a half-written or failed archive.
 pub fn patch_ipa(
+    src: &Path,
+    dest: &Path,
+    item: &DownloadItem,
+    email: &str,
+) -> Result<(), IpaError> {
+    let temp = dest.with_extension("ipa.partial");
+    if let Err(e) = write_patched_ipa(src, &temp, item, email) {
+        std::fs::remove_file(&temp).ok();
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&temp, dest) {
+        std::fs::remove_file(&temp).ok();
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+fn write_patched_ipa(
     src: &Path,
     dest: &Path,
     item: &DownloadItem,
@@ -410,6 +430,47 @@ mod tests {
         .unwrap_err();
 
         assert!(err.to_string().contains("sinf count mismatch"));
+
+        std::fs::remove_file(src).ok();
+        std::fs::remove_file(dest).ok();
+    }
+
+    #[test]
+    fn failed_patch_leaves_no_dest_or_partial_file() {
+        let src = temp_path("src-failed-atomic");
+        let dest = temp_path("dest-failed-atomic");
+        write_base_ipa(&src, Some(&["SC_Info/DemoExec.sinf", "SC_Info/Extra.sinf"]));
+
+        patch_ipa(
+            &src,
+            &dest,
+            &item_with_sinfs(vec![sinf(b"only-one")]),
+            "user@example.com",
+        )
+        .unwrap_err();
+
+        assert!(!dest.exists());
+        assert!(!dest.with_extension("ipa.partial").exists());
+
+        std::fs::remove_file(src).ok();
+    }
+
+    #[test]
+    fn failed_patch_keeps_existing_dest_intact() {
+        let src = temp_path("src-failed-keep");
+        let dest = temp_path("dest-failed-keep");
+        write_base_ipa(&src, Some(&["SC_Info/DemoExec.sinf", "SC_Info/Extra.sinf"]));
+        std::fs::write(&dest, b"previous good ipa").unwrap();
+
+        patch_ipa(
+            &src,
+            &dest,
+            &item_with_sinfs(vec![sinf(b"only-one")]),
+            "user@example.com",
+        )
+        .unwrap_err();
+
+        assert_eq!(std::fs::read(&dest).unwrap(), b"previous good ipa");
 
         std::fs::remove_file(src).ok();
         std::fs::remove_file(dest).ok();

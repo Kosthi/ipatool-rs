@@ -71,6 +71,20 @@ enum Commands {
         #[command(subcommand)]
         action: VersionAction,
     },
+    /// Wirelessly install a local IPA onto an iPhone/iPad over LAN via QR code (itms-services://)
+    Install {
+        /// Path to the local .ipa file
+        ipa: PathBuf,
+        /// Override LAN IP address or hostname advertised in the QR code and TLS certificate
+        #[arg(long)]
+        host: Option<String>,
+        /// TCP port to listen on (defaults to 8443, falling back to an available OS port)
+        #[arg(short, long)]
+        port: Option<u16>,
+        /// Exit automatically after the first completed IPA transfer
+        #[arg(long)]
+        once: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -123,6 +137,17 @@ async fn main() -> Result<()> {
     let Some(command) = cli.command else {
         return tui::run().await;
     };
+
+    if let Commands::Install {
+        ipa,
+        host,
+        port,
+        once,
+    } = command
+    {
+        return commands::install::install(ipa, host, port, once, cli.non_interactive, cli.format)
+            .await;
+    }
 
     let machine = guid::generate_machine_identity().context("failed to generate GUID")?;
 
@@ -223,6 +248,7 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Commands::Install { .. } => unreachable!(),
     }
 
     client.save_cookies(&cookie_path).ok();
