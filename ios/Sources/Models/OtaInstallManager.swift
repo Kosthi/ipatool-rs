@@ -99,7 +99,7 @@ final class OtaInstallManager: ObservableObject {
             }
 
             phase = .promptingSystemInstall
-            UIApplication.shared.open(magnifierUrl)
+            _ = await UIApplication.shared.open(magnifierUrl)
         }
     }
 
