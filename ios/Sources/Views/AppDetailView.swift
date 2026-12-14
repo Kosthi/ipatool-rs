@@ -48,6 +48,11 @@ struct AppDetailView: View {
                         .font(.title3.weight(.bold))
                         .fixedSize(horizontal: false, vertical: true)
 
+                    PlatformBadgePill(
+                        platform: app.platform,
+                        packageFormat: app.platform == .macos ? .pkg : .ipa
+                    )
+
                     if let seller = app.sellerName {
                         Text(seller)
                             .font(.subheadline)
@@ -77,7 +82,10 @@ struct AppDetailView: View {
                 Spacer()
                 statPill(title: L10n.tr("detail.stat.size"), value: app.fileSizeBytes.map(Formatters.bytes) ?? "—")
                 Spacer()
-                statPill(title: L10n.tr("detail.stat.min_os"), value: app.minimumOsVersion.map { "iOS \($0)+" } ?? "—")
+                statPill(
+                    title: L10n.tr("detail.stat.min_os"),
+                    value: app.minimumOsVersion.map { "\(app.platform.osVersionPrefix) \($0)+" } ?? "—"
+                )
                 Spacer()
                 statPill(
                     title: L10n.tr("detail.stat.price"),
@@ -101,6 +109,19 @@ struct AppDetailView: View {
         }
     }
 
+    private var downloadLatestButtonTitle: String {
+        if app.platform == .macos {
+            if let ver = app.version {
+                return L10n.fmt("detail.action.download_latest_pkg_version", ver)
+            }
+            return L10n.tr("detail.action.download_latest_pkg")
+        }
+        if let ver = app.version {
+            return L10n.fmt("detail.action.download_latest_version", ver)
+        }
+        return L10n.tr("detail.action.download_latest")
+    }
+
     private var actionButtons: some View {
         VStack(spacing: 10) {
             Button {
@@ -108,16 +129,33 @@ struct AppDetailView: View {
             } label: {
                 HStack {
                     Image(systemName: "arrow.down.circle.fill")
-                    Text(
-                        app.version.map { L10n.fmt("detail.action.download_latest_version", $0) }
-                            ?? L10n.tr("detail.action.download_latest")
-                    )
-                    .fontWeight(.semibold)
+                    Text(downloadLatestButtonTitle)
+                        .fontWeight(.semibold)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 6)
             }
             .buttonStyle(.borderedProminent)
+
+            if !app.platform.supportsLocalIosInstall {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Text(
+                        L10n.fmt(
+                            "detail.export_only_notice",
+                            Formatters.packageBadgeLabel(
+                                platform: app.platform,
+                                format: app.platform == .macos ? .pkg : .ipa
+                            ),
+                            app.platform.localizedTitle
+                        )
+                    )
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                }
+            }
 
             if app.price <= 0.0 {
                 Button {
@@ -287,7 +325,7 @@ struct AppDetailView: View {
         isClaimingLicense = true
         Task {
             do {
-                try await core.purchaseLicense(appId: app.id)
+                try await core.purchaseLicense(appId: app.id, platform: app.platform)
                 isClaimingLicense = false
                 store.alertMessage = L10n.fmt("detail.license_claimed_message", app.name)
             } catch {
@@ -309,7 +347,11 @@ struct AppDetailView: View {
 
         Task {
             do {
-                let out = try await core.listVersions(appId: app.id, autoPurchase: app.price <= 0.0)
+                let out = try await core.listVersions(
+                    appId: app.id,
+                    platform: app.platform,
+                    autoPurchase: app.price <= 0.0
+                )
                 versionList = out
                 isLoadingVersions = false
             } catch {
@@ -327,7 +369,8 @@ struct AppDetailView: View {
             do {
                 let meta = try await core.getVersionMetadata(
                     appId: app.id,
-                    externalVersionId: externalId
+                    externalVersionId: externalId,
+                    platform: app.platform
                 )
                 resolvedMetadata[externalId] = meta
                 inspectingIds.remove(externalId)

@@ -77,6 +77,7 @@ mod tests {
             apple_id: None,
             external_version_id: None,
             has_sinf: true,
+            platform: None,
         };
 
         let ipa_url = "https://192.168.1.23:8443/k9x2m4/app.ipa";

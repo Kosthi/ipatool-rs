@@ -5,7 +5,7 @@ use time::format_description::well_known::Rfc3339;
 
 use crate::client::AppleClient;
 use crate::error::{ClientError, StoreError};
-use crate::model::Account;
+use crate::model::{Account, PackageFormat, Platform};
 
 #[derive(Debug, Serialize)]
 pub struct ListVersionsOutput {
@@ -34,8 +34,19 @@ pub async fn list_versions(
     app_id: i64,
     account: &Account,
 ) -> Result<ListVersionsOutput, ClientError> {
-    let dict =
-        crate::api::download::fetch_download_product_dict(client, app_id, account, None).await?;
+    list_versions_for_platform(client, app_id, account, Platform::IPhone).await
+}
+
+pub async fn list_versions_for_platform(
+    client: &AppleClient,
+    app_id: i64,
+    account: &Account,
+    platform: Platform,
+) -> Result<ListVersionsOutput, ClientError> {
+    let dict = crate::api::download::fetch_download_product_dict_for_platform(
+        client, app_id, account, None, platform,
+    )
+    .await?;
     list_versions_from_response_dict(app_id, &dict)
 }
 
@@ -153,9 +164,35 @@ pub async fn get_version_metadata(
     account: &Account,
     external_version_id: &str,
 ) -> Result<VersionMetadata, ClientError> {
-    let item =
-        crate::api::download::get_download_info(client, app_id, account, Some(external_version_id))
-            .await?;
+    get_version_metadata_for_platform(
+        client,
+        app_id,
+        account,
+        external_version_id,
+        Platform::IPhone,
+    )
+    .await
+}
+
+pub async fn get_version_metadata_for_platform(
+    client: &AppleClient,
+    app_id: i64,
+    account: &Account,
+    external_version_id: &str,
+    platform: Platform,
+) -> Result<VersionMetadata, ClientError> {
+    let item = crate::api::download::get_download_info_for_platform(
+        client,
+        app_id,
+        account,
+        Some(external_version_id),
+        platform,
+    )
+    .await?;
+
+    if item.resolved_package_format(platform)? == PackageFormat::Pkg {
+        return version_metadata_from_download_metadata(item.metadata);
+    }
 
     let info = crate::ipa::partial_zip::read_remote_info_plist(client.http(), &item.url)
         .await
@@ -164,6 +201,30 @@ pub async fn get_version_metadata(
         })?;
 
     version_metadata_from_info_plist(&info.plist, info.modified, item.metadata)
+}
+
+fn version_metadata_from_download_metadata(
+    extra: HashMap<String, plist::Value>,
+) -> Result<VersionMetadata, ClientError> {
+    let bundle_short_version = extra
+        .get("bundleShortVersionString")
+        .and_then(metadata_value_to_string);
+    let bundle_version = extra
+        .get("bundleVersion")
+        .and_then(metadata_value_to_string);
+    let release_date = match extra
+        .get("releaseDate")
+        .or_else(|| extra.get("ReleaseDate"))
+    {
+        Some(v) => Some(parse_release_date_value(v)?),
+        None => None,
+    };
+    Ok(VersionMetadata {
+        bundle_short_version,
+        bundle_version,
+        release_date,
+        extra,
+    })
 }
 
 fn version_metadata_from_info_plist(

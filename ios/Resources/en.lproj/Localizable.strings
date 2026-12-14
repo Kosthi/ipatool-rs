@@ -4,9 +4,24 @@
 "common.cancel" = "Cancel";
 "common.close" = "Close";
 "common.retry" = "Retry";
+"common.resume" = "Resume";
+"common.remove" = "Remove";
 "common.refresh" = "Refresh";
 "common.delete" = "Delete";
 "common.free" = "Free";
+
+/* Platforms */
+"platform.iphone" = "iPhone";
+"platform.ipad" = "iPad";
+"platform.appletv" = "tvOS";
+"platform.macos" = "macOS";
+"platform.visionos" = "visionOS";
+"platform.badge.macos_pkg" = "macOS · PKG";
+"platform.os_prefix.iphone" = "iOS";
+"platform.os_prefix.ipad" = "iPadOS";
+"platform.os_prefix.appletv" = "tvOS";
+"platform.os_prefix.macos" = "macOS";
+"platform.os_prefix.visionos" = "visionOS";
 
 /* Root Tabs */
 "tab.search" = "Search";
@@ -66,11 +81,13 @@
 "search.nav_title" = "App Store Search";
 "search.prompt" = "App name or Bundle ID (com.example.app)";
 "search.loading" = "Searching %@ App Store…";
+"search.loading_platform" = "Searching %@ (%@) App Store…";
+"search.platform_selector_accessibility" = "Target Platform";
 "search.failed_title" = "Search Failed";
 "search.empty.no_results_title" = "No Matching Apps Found";
-"search.empty.no_results_subtitle" = "Try switching the storefront region in the top-right corner (current: %@) or enter an exact Bundle ID.";
+"search.empty.no_results_subtitle" = "Try switching the platform or storefront region in the top-right corner (current: %@) or enter an exact Bundle ID.";
 "search.empty.initial_title" = "Search Official App Store Apps";
-"search.empty.initial_subtitle" = "No Jailbreak · Zero-JIT (Unicorn-TCI) · Historical Version Downgrades & 127.0.0.1 Loopback Install.";
+"search.empty.initial_subtitle" = "iPhone · iPad · tvOS · macOS (.pkg) · visionOS — Zero-JIT (Unicorn-TCI), Historical Downgrades & Resumable Downloads.";
 "search.row.download_accessibility" = "Download %@";
 
 "storefront.nav_title" = "Select Storefront";
@@ -89,11 +106,14 @@
 "detail.stat.price" = "Price";
 "detail.action.download_latest" = "Download Latest IPA";
 "detail.action.download_latest_version" = "Download Latest IPA (v%@)";
+"detail.action.download_latest_pkg" = "Download Latest PKG";
+"detail.action.download_latest_pkg_version" = "Download Latest PKG (v%@)";
 "detail.action.claim_free_license" = "Claim Free App License Only";
+"detail.export_only_notice" = "%@ packages are saved locally for AirDrop or Files export to your %@ device.";
 "detail.versions.title" = "Version History & Downgrade";
 "detail.versions.load_button" = "Fetch Versions";
 "detail.versions.empty" = "No historical version list returned for this app.";
-"detail.versions.count_hint" = "%@ archived versions found (tap \"Resolve\" to inspect exact version & release date via HTTP Range):";
+"detail.versions.count_hint" = "%@ archived versions found (tap \"Resolve\" to inspect exact version & release date):";
 "detail.versions.login_hint" = "Requires a signed-in Apple ID. Tap \"Fetch Versions\" to retrieve all archived App Store version IDs and download any older build.";
 "detail.versions.build_id" = "Build ID %@";
 "detail.versions.latest_badge" = "LATEST";
@@ -105,26 +125,36 @@
 "detail.auth_required_for_versions" = "Please sign in to your Apple ID before fetching version history.";
 
 /* Downloads & OTA Install */
-"download.auth_required_message" = "Please sign in to your Apple ID before downloading IPAs.";
+"download.auth_required_message" = "Please sign in to your Apple ID before downloading packages.";
 "download.version_latest_fallback" = "Latest";
 "download.failed_message" = "Failed to download \"%@\": %@";
 "download.stage.initializing" = "Preparing download request…";
 "download.stage.preparing" = "Requesting signed download URL from App Store…";
 "download.stage.purchasing_license" = "Claiming free App Store license…";
-"download.stage.downloading" = "Streaming IPA download…";
-"download.stage.patching" = "Injecting SINF & iTunesMetadata in place…";
+"download.stage.downloading" = "Streaming package download…";
+"download.stage.retrying" = "Network interrupted — auto-resuming (%@/%@)…";
+"download.stage.paused_failed" = "Download interrupted — partial data saved";
+"download.stage.patching" = "Finalizing package in place…";
 "download.stage.completed" = "Completed";
 
 "downloads.nav_title" = "Downloads & Install";
 "downloads.ota.section" = "Local Loopback OTA Session (127.0.0.1)";
-"downloads.active.section" = "Downloading (%@)";
+"downloads.active.section" = "Downloads Queue (%@)";
 "downloads.active.cancel_accessibility" = "Cancel Download";
+"downloads.active.pause_accessibility" = "Pause Download";
+"downloads.active.resume_button" = "Resume";
+"downloads.active.remove_button" = "Remove";
 "downloads.completed.section" = "Ready IPAs (%@)";
-"downloads.completed.empty_row" = "No downloaded IPA packages yet";
+"downloads.completed.section_packages" = "Ready Packages (%@)";
+"downloads.completed.empty_row" = "No downloaded packages yet";
 "downloads.empty.title" = "No Downloads Yet";
-"downloads.empty.subtitle" = "IPAs downloaded from Search are patched in place with your SINF signature and can be installed directly via 127.0.0.1 loopback OTA or exported to Files.";
+"downloads.empty.subtitle" = "iPhone & iPad IPAs can be installed directly via 127.0.0.1 loopback OTA, while tvOS, macOS (.pkg), and visionOS packages can be exported or AirDropped.";
 "downloads.row.install_ota" = "Install";
+"downloads.row.install_disabled" = "Install Unavailable";
 "downloads.row.export" = "Export";
+"downloads.row.export_share" = "Export / Share";
+"downloads.row.non_ios_hint_pkg" = "macOS .pkg installer — AirDrop or export to install on a Mac.";
+"downloads.row.non_ios_hint_ipa" = "%@ .ipa package — AirDrop or export to install on %@.";
 
 "downloads.ota.default_title" = "Local OTA Server";
 "downloads.ota.starting_server" = "Starting 127.0.0.1 local HTTPS OTA server…";
@@ -139,6 +169,7 @@
 "ota.error.core_uninitialized" = "Core service is not initialized.";
 "ota.error.trollstore_url_failed" = "Failed to construct TrollStore install URL.";
 "ota.error.invalid_itms_url" = "Invalid itms-services install URL.";
+"ota.error.unsupported_platform" = "Local iPhone installation only supports iPhone and iPad .ipa packages. Use Export / Share for macOS, tvOS, or visionOS packages.";
 
 /* CA Trust Guide Sheet */
 "ca_guide.nav_title" = "CA Certificate Setup";

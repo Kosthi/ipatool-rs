@@ -22,14 +22,20 @@ struct DownloadsTabView: View {
                         if !store.activeDownloads.isEmpty {
                             Section(L10n.fmt("downloads.active.section", store.activeDownloads.count)) {
                                 ForEach(store.activeDownloads) { task in
-                                    ActiveDownloadRow(task: task) {
-                                        store.cancelActiveDownload(id: task.id)
-                                    }
+                                    ActiveDownloadRow(
+                                        task: task,
+                                        onResume: {
+                                            store.resumeDownload(id: task.id)
+                                        },
+                                        onCancelOrRemove: {
+                                            store.cancelAndRemoveActiveDownload(id: task.id)
+                                        }
+                                    )
                                 }
                             }
                         }
 
-                        Section(L10n.fmt("downloads.completed.section", store.completedDownloads.count)) {
+                        Section(L10n.fmt("downloads.completed.section_packages", store.completedDownloads.count)) {
                             if store.completedDownloads.isEmpty {
                                 Text(L10n.tr("downloads.completed.empty_row"))
                                     .font(.subheadline)
@@ -104,17 +110,24 @@ struct DownloadsTabView: View {
 
 private struct ActiveDownloadRow: View {
     let task: ActiveDownloadTask
-    let onCancel: () -> Void
+    let onResume: () -> Void
+    let onCancelOrRemove: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
                 AppArtworkView(urlString: task.artworkUrl, size: 46)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(task.appName)
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(task.appName)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                        PlatformBadgePill(
+                            platform: task.platform,
+                            packageFormat: task.platform == .macos ? .pkg : .ipa
+                        )
+                    }
                     Text("\(task.bundleId) · \(task.versionLabel)")
                         .font(.caption2)
                         .foregroundColor(.secondary)
@@ -123,25 +136,29 @@ private struct ActiveDownloadRow: View {
 
                 Spacer()
 
-                Button(role: .destructive) {
-                    onCancel()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.title3)
-                        .foregroundColor(.secondary)
+                if !task.isResumableFailure {
+                    Button(role: .destructive) {
+                        onCancelOrRemove()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.title3)
+                            .foregroundColor(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel(L10n.tr("downloads.active.cancel_accessibility"))
                 }
-                .buttonStyle(.borderless)
-                .accessibilityLabel(L10n.tr("downloads.active.cancel_accessibility"))
             }
 
             if let fraction = task.fractionCompleted {
                 ProgressView(value: fraction, total: 1.0)
-            } else {
+                    .tint(task.isResumableFailure ? .orange : (task.isRetrying ? .orange : .accentColor))
+            } else if !task.isResumableFailure {
                 ProgressView()
             }
 
             HStack {
                 Text(task.stageText)
+                    .foregroundColor(task.isRetrying ? .orange : .secondary)
                     .lineLimit(1)
                 Spacer()
                 if let total = task.totalBytes, total > 0 {
@@ -151,13 +168,46 @@ private struct ActiveDownloadRow: View {
                     Text(Formatters.bytes(task.receivedBytes))
                         .font(.caption2.monospacedDigit())
                 }
-                if task.bytesPerSec > 0 {
+                if task.bytesPerSec > 0 && !task.isResumableFailure {
                     Text("· \(Formatters.speed(task.bytesPerSec))")
                         .font(.caption2.monospacedDigit())
                 }
             }
             .font(.caption2)
             .foregroundColor(.secondary)
+
+            if let failure = task.failureMessage {
+                Text(failure)
+                    .font(.caption2)
+                    .foregroundColor(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: 8) {
+                    Button {
+                        onResume()
+                    } label: {
+                        Label(
+                            L10n.tr("downloads.active.resume_button"),
+                            systemImage: "arrow.clockwise.circle.fill"
+                        )
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+
+                    Button(role: .destructive) {
+                        onCancelOrRemove()
+                    } label: {
+                        Label(
+                            L10n.tr("downloads.active.remove_button"),
+                            systemImage: "trash"
+                        )
+                        .font(.caption)
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .padding(.top, 2)
+            }
         }
         .padding(.vertical, 4)
     }
@@ -270,6 +320,18 @@ private struct CompletedIpaRow: View {
     let onInstallTrollStore: () -> Void
     let onShare: () -> Void
 
+    private var canInstallLocally: Bool {
+        item.supportsLocalIosInstall && item.packageFormat == .ipa
+    }
+
+    private var nonIosExportHint: String {
+        if item.packageFormat == .pkg || item.platform == .macos {
+            return L10n.tr("downloads.row.non_ios_hint_pkg")
+        }
+        let platTitle = item.platform.localizedTitle
+        return L10n.fmt("downloads.row.non_ios_hint_ipa", platTitle, platTitle)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 12) {
@@ -280,6 +342,12 @@ private struct CompletedIpaRow: View {
                         Text(item.displayName)
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
+
+                        PlatformBadgePill(
+                            platform: item.platform,
+                            packageFormat: item.packageFormat
+                        )
+
                         if item.hasSinf {
                             Text("SINF")
                                 .font(.system(size: 9, weight: .bold))
@@ -310,34 +378,58 @@ private struct CompletedIpaRow: View {
                 }
             }
 
-            HStack(spacing: 8) {
-                Button {
-                    onInstallOta()
-                } label: {
-                    Label(L10n.tr("downloads.row.install_ota"), systemImage: "iphone.and.arrow.forward")
-                        .font(.caption.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
+            if !canInstallLocally {
+                Text(nonIosExportHint)
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            }
 
-                if isTrollStoreAvailable {
+            HStack(spacing: 8) {
+                if canInstallLocally {
                     Button {
-                        onInstallTrollStore()
+                        onInstallOta()
                     } label: {
-                        Label("TrollStore", systemImage: "bolt.shield.fill")
+                        Label(L10n.tr("downloads.row.install_ota"), systemImage: "iphone.and.arrow.forward")
                             .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+
+                    if isTrollStoreAvailable {
+                        Button {
+                            onInstallTrollStore()
+                        } label: {
+                            Label("TrollStore", systemImage: "bolt.shield.fill")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.purple)
+                    }
+
+                    Button {
+                        onShare()
+                    } label: {
+                        Label(L10n.tr("downloads.row.export"), systemImage: "square.and.arrow.up")
+                            .font(.caption)
                     }
                     .buttonStyle(.bordered)
-                    .tint(.purple)
-                }
+                } else {
+                    Button {} label: {
+                        Label(L10n.tr("downloads.row.install_disabled"), systemImage: "iphone.slash")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(true)
 
-                Button {
-                    onShare()
-                } label: {
-                    Label(L10n.tr("downloads.row.export"), systemImage: "square.and.arrow.up")
-                        .font(.caption)
+                    Button {
+                        onShare()
+                    } label: {
+                        Label(L10n.tr("downloads.row.export_share"), systemImage: "square.and.arrow.up")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
                 }
-                .buttonStyle(.bordered)
             }
         }
         .padding(.vertical, 4)

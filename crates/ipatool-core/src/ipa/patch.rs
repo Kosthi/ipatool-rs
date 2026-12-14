@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::api::download::{DownloadItem, Sinf};
 use crate::error::IpaError;
+use crate::model::{PackageFormat, Platform};
 
 const ZIP_LOCAL_FILE_HEADER_SIG: u32 = 0x0403_4b50;
 const ZIP_CENTRAL_DIR_HEADER_SIG: u32 = 0x0201_4b50;
@@ -13,15 +14,16 @@ const ZIP_EOCD64_LOCATOR_SIG: u32 = 0x0706_4b50;
 const ZIP64_EXTRA_HEADER_ID: u16 = 0x0001;
 const DEFAULT_DOS_DATE_1980_01_01: u16 = 0x0021;
 
-/// Writes the patched IPA to a sibling `.partial` file and renames it onto `dest` only once
-/// it is complete, so `dest` never holds a half-written or failed archive.
+/// Writes the patched IPA to a sibling `.patch-tmp` file and renames it onto `dest` only once
+/// it is complete, so `dest` never holds a half-written or failed archive and never collides
+/// with `.partial` resumable download staging files.
 pub fn patch_ipa(
     src: &Path,
     dest: &Path,
     item: &DownloadItem,
     email: &str,
 ) -> Result<(), IpaError> {
-    let temp = dest.with_extension("ipa.partial");
+    let temp = PathBuf::from(format!("{}.patch-tmp", dest.display()));
     if let Err(e) = write_patched_ipa(src, &temp, item, email) {
         std::fs::remove_file(&temp).ok();
         return Err(e);
@@ -31,6 +33,71 @@ pub fn patch_ipa(
         return Err(e.into());
     }
     Ok(())
+}
+
+/// Validates that the top-level `Payload/<App>.app/Info.plist` inside `ipa_path` matches the
+/// requested [`Platform`] slice (for example rejecting an `iPhoneOS` slice when `Platform::AppleTV`
+/// was requested).
+pub fn validate_ipa_platform_slice(
+    ipa_path: &Path,
+    expected_platform: Platform,
+) -> Result<(), IpaError> {
+    let file = std::fs::File::open(ipa_path)?;
+    let mut zip = zip::ZipArchive::new(file)?;
+    let app_dir = find_app_dir(&mut zip)?;
+    let info_plist_path = format!("{app_dir}Info.plist");
+    let mut entry = zip.by_name(&info_plist_path)?;
+    let mut buf = Vec::new();
+    entry.read_to_end(&mut buf)?;
+    drop(entry);
+
+    let dict: plist::Dictionary =
+        plist::from_bytes(&buf).map_err(|e| IpaError::Other(format!("Info.plist: {e}")))?;
+
+    if !expected_platform.matches_info_plist_slice(&dict) {
+        let detected = Platform::detect_from_info_plist(&dict)
+            .map(Platform::display_name)
+            .unwrap_or("unknown");
+        return Err(IpaError::Other(format!(
+            "downloaded IPA slice targets {detected} rather than requested {} platform",
+            expected_platform.display_name()
+        )));
+    }
+    Ok(())
+}
+
+/// Finalizes a completed `.partial` download into `final_dest_path`:
+/// - [`PackageFormat::Pkg`] (macOS `.pkg`): skips IPA ZIP `sinf`/`iTunesMetadata.plist`
+///   injection completely and atomically moves `staged_partial_path` directly onto `final_dest_path`.
+/// - [`PackageFormat::Ipa`] (iPhone, iPad, tvOS, visionOS): verifies the `Info.plist` platform
+///   slice, injects `iTunesMetadata.plist` and `SC_Info/*.sinf` in place with zero 2x disk copy,
+///   and atomically renames `staged_partial_path` onto `final_dest_path`.
+pub fn finalize_downloaded_package(
+    staged_partial_path: &Path,
+    final_dest_path: &Path,
+    item: &DownloadItem,
+    email: &str,
+    platform: Platform,
+    format: PackageFormat,
+) -> Result<(), IpaError> {
+    match format {
+        PackageFormat::Pkg => {
+            std::fs::rename(staged_partial_path, final_dest_path)?;
+            Ok(())
+        }
+        PackageFormat::Ipa => {
+            if let Err(err) = validate_ipa_platform_slice(staged_partial_path, platform) {
+                let _ = std::fs::remove_file(staged_partial_path);
+                return Err(err);
+            }
+            if let Err(err) = patch_ipa_in_place(staged_partial_path, item, email) {
+                let _ = std::fs::remove_file(staged_partial_path);
+                return Err(err);
+            }
+            std::fs::rename(staged_partial_path, final_dest_path)?;
+            Ok(())
+        }
+    }
 }
 
 /// Appends `iTunesMetadata.plist` and `SC_Info/*.sinf` directly onto `ipa_path` in place by
@@ -613,6 +680,7 @@ mod tests {
         Sinf {
             id: 1,
             sinf: bytes.to_vec(),
+            dp_info: Vec::new(),
         }
     }
 
@@ -1116,5 +1184,113 @@ mod tests {
         assert_eq!(std::fs::read(&inplace).unwrap(), patched_bytes);
 
         std::fs::remove_file(&inplace).ok();
+    }
+
+    #[test]
+    fn finalize_pkg_skips_ipa_zip_patching_and_preserves_raw_bytes() {
+        let partial = temp_path("macos-raw.pkg.partial");
+        let dest = temp_path("macos-final.pkg");
+        let raw_xar_header_and_body = b"xar!\x00\x1c\x00\x01macos-installer-pkg-payload";
+        std::fs::write(&partial, raw_xar_header_and_body).unwrap();
+
+        let item = DownloadItem {
+            url: "https://example.invalid/Xcode.pkg".into(),
+            sinfs: Vec::new(),
+            metadata: HashMap::new(),
+        };
+
+        finalize_downloaded_package(
+            &partial,
+            &dest,
+            &item,
+            "mac@example.com",
+            Platform::MacOS,
+            PackageFormat::Pkg,
+        )
+        .unwrap();
+
+        assert!(!partial.exists());
+        assert_eq!(std::fs::read(&dest).unwrap(), raw_xar_header_and_body);
+        std::fs::remove_file(&dest).ok();
+    }
+
+    #[test]
+    fn finalize_appletv_ipa_rejects_ios_slice_and_accepts_tvos_slice() {
+        let write_platform_ipa = |path: &Path, supported_platform: &str| {
+            let file = File::create(path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            writer
+                .start_file(
+                    "Payload/Demo.app/DemoExec",
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap();
+            writer.write_all(b"tvos-or-ios-exec").unwrap();
+
+            let mut info = plist::Dictionary::new();
+            info.insert(
+                "CFBundleExecutable".into(),
+                plist::Value::String("DemoExec".into()),
+            );
+            info.insert(
+                "CFBundleIdentifier".into(),
+                plist::Value::String("com.example.demo".into()),
+            );
+            info.insert(
+                "CFBundleShortVersionString".into(),
+                plist::Value::String("1.0".into()),
+            );
+            info.insert(
+                "CFBundleSupportedPlatforms".into(),
+                plist::Value::Array(vec![plist::Value::String(supported_platform.into())]),
+            );
+            let mut buf = Vec::new();
+            plist::to_writer_binary(&mut buf, &info).unwrap();
+            writer
+                .start_file(
+                    "Payload/Demo.app/Info.plist",
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap();
+            writer.write_all(&buf).unwrap();
+            writer.finish().unwrap();
+        };
+
+        // 1. iPhoneOS slice must be rejected when AppleTV was requested.
+        let wrong_partial = temp_path("tvos-wrong.ipa.partial");
+        let wrong_dest = temp_path("tvos-wrong.ipa");
+        write_platform_ipa(&wrong_partial, "iPhoneOS");
+
+        let err = finalize_downloaded_package(
+            &wrong_partial,
+            &wrong_dest,
+            &item_with_sinfs(vec![sinf(b"sinf-bytes")]),
+            "tv@example.com",
+            Platform::AppleTV,
+            PackageFormat::Ipa,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("tvOS"));
+        assert!(!wrong_dest.exists());
+
+        // 2. AppleTVOS slice succeeds and receives iTunesMetadata.plist + SC_Info/*.sinf.
+        let right_partial = temp_path("tvos-right.ipa.partial");
+        let right_dest = temp_path("tvos-right.ipa");
+        write_platform_ipa(&right_partial, "AppleTVOS");
+
+        finalize_downloaded_package(
+            &right_partial,
+            &right_dest,
+            &item_with_sinfs(vec![sinf(b"tv-sinf-bytes")]),
+            "tv@example.com",
+            Platform::AppleTV,
+            PackageFormat::Ipa,
+        )
+        .unwrap();
+
+        let meta = crate::ipa::info::inspect_ipa(&right_dest).unwrap();
+        assert!(meta.has_sinf);
+        assert_eq!(meta.platform, Some(Platform::AppleTV));
+        std::fs::remove_file(&right_dest).ok();
     }
 }

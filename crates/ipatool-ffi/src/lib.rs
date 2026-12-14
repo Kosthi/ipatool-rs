@@ -7,28 +7,30 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-use futures_util::StreamExt;
 use ipatool_core::api;
 use ipatool_core::api::bag::BagConfig;
+use ipatool_core::api::download::{
+    DownloadRetryPolicy, DownloadStreamEvent, DownloadTransferError, download_file_resumable,
+};
 use ipatool_core::client::AppleClient;
 use ipatool_core::credential;
 use ipatool_core::error::{ClientError, StoreError};
 use ipatool_core::fs_util;
 use ipatool_core::guid::{MachineIdentity, generate_machine_identity_in};
 use ipatool_core::ipa::info::inspect_ipa;
-use ipatool_core::ipa::patch::patch_ipa_in_place;
+use ipatool_core::ipa::patch::finalize_downloaded_package;
 use ipatool_core::model::storefront::{STOREFRONTS, country_code_from_store_front};
-use ipatool_core::model::{Account, Platform};
+use ipatool_core::model::{Account, PackageFormat, Platform};
 use ipatool_core::ota::{OtaCa, OtaServer, OtaServerConfig};
 use ipatool_core::sap::{self, ActionSigner};
-use tokio::io::AsyncWriteExt;
 
 pub use error::FfiError;
 use records::{DownloadRegistry, now_unix};
 pub use types::{
     FfiAccountInfo, FfiApp, FfiCancelToken, FfiDownloadProgressCallback, FfiDownloadStage,
     FfiDownloadedIpa, FfiOtaEvent, FfiOtaEventCallback, FfiOtaServerHandle, FfiOtaSessionInfo,
-    FfiStorefront, FfiVersionEntry, FfiVersionList, FfiVersionMetadata,
+    FfiPackageFormat, FfiPlatform, FfiStorefront, FfiVersionEntry, FfiVersionList,
+    FfiVersionMetadata,
 };
 
 uniffi::setup_scaffolding!();
@@ -272,11 +274,13 @@ impl IpatoolCore {
         Ok(())
     }
 
-    /// Searches the iOS App Store catalog in the given `country` storefront (e.g. `"US"`, `"CN"`).
+    /// Searches the App Store catalog for `platform` (`iphone`, `ipad`, `appletv`, `macos`, `visionos`)
+    /// in the given `country` storefront (e.g. `"US"`, `"CN"`).
     pub async fn search_apps(
         self: Arc<Self>,
         term: String,
         country: String,
+        platform: FfiPlatform,
         limit: u32,
     ) -> Result<Vec<FfiApp>, FfiError> {
         run_on_tokio(async move {
@@ -284,41 +288,52 @@ impl IpatoolCore {
             if trimmed.is_empty() {
                 return Ok(Vec::new());
             }
+            let core_platform = Platform::from(platform);
             let cc = normalize_country(&country, self.account_country().as_deref());
             let client = self.client_arc();
             let apps =
-                api::search::search(&client, trimmed, &cc, Platform::IPhone, limit.clamp(1, 200))
+                api::search::search(&client, trimmed, &cc, core_platform, limit.clamp(1, 200))
                     .await?;
-            Ok(apps.into_iter().map(FfiApp::from).collect())
+            Ok(apps
+                .into_iter()
+                .map(|app| FfiApp::from_core(app, core_platform))
+                .collect())
         })
         .await
     }
 
-    /// Looks up a single iOS App Store app by bundle identifier.
+    /// Looks up a single App Store app by bundle identifier for `platform`.
     pub async fn lookup_app(
         self: Arc<Self>,
         bundle_id: String,
         country: String,
+        platform: FfiPlatform,
     ) -> Result<Option<FfiApp>, FfiError> {
         run_on_tokio(async move {
             let trimmed = bundle_id.trim();
             if trimmed.is_empty() {
                 return Ok(None);
             }
+            let core_platform = Platform::from(platform);
             let cc = normalize_country(&country, self.account_country().as_deref());
             let client = self.client_arc();
-            let app = api::lookup::lookup(&client, trimmed, &cc, Platform::IPhone).await?;
-            Ok(app.map(FfiApp::from))
+            let app = api::lookup::lookup(&client, trimmed, &cc, core_platform).await?;
+            Ok(app.map(|a| FfiApp::from_core(a, core_platform)))
         })
         .await
     }
 
-    /// Claims a free App Store license for `app_id` under the signed-in account.
-    pub async fn purchase_license(self: Arc<Self>, app_id: i64) -> Result<(), FfiError> {
+    /// Claims a free App Store license for `app_id` on `platform` under the signed-in account.
+    pub async fn purchase_license(
+        self: Arc<Self>,
+        app_id: i64,
+        platform: FfiPlatform,
+    ) -> Result<(), FfiError> {
         run_on_tokio(async move {
+            let core_platform = Platform::from(platform);
             let client = self.client_arc();
             let mut account = self.require_account()?;
-            self.purchase_with_reauth(&client, app_id, &mut account)
+            self.purchase_with_reauth(&client, app_id, core_platform, &mut account)
                 .await?;
             let _ = client.save_cookies(&self.cookie_path);
             Ok(())
@@ -326,23 +341,33 @@ impl IpatoolCore {
         .await
     }
 
-    /// Lists available historical external version identifiers for `app_id` (ordered newest-first).
-    /// When `auto_purchase` is `true`, automatically claims a free license first if needed.
+    /// Lists available historical external version identifiers for `app_id` on `platform`
+    /// (ordered newest-first). When `auto_purchase` is `true`, automatically claims a free
+    /// license first if needed.
     pub async fn list_versions(
         self: Arc<Self>,
         app_id: i64,
+        platform: FfiPlatform,
         auto_purchase: bool,
     ) -> Result<FfiVersionList, FfiError> {
         run_on_tokio(async move {
+            let core_platform = Platform::from(platform);
             let client = self.client_arc();
             let mut account = self.require_account()?;
             let mut purchased = false;
 
             let output = loop {
-                match api::versions::list_versions(&client, app_id, &account).await {
+                match api::versions::list_versions_for_platform(
+                    &client,
+                    app_id,
+                    &account,
+                    core_platform,
+                )
+                .await
+                {
                     Ok(out) => break out,
                     Err(e) if e.is_license_not_found() && auto_purchase && !purchased => {
-                        self.purchase_with_reauth(&client, app_id, &mut account)
+                        self.purchase_with_reauth(&client, app_id, core_platform, &mut account)
                             .await?;
                         purchased = true;
                     }
@@ -388,24 +413,39 @@ impl IpatoolCore {
     }
 
     /// Resolves the human-readable `CFBundleShortVersionString` and release date for a specific
-    /// historical `external_version_id` via HTTP Range partial-ZIP inspection.
+    /// historical `external_version_id` on `platform`.
     pub async fn get_version_metadata(
         self: Arc<Self>,
         app_id: i64,
         external_version_id: String,
+        platform: FfiPlatform,
     ) -> Result<FfiVersionMetadata, FfiError> {
         run_on_tokio(async move {
+            let core_platform = Platform::from(platform);
             let client = self.client_arc();
             let mut account = self.require_account()?;
             let ext_id = external_version_id.trim().to_string();
 
-            let meta = match api::versions::get_version_metadata(&client, app_id, &account, &ext_id)
-                .await
+            let meta = match api::versions::get_version_metadata_for_platform(
+                &client,
+                app_id,
+                &account,
+                &ext_id,
+                core_platform,
+            )
+            .await
             {
                 Ok(m) => m,
                 Err(e) if e.is_token_expired() => {
                     account = self.refresh_session(&client, &account).await?;
-                    api::versions::get_version_metadata(&client, app_id, &account, &ext_id).await?
+                    api::versions::get_version_metadata_for_platform(
+                        &client,
+                        app_id,
+                        &account,
+                        &ext_id,
+                        core_platform,
+                    )
+                    .await?
                 }
                 Err(e) => return Err(FfiError::from(e)),
             };
@@ -420,9 +460,12 @@ impl IpatoolCore {
         .await
     }
 
-    /// Acquires download info (optionally auto-purchasing a free license), streams the IPA
-    /// to local storage with live progress & cancellation, patches `iTunesMetadata.plist`
-    /// and `SC_Info/*.sinf` **in place** without a 2x flash copy, and records the download.
+    /// Acquires download info for `platform` (optionally auto-purchasing a free license), streams
+    /// the `.ipa` or macOS `.pkg` to a resumable `.partial` file with automatic HTTP `Range`
+    /// retries and CDN URL refresh, finalizes in place without a 2x flash copy, and records it.
+    ///
+    /// On network drop or cancellation, the `.partial` file is preserved on disk so subsequent
+    /// calls resume seamlessly from the last flushed byte.
     #[allow(clippy::too_many_arguments)]
     pub async fn download_ipa(
         self: Arc<Self>,
@@ -431,6 +474,7 @@ impl IpatoolCore {
         app_name: Option<String>,
         artwork_url: Option<String>,
         external_version_id: Option<String>,
+        platform: FfiPlatform,
         auto_purchase: bool,
         progress: Option<Arc<dyn FfiDownloadProgressCallback>>,
         cancel_token: Option<Arc<FfiCancelToken>>,
@@ -445,6 +489,7 @@ impl IpatoolCore {
                 cb.on_progress(FfiDownloadStage::Preparing);
             }
 
+            let core_platform = Platform::from(platform);
             let client = self.client_arc();
             let mut account = self.require_account()?;
             let clean_ver = external_version_id
@@ -460,11 +505,12 @@ impl IpatoolCore {
                     return Err(FfiError::Cancelled);
                 }
 
-                match api::download::get_download_info(
+                match api::download::get_download_info_for_platform(
                     &client,
                     app_id,
                     &account,
                     clean_ver.as_deref(),
+                    core_platform,
                 )
                 .await
                 {
@@ -476,7 +522,7 @@ impl IpatoolCore {
                         if let Some(cb) = &progress {
                             cb.on_progress(FfiDownloadStage::PurchasingLicense);
                         }
-                        self.purchase_with_reauth(&client, app_id, &mut account)
+                        self.purchase_with_reauth(&client, app_id, core_platform, &mut account)
                             .await?;
                         purchase_attempted = true;
                     }
@@ -498,54 +544,147 @@ impl IpatoolCore {
             };
             let _ = client.save_cookies(&self.cookie_path);
 
+            let core_pkg_format = item.resolved_package_format(core_platform)?;
+            let ext = core_pkg_format.extension();
+
             let meta_ver = item
                 .metadata
                 .get("bundleShortVersionString")
                 .and_then(|v| v.as_string())
                 .unwrap_or("latest");
+            let meta_build = item
+                .metadata
+                .get("bundleVersion")
+                .and_then(|v| v.as_string())
+                .map(String::from);
             let meta_bid = item
                 .metadata
                 .get("softwareVersionBundleId")
                 .and_then(|v| v.as_string());
+            let meta_item_name = item
+                .metadata
+                .get("itemName")
+                .and_then(|v| v.as_string())
+                .map(String::from);
+
             let resolved_bid = bundle_id
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .or(meta_bid)
-                .unwrap_or("app");
+                .unwrap_or("app")
+                .to_string();
             let resolved_ver_id = clean_ver
                 .clone()
                 .or_else(|| item.latest_external_version_id())
                 .unwrap_or_else(|| "latest".into());
 
-            let safe_bid = sanitize_filename_component(resolved_bid);
+            let safe_bid = sanitize_filename_component(&resolved_bid);
             let safe_ver_id = sanitize_filename_component(&resolved_ver_id);
             let safe_ver = sanitize_filename_component(meta_ver);
-            let filename = format!("{safe_bid}_{safe_ver_id}_{safe_ver}.ipa");
+            let filename = if core_platform == Platform::IPhone {
+                format!("{safe_bid}_{safe_ver_id}_{safe_ver}.{ext}")
+            } else {
+                format!("{safe_bid}_{core_platform}_{safe_ver_id}_{safe_ver}.{ext}")
+            };
 
             let downloads_dir = self.registry.lock().unwrap().downloads_dir().to_path_buf();
             std::fs::create_dir_all(&downloads_dir)?;
             let final_path = downloads_dir.join(&filename);
-            let part_path = downloads_dir.join(format!("{filename}.part"));
+            let partial_path = downloads_dir.join(format!("{filename}.partial"));
+            let legacy_part_path = downloads_dir.join(format!("{filename}.part"));
+            if !partial_path.exists() && legacy_part_path.is_file() {
+                let _ = std::fs::rename(&legacy_part_path, &partial_path);
+            }
 
-            // Stream CDN IPA to `.ipa.part` with cancellation & live speed telemetry.
-            let stream_res = stream_download_to_part(
-                &client,
+            let policy = DownloadRetryPolicy {
+                progress_interval: DOWNLOAD_PROGRESS_INTERVAL,
+                ..DownloadRetryPolicy::default()
+            };
+            let refresh_client = Arc::clone(&client);
+            let refresh_account = account.clone();
+            let refresh_ver = Some(resolved_ver_id.clone());
+
+            let stream_res = download_file_resumable(
+                client.http(),
                 &item.url,
-                &part_path,
-                progress.as_deref(),
+                &partial_path,
+                &policy,
                 &token,
+                || {
+                    let c = Arc::clone(&refresh_client);
+                    let acc = refresh_account.clone();
+                    let ver = refresh_ver.clone();
+                    async move {
+                        let refreshed = api::download::get_download_info_for_platform(
+                            &c,
+                            app_id,
+                            &acc,
+                            ver.as_deref(),
+                            core_platform,
+                        )
+                        .await?;
+                        Ok(Some(refreshed.url))
+                    }
+                },
+                |event| {
+                    let Some(cb) = progress.as_deref() else {
+                        return;
+                    };
+                    match event {
+                        DownloadStreamEvent::Progress {
+                            received_bytes,
+                            total_bytes,
+                            bytes_per_sec,
+                            ..
+                        } => {
+                            cb.on_progress(FfiDownloadStage::Downloading {
+                                received_bytes,
+                                total_bytes,
+                                bytes_per_sec,
+                            });
+                        }
+                        DownloadStreamEvent::Retrying {
+                            attempt,
+                            max_retries,
+                            received_bytes,
+                            total_bytes,
+                            reason,
+                        } => {
+                            cb.on_progress(FfiDownloadStage::Retrying {
+                                attempt,
+                                max_retries,
+                                received_bytes,
+                                total_bytes,
+                                reason,
+                            });
+                        }
+                    }
+                },
             )
             .await;
 
-            if let Err(err) = stream_res {
-                if matches!(err, FfiError::Cancelled) {
-                    let _ = tokio::fs::remove_file(&part_path).await;
+            // Preserve `partial_path` on disk across network failures AND cancellations so tapping
+            // "Resume" picks up from the exact byte offset already flushed!
+            match stream_res {
+                Ok(_) => {}
+                Err(DownloadTransferError::Cancelled) => return Err(FfiError::Cancelled),
+                Err(DownloadTransferError::Exhausted {
+                    attempts,
+                    persisted_bytes,
+                    last_error,
+                }) => {
+                    return Err(FfiError::Network {
+                        message: format!(
+                            "{last_error} (tried {attempts}x, {persisted_bytes} bytes saved for resume)"
+                        ),
+                    });
                 }
-                return Err(err);
+                Err(DownloadTransferError::Fatal(client_err)) => {
+                    return Err(FfiError::from(client_err));
+                }
             }
 
             if token.is_cancelled() {
-                let _ = tokio::fs::remove_file(&part_path).await;
                 return Err(FfiError::Cancelled);
             }
 
@@ -553,45 +692,93 @@ impl IpatoolCore {
                 cb.on_progress(FfiDownloadStage::Patching);
             }
 
-            // Patch `iTunesMetadata.plist` + `SC_Info/*.sinf` in place on a blocking worker thread
-            // so multi-gigabyte IPAs never consume 2x flash space!
-            let part_for_patch = part_path.clone();
+            let part_for_patch = partial_path.clone();
             let final_for_patch = final_path.clone();
             let email_for_patch = account.email.clone();
-            let inspected = tokio::task::spawn_blocking(move || -> Result<_, FfiError> {
-                if let Err(err) = patch_ipa_in_place(&part_for_patch, &item, &email_for_patch) {
-                    let _ = std::fs::remove_file(&part_for_patch);
-                    return Err(FfiError::from(err));
+            let meta_ver_owned = meta_ver.to_string();
+
+            let finalized = tokio::task::spawn_blocking(move || -> Result<_, FfiError> {
+                finalize_downloaded_package(
+                    &part_for_patch,
+                    &final_for_patch,
+                    &item,
+                    &email_for_patch,
+                    core_platform,
+                    core_pkg_format,
+                )?;
+
+                match core_pkg_format {
+                    PackageFormat::Ipa => {
+                        let inspected = inspect_ipa(&final_for_patch)?;
+                        Ok((Some(inspected), 0u64))
+                    }
+                    PackageFormat::Pkg => {
+                        let size = std::fs::metadata(&final_for_patch)?.len();
+                        Ok((None, size))
+                    }
                 }
-                std::fs::rename(&part_for_patch, &final_for_patch)?;
-                Ok(inspect_ipa(&final_for_patch)?)
             })
             .await
             .map_err(|e| FfiError::Internal {
-                message: format!("IPA patch worker panicked: {e}"),
+                message: format!("package finalizer panicked: {e}"),
             })??;
 
-            let display_name = if !inspected.display_name.trim().is_empty() {
-                inspected.display_name
-            } else {
-                app_name.unwrap_or_else(|| inspected.bundle_id.clone())
-            };
-
-            let record = FfiDownloadedIpa {
-                id: filename,
-                app_id,
-                display_name,
-                bundle_id: inspected.bundle_id,
-                version: inspected.bundle_version,
-                build_version: inspected.build_version,
-                external_version_id: clean_ver
-                    .or_else(|| inspected.external_version_id.map(|v| v.to_string())),
-                artwork_url,
-                apple_id: inspected.apple_id,
-                file_path: final_path.to_string_lossy().into_owned(),
-                file_size: inspected.file_size,
-                downloaded_at_unix: now_unix(),
-                has_sinf: inspected.has_sinf,
+            let record = match finalized {
+                (Some(inspected), _) => {
+                    let resolved_plat = inspected
+                        .platform
+                        .map(FfiPlatform::from)
+                        .unwrap_or(platform);
+                    let display_name = if !inspected.display_name.trim().is_empty() {
+                        inspected.display_name
+                    } else {
+                        app_name.unwrap_or_else(|| inspected.bundle_id.clone())
+                    };
+                    FfiDownloadedIpa {
+                        id: filename,
+                        app_id,
+                        display_name,
+                        bundle_id: inspected.bundle_id,
+                        version: inspected.bundle_version,
+                        build_version: inspected.build_version,
+                        external_version_id: clean_ver
+                            .or_else(|| inspected.external_version_id.map(|v| v.to_string())),
+                        artwork_url,
+                        apple_id: inspected.apple_id,
+                        file_path: final_path.to_string_lossy().into_owned(),
+                        file_size: inspected.file_size,
+                        downloaded_at_unix: now_unix(),
+                        has_sinf: inspected.has_sinf,
+                        platform: resolved_plat,
+                        package_format: FfiPackageFormat::Ipa,
+                        supports_local_ios_install: Platform::from(resolved_plat)
+                            .supports_ios_ota_install(),
+                    }
+                }
+                (None, pkg_file_size) => {
+                    let display_name = app_name
+                        .filter(|s| !s.trim().is_empty())
+                        .or(meta_item_name)
+                        .unwrap_or_else(|| resolved_bid.clone());
+                    FfiDownloadedIpa {
+                        id: filename,
+                        app_id,
+                        display_name,
+                        bundle_id: resolved_bid,
+                        version: meta_ver_owned,
+                        build_version: meta_build,
+                        external_version_id: Some(resolved_ver_id),
+                        artwork_url,
+                        apple_id: Some(account.email),
+                        file_path: final_path.to_string_lossy().into_owned(),
+                        file_size: pkg_file_size,
+                        downloaded_at_unix: now_unix(),
+                        has_sinf: false,
+                        platform: FfiPlatform::Macos,
+                        package_format: FfiPackageFormat::Pkg,
+                        supports_local_ios_install: false,
+                    }
+                }
             };
 
             self.registry.lock().unwrap().upsert(record.clone())?;
@@ -605,12 +792,32 @@ impl IpatoolCore {
         .await
     }
 
-    /// Returns all locally downloaded `.ipa` packages, reconciled with the filesystem.
+    /// Discards any `.partial` staging file for an aborted/failed download task when the user
+    /// explicitly removes the task from the queue, returning the number of bytes freed.
+    pub fn discard_partial_download(
+        &self,
+        bundle_id: String,
+        external_version_id: Option<String>,
+        platform: FfiPlatform,
+    ) -> u64 {
+        let safe_bid = sanitize_filename_component(bundle_id.trim());
+        let safe_ver = external_version_id
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(|v| sanitize_filename_component(&v));
+        self.registry.lock().unwrap().discard_partial(
+            &safe_bid,
+            safe_ver.as_deref(),
+            Platform::from(platform),
+        )
+    }
+
+    /// Returns all locally downloaded `.ipa` and `.pkg` packages, reconciled with the filesystem.
     pub fn list_downloads(&self) -> Result<Vec<FfiDownloadedIpa>, FfiError> {
         self.registry.lock().unwrap().list()
     }
 
-    /// Deletes a downloaded `.ipa` package from disk and removes its record.
+    /// Deletes a downloaded package from disk and removes its record.
     pub fn delete_download(&self, id: String) -> Result<(), FfiError> {
         self.registry.lock().unwrap().delete(&id)
     }
@@ -628,6 +835,15 @@ impl IpatoolCore {
             if !path.is_file() {
                 return Err(FfiError::Io {
                     message: format!("IPA file does not exist at {}", path.display()),
+                });
+            }
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("pkg"))
+            {
+                return Err(FfiError::Io {
+                    message: "macOS .pkg installer packages cannot be installed locally on iOS; use Export / AirDrop instead".into(),
                 });
             }
 
@@ -664,9 +880,9 @@ impl IpatoolCore {
         directory_size(&self.cache_dir)
     }
 
-    /// Purges reproducible cached assets under `cache_dir` (and leftover `.part` downloads),
+    /// Purges reproducible cached assets under `cache_dir` (and leftover `.partial`/`.part` downloads),
     /// returning the number of bytes freed while preserving credentials, ADI state, OTA Root CA,
-    /// and completed `.ipa` downloads.
+    /// and completed downloads.
     pub fn clear_cache(&self) -> Result<u64, FfiError> {
         let before = directory_size(&self.cache_dir);
         if self.cache_dir.exists() {
@@ -679,7 +895,10 @@ impl IpatoolCore {
         if let Ok(entries) = std::fs::read_dir(&downloads_dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
-                if p.extension().and_then(|e| e.to_str()) == Some("part") {
+                if matches!(
+                    p.extension().and_then(|e| e.to_str()),
+                    Some("part" | "partial")
+                ) {
                     freed_parts += entry.metadata().map(|m| m.len()).unwrap_or(0);
                     let _ = std::fs::remove_file(&p);
                 }
@@ -735,14 +954,16 @@ impl IpatoolCore {
         &self,
         client: &AppleClient,
         app_id: i64,
+        platform: Platform,
         account: &mut Account,
     ) -> Result<(), FfiError> {
-        match api::purchase::purchase(client, app_id, account).await {
+        match api::purchase::purchase_with_platform(client, app_id, account, platform).await {
             Ok(()) => Ok(()),
             Err(e) if e.is_license_already_exists() => Ok(()),
             Err(e) if e.is_token_expired() => {
                 *account = self.refresh_session(client, account).await?;
-                match api::purchase::purchase(client, app_id, account).await {
+                match api::purchase::purchase_with_platform(client, app_id, account, platform).await
+                {
                     Ok(()) => Ok(()),
                     Err(e2) if e2.is_license_already_exists() => Ok(()),
                     Err(e2) => Err(FfiError::from(e2)),
@@ -796,113 +1017,6 @@ fn sanitize_filename_component(raw: &str) -> String {
     }
 }
 
-async fn stream_download_to_part(
-    client: &AppleClient,
-    url: &str,
-    dest: &Path,
-    progress: Option<&dyn FfiDownloadProgressCallback>,
-    cancel: &tokio_util::sync::CancellationToken,
-) -> Result<(), FfiError> {
-    let existing_size = tokio::fs::metadata(dest)
-        .await
-        .map(|m| m.len())
-        .unwrap_or(0);
-
-    let mut req = client.http().get(url);
-    if existing_size > 0 {
-        req = req.header("Range", format!("bytes={existing_size}-"));
-    }
-
-    let resp = tokio::select! {
-        _ = cancel.cancelled() => return Err(FfiError::Cancelled),
-        r = req.send() => r?,
-    };
-
-    if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
-        return Ok(());
-    }
-    if !resp.status().is_success() {
-        return Err(FfiError::Network {
-            message: format!("IPA CDN returned HTTP {}", resp.status()),
-        });
-    }
-
-    // If the server ignored Range and answered 200 OK instead of 206 Partial Content,
-    // truncate so we don't append a second copy onto partial bytes!
-    let resumed_offset =
-        if existing_size > 0 && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
-            existing_size
-        } else {
-            0
-        };
-
-    let total_bytes = resp.content_length().map(|cl| cl + resumed_offset);
-
-    let mut opts = tokio::fs::OpenOptions::new();
-    opts.create(true).write(true);
-    if resumed_offset > 0 {
-        opts.append(true);
-    } else {
-        opts.truncate(true);
-    }
-    let mut file = opts.open(dest).await?;
-
-    let mut received_bytes = resumed_offset;
-    let mut session_bytes = 0u64;
-    let started_at = Instant::now();
-    let mut last_emit: Option<Instant> = None;
-
-    if let Some(cb) = progress {
-        cb.on_progress(FfiDownloadStage::Downloading {
-            received_bytes,
-            total_bytes,
-            bytes_per_sec: 0,
-        });
-    }
-
-    let mut stream = resp.bytes_stream();
-    loop {
-        let next_chunk = tokio::select! {
-            _ = cancel.cancelled() => return Err(FfiError::Cancelled),
-            item = stream.next() => item,
-        };
-
-        let Some(chunk_res) = next_chunk else {
-            break;
-        };
-        let chunk = chunk_res?;
-        file.write_all(&chunk).await?;
-
-        let n = chunk.len() as u64;
-        received_bytes = received_bytes.saturating_add(n);
-        session_bytes = session_bytes.saturating_add(n);
-
-        if let Some(cb) = progress {
-            let now = Instant::now();
-            let should_emit = last_emit
-                .is_none_or(|prev| now.duration_since(prev) >= DOWNLOAD_PROGRESS_INTERVAL)
-                || total_bytes.is_some_and(|tot| received_bytes >= tot);
-            if should_emit {
-                last_emit = Some(now);
-                let elapsed = now.duration_since(started_at).as_secs_f64();
-                let bytes_per_sec = if elapsed >= 0.05 {
-                    (session_bytes as f64 / elapsed) as u64
-                } else {
-                    0
-                };
-                cb.on_progress(FfiDownloadStage::Downloading {
-                    received_bytes,
-                    total_bytes,
-                    bytes_per_sec,
-                });
-            }
-        }
-    }
-
-    file.flush().await?;
-    Ok(())
-}
-
 fn directory_size(path: &Path) -> u64 {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return 0;
@@ -942,7 +1056,7 @@ mod tests {
         dir
     }
 
-    fn write_sample_ipa(path: &Path) {
+    fn write_sample_ipa(path: &Path, supported_platform: Option<&str>) {
         let file = std::fs::File::create(path).unwrap();
         let mut zip = zip::ZipWriter::new(file);
         let opts = zip::write::SimpleFileOptions::default()
@@ -961,6 +1075,12 @@ mod tests {
             "CFBundleDisplayName".into(),
             plist::Value::String("Loopback Demo".into()),
         );
+        if let Some(plat) = supported_platform {
+            info.insert(
+                "CFBundleSupportedPlatforms".into(),
+                plist::Value::Array(vec![plist::Value::String(plat.into())]),
+            );
+        }
         let mut info_bytes = Vec::new();
         plist::to_writer_binary(&mut info_bytes, &info).unwrap();
 
@@ -974,7 +1094,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_ota_binds_loopback_exposes_urls_and_discovers_local_ipas() {
+    async fn local_ota_binds_loopback_exposes_urls_and_discovers_multi_platform_packages() {
         let root = temp_test_root("ota");
         let data_dir = root.join("data");
         let cache_dir = root.join("cache");
@@ -988,16 +1108,67 @@ mod tests {
         assert_eq!(core.device_guid().len(), 12);
         assert!(core.supported_storefronts().len() > 100);
 
-        // Place a valid IPA in `<data_dir>/downloads/` and verify automatic discovery + delete.
+        // Place an iOS `.ipa`, a tvOS `.ipa`, and a macOS `.pkg` in `<data_dir>/downloads/`.
         let ipa_path = data_dir.join("downloads").join("loopback_demo.ipa");
-        write_sample_ipa(&ipa_path);
+        write_sample_ipa(&ipa_path, Some("iPhoneOS"));
+
+        let tv_ipa_path = data_dir
+            .join("downloads")
+            .join("com.example.tv_appletv_100_2.0.ipa");
+        write_sample_ipa(&tv_ipa_path, Some("AppleTVOS"));
+
+        let pkg_path = data_dir
+            .join("downloads")
+            .join("com.apple.dt.Xcode_macos_893468794_16.2.pkg");
+        std::fs::write(&pkg_path, b"xar!\x00\x1c\x00\x01macos-pkg").unwrap();
+
+        // Also seed a `.partial` staging file and verify `list_downloads` ignores it while `discard_partial_download` cleans it.
+        let partial_path = data_dir
+            .join("downloads")
+            .join("com.example.tv_appletv_100_2.0.ipa.partial");
+        std::fs::write(&partial_path, vec![0xAB; 2048]).unwrap();
 
         let list = core.list_downloads().expect("list downloads");
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].bundle_id, "com.example.loopback");
-        assert_eq!(list[0].display_name, "Loopback Demo");
+        assert_eq!(list.len(), 3);
 
-        // Start local loopback OtaServer and verify `127.0.0.1` / `localhost` URLs + live HTTP CA & ping!
+        let ios_rec = list.iter().find(|r| r.id == "loopback_demo.ipa").unwrap();
+        assert_eq!(ios_rec.platform, FfiPlatform::Iphone);
+        assert_eq!(ios_rec.package_format, FfiPackageFormat::Ipa);
+        assert!(ios_rec.supports_local_ios_install);
+
+        let tv_rec = list
+            .iter()
+            .find(|r| r.id == "com.example.tv_appletv_100_2.0.ipa")
+            .unwrap();
+        assert_eq!(tv_rec.platform, FfiPlatform::Appletv);
+        assert_eq!(tv_rec.package_format, FfiPackageFormat::Ipa);
+        assert!(!tv_rec.supports_local_ios_install);
+
+        let mac_rec = list
+            .iter()
+            .find(|r| r.id == "com.apple.dt.Xcode_macos_893468794_16.2.pkg")
+            .unwrap();
+        assert_eq!(mac_rec.platform, FfiPlatform::Macos);
+        assert_eq!(mac_rec.package_format, FfiPackageFormat::Pkg);
+        assert!(!mac_rec.supports_local_ios_install);
+
+        // Local OTA must reject `.pkg` packages cleanly.
+        let pkg_ota_err = Arc::clone(&core)
+            .start_local_ota(pkg_path.to_string_lossy().into_owned(), Some(0), None)
+            .await
+            .err()
+            .expect("start_local_ota must reject .pkg");
+        assert!(pkg_ota_err.to_string().contains(".pkg"));
+
+        let freed_partial = core.discard_partial_download(
+            "com.example.tv".into(),
+            Some("100".into()),
+            FfiPlatform::Appletv,
+        );
+        assert_eq!(freed_partial, 2048);
+        assert!(!partial_path.exists());
+
+        // Start local loopback OtaServer on iOS IPA and verify `127.0.0.1` / `localhost` URLs + live HTTP CA.
         struct CollectEvents(Mutex<Vec<FfiOtaEvent>>);
         impl FfiOtaEventCallback for CollectEvents {
             fn on_event(&self, event: FfiOtaEvent) {
@@ -1044,10 +1215,11 @@ mod tests {
         assert!(core.cache_size_bytes() >= 4096);
         let freed = core.clear_cache().expect("clear cache");
         assert!(freed >= 4096);
-        assert_eq!(core.list_downloads().unwrap().len(), 1);
+        assert_eq!(core.list_downloads().unwrap().len(), 3);
 
-        core.delete_download("loopback_demo.ipa".into())
-            .expect("delete download");
+        for rec in core.list_downloads().unwrap() {
+            core.delete_download(rec.id).expect("delete download");
+        }
         assert!(core.list_downloads().unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&root);

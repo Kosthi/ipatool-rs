@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use ipatool_core::credential::StoreLocation;
-use ipatool_core::model::{Account, App};
+use ipatool_core::model::{Account, App, Platform};
 use ipatool_core::ota::OtaEvent;
 
 use super::app::{ActiveTab, DownloadStage};
@@ -15,6 +15,7 @@ pub enum Action {
     Render,
 
     SwitchTab(ActiveTab),
+    CycleSearchPlatform,
 
     SubmitSearch,
     SearchResults(Vec<App>),
@@ -24,13 +25,23 @@ pub enum Action {
         bundle_id: String,
         app_name: String,
         app_id: i64,
+        platform: Platform,
         auto_install: bool,
     },
+    ResumeDownload(usize),
     DownloadProgress {
         id: usize,
         stage: DownloadStage,
         progress: u64,
         total: u64,
+    },
+    DownloadRetrying {
+        id: usize,
+        attempt: u32,
+        max_retries: u32,
+        progress: u64,
+        total: u64,
+        reason: String,
     },
     DownloadComplete {
         id: usize,
@@ -67,7 +78,11 @@ pub enum Action {
     Logout,
     AccountRefreshed(Account),
 
-    Purchase(i64, String),
+    Purchase {
+        app_id: i64,
+        app_name: String,
+        platform: Platform,
+    },
     PurchaseSuccess(String),
     PurchaseError(String),
 

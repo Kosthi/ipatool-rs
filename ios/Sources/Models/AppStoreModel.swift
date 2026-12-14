@@ -12,13 +12,22 @@ struct ActiveDownloadTask: Identifiable {
     let appId: Int64
     let appName: String
     let bundleId: String
+    let externalVersionId: String?
     let versionLabel: String
     let artworkUrl: String?
-    let cancelToken: FfiCancelToken
+    let platform: FfiPlatform
+    let autoPurchase: Bool
+    var cancelToken: FfiCancelToken
     var stageText: String
     var receivedBytes: UInt64
     var totalBytes: UInt64?
     var bytesPerSec: UInt64
+    var isRetrying: Bool
+    var failureMessage: String?
+
+    var isResumableFailure: Bool {
+        failureMessage != nil
+    }
 
     var fractionCompleted: Double? {
         guard let total = totalBytes, total > 0 else { return nil }
@@ -48,6 +57,7 @@ final class AppStoreModel: ObservableObject {
     @Published var deviceGuid: String = ""
     @Published var storefronts: [FfiStorefront] = []
     @Published var selectedCountry: String = "US"
+    @Published var selectedPlatform: FfiPlatform = .iphone
 
     @Published var activeDownloads: [ActiveDownloadTask] = []
     @Published var completedDownloads: [FfiDownloadedIpa] = []
@@ -134,7 +144,7 @@ final class AppStoreModel: ObservableObject {
         externalVersionId: String?,
         versionLabel: String?
     ) {
-        guard let core else {
+        guard core != nil else {
             alertMessage = startupError ?? L10n.tr("error.core_not_ready")
             return
         }
@@ -144,9 +154,13 @@ final class AppStoreModel: ObservableObject {
             return
         }
 
-        let taskKey = "\(app.id)-\(externalVersionId ?? "latest")"
-        if activeDownloads.contains(where: { $0.id == taskKey }) {
+        let platform = app.platform
+        let taskKey = "\(app.id)-\(platform)-\(externalVersionId ?? "latest")"
+        if let existingIdx = activeDownloads.firstIndex(where: { $0.id == taskKey }) {
             selectedTab = .downloads
+            if activeDownloads[existingIdx].isResumableFailure {
+                resumeDownload(id: taskKey)
+            }
             return
         }
 
@@ -157,53 +171,63 @@ final class AppStoreModel: ObservableObject {
             appId: app.id,
             appName: app.name,
             bundleId: app.bundleId,
+            externalVersionId: externalVersionId,
             versionLabel: displayVer,
             artworkUrl: app.artworkUrl,
+            platform: platform,
+            autoPurchase: app.price <= 0.0,
             cancelToken: token,
             stageText: L10n.tr("download.stage.initializing"),
             receivedBytes: 0,
             totalBytes: app.fileSizeBytes,
-            bytesPerSec: 0
+            bytesPerSec: 0,
+            isRetrying: false,
+            failureMessage: nil
         )
         activeDownloads.insert(taskItem, at: 0)
         selectedTab = .downloads
 
-        let bridge = DownloadProgressBridge { [weak self] stage in
-            Task { @MainActor [weak self] in
-                self?.applyDownloadStage(taskId: taskKey, stage: stage)
-            }
-        }
-
-        let autoPurchase = app.price <= 0.0
-
-        Task {
-            do {
-                let record = try await core.downloadIpa(
-                    appId: app.id,
-                    bundleId: app.bundleId,
-                    appName: app.name,
-                    artworkUrl: app.artworkUrl,
-                    externalVersionId: externalVersionId,
-                    autoPurchase: autoPurchase,
-                    progress: bridge,
-                    cancelToken: token
-                )
-                activeDownloads.removeAll { $0.id == taskKey }
-                completedDownloads = (try? core.listDownloads()) ?? [record]
-                cacheBytes = core.cacheSizeBytes()
-            } catch FfiError.Cancelled {
-                activeDownloads.removeAll { $0.id == taskKey }
-            } catch {
-                activeDownloads.removeAll { $0.id == taskKey }
-                alertMessage = L10n.fmt("download.failed_message", app.name, Formatters.friendlyError(error))
-            }
-        }
+        launchDownloadExecution(taskId: taskKey, cancelToken: token)
     }
 
-    func cancelActiveDownload(id: String) {
+    /// Resumes an interrupted / failed download task in place, reusing the persisted `.partial`
+    /// file on disk via HTTP `Range` without losing already-downloaded bytes.
+    func resumeDownload(id: String) {
+        guard core != nil else {
+            alertMessage = startupError ?? L10n.tr("error.core_not_ready")
+            return
+        }
+        guard account != nil else {
+            selectedTab = .account
+            alertMessage = L10n.tr("download.auth_required_message")
+            return
+        }
+        guard let idx = activeDownloads.firstIndex(where: { $0.id == id }) else { return }
+        guard activeDownloads[idx].isResumableFailure else { return }
+
+        let freshToken = FfiCancelToken()
+        activeDownloads[idx].cancelToken = freshToken
+        activeDownloads[idx].failureMessage = nil
+        activeDownloads[idx].isRetrying = false
+        activeDownloads[idx].bytesPerSec = 0
+        activeDownloads[idx].stageText = L10n.tr("download.stage.preparing")
+
+        launchDownloadExecution(taskId: id, cancelToken: freshToken)
+    }
+
+    /// Cancels an active download or removes a failed/paused task and deletes its `.partial` staging file.
+    func cancelAndRemoveActiveDownload(id: String) {
         guard let item = activeDownloads.first(where: { $0.id == id }) else { return }
         item.cancelToken.cancel()
         activeDownloads.removeAll { $0.id == id }
+        if let core {
+            _ = core.discardPartialDownload(
+                bundleId: item.bundleId,
+                externalVersionId: item.externalVersionId,
+                platform: item.platform
+            )
+            cacheBytes = core.cacheSizeBytes()
+        }
     }
 
     func deleteCompletedDownload(_ item: FfiDownloadedIpa) {
@@ -216,24 +240,83 @@ final class AppStoreModel: ObservableObject {
         }
     }
 
-    private func applyDownloadStage(taskId: String, stage: FfiDownloadStage) {
-        guard let idx = activeDownloads.firstIndex(where: { $0.id == taskId }) else { return }
+    private func launchDownloadExecution(taskId: String, cancelToken: FfiCancelToken) {
+        guard let core,
+              let snapshot = activeDownloads.first(where: { $0.id == taskId })
+        else { return }
+
+        let bridge = DownloadProgressBridge { [weak self] stage in
+            Task { @MainActor [weak self] in
+                self?.applyDownloadStage(taskId: taskId, token: cancelToken, stage: stage)
+            }
+        }
+
+        Task {
+            do {
+                let record = try await core.downloadIpa(
+                    appId: snapshot.appId,
+                    bundleId: snapshot.bundleId,
+                    appName: snapshot.appName,
+                    artworkUrl: snapshot.artworkUrl,
+                    externalVersionId: snapshot.externalVersionId,
+                    platform: snapshot.platform,
+                    autoPurchase: snapshot.autoPurchase,
+                    progress: bridge,
+                    cancelToken: cancelToken
+                )
+                activeDownloads.removeAll { $0.id == taskId }
+                completedDownloads = (try? core.listDownloads()) ?? [record]
+                cacheBytes = core.cacheSizeBytes()
+            } catch FfiError.Cancelled {
+                // Removed via explicit `cancelAndRemoveActiveDownload`.
+                activeDownloads.removeAll { $0.id == taskId && $0.cancelToken === cancelToken }
+            } catch {
+                // Keep the task in `activeDownloads` with its persisted progress so the user can tap
+                // "Resume" after switching Wi-Fi / Cellular / VPN without losing downloaded bytes!
+                if let idx = activeDownloads.firstIndex(where: { $0.id == taskId && $0.cancelToken === cancelToken }) {
+                    activeDownloads[idx].bytesPerSec = 0
+                    activeDownloads[idx].isRetrying = false
+                    activeDownloads[idx].stageText = L10n.tr("download.stage.paused_failed")
+                    activeDownloads[idx].failureMessage = Formatters.friendlyError(error)
+                }
+            }
+        }
+    }
+
+    private func applyDownloadStage(taskId: String, token: FfiCancelToken, stage: FfiDownloadStage) {
+        guard let idx = activeDownloads.firstIndex(where: { $0.id == taskId && $0.cancelToken === token }) else {
+            return
+        }
         switch stage {
         case .preparing:
+            activeDownloads[idx].isRetrying = false
             activeDownloads[idx].stageText = L10n.tr("download.stage.preparing")
         case .purchasingLicense:
+            activeDownloads[idx].isRetrying = false
             activeDownloads[idx].stageText = L10n.tr("download.stage.purchasing_license")
         case let .downloading(receivedBytes, totalBytes, bytesPerSec):
+            activeDownloads[idx].isRetrying = false
+            activeDownloads[idx].failureMessage = nil
             activeDownloads[idx].stageText = L10n.tr("download.stage.downloading")
             activeDownloads[idx].receivedBytes = receivedBytes
             if let totalBytes {
                 activeDownloads[idx].totalBytes = totalBytes
             }
             activeDownloads[idx].bytesPerSec = bytesPerSec
+        case let .retrying(attempt, maxRetries, receivedBytes, totalBytes, _):
+            activeDownloads[idx].isRetrying = true
+            activeDownloads[idx].bytesPerSec = 0
+            activeDownloads[idx].receivedBytes = receivedBytes
+            if let totalBytes {
+                activeDownloads[idx].totalBytes = totalBytes
+            }
+            activeDownloads[idx].stageText = L10n.fmt("download.stage.retrying", attempt, maxRetries)
         case .patching:
+            activeDownloads[idx].isRetrying = false
             activeDownloads[idx].stageText = L10n.tr("download.stage.patching")
             activeDownloads[idx].bytesPerSec = 0
         case .completed:
+            activeDownloads[idx].isRetrying = false
             activeDownloads[idx].stageText = L10n.tr("download.stage.completed")
             activeDownloads[idx].bytesPerSec = 0
         }

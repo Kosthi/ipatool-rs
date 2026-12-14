@@ -1355,9 +1355,9 @@ public protocol IpatoolCoreProtocol: AnyObject, Sendable {
     func cacheSizeBytes()  -> UInt64
     
     /**
-     * Purges reproducible cached assets under `cache_dir` (and leftover `.part` downloads),
+     * Purges reproducible cached assets under `cache_dir` (and leftover `.partial`/`.part` downloads),
      * returning the number of bytes freed while preserving credentials, ADI state, OTA Root CA,
-     * and completed `.ipa` downloads.
+     * and completed downloads.
      */
     func clearCache() throws  -> UInt64
     
@@ -1367,7 +1367,7 @@ public protocol IpatoolCoreProtocol: AnyObject, Sendable {
     func currentAccount()  -> FfiAccountInfo?
     
     /**
-     * Deletes a downloaded `.ipa` package from disk and removes its record.
+     * Deletes a downloaded package from disk and removes its record.
      */
     func deleteDownload(id: String) throws 
     
@@ -1377,28 +1377,38 @@ public protocol IpatoolCoreProtocol: AnyObject, Sendable {
     func deviceGuid()  -> String
     
     /**
-     * Acquires download info (optionally auto-purchasing a free license), streams the IPA
-     * to local storage with live progress & cancellation, patches `iTunesMetadata.plist`
-     * and `SC_Info/\*.sinf` **in place** without a 2x flash copy, and records the download.
+     * Discards any `.partial` staging file for an aborted/failed download task when the user
+     * explicitly removes the task from the queue, returning the number of bytes freed.
      */
-    func downloadIpa(appId: Int64, bundleId: String?, appName: String?, artworkUrl: String?, externalVersionId: String?, autoPurchase: Bool, progress: FfiDownloadProgressCallback?, cancelToken: FfiCancelToken?) async throws  -> FfiDownloadedIpa
+    func discardPartialDownload(bundleId: String, externalVersionId: String?, platform: FfiPlatform)  -> UInt64
+    
+    /**
+     * Acquires download info for `platform` (optionally auto-purchasing a free license), streams
+     * the `.ipa` or macOS `.pkg` to a resumable `.partial` file with automatic HTTP `Range`
+     * retries and CDN URL refresh, finalizes in place without a 2x flash copy, and records it.
+     *
+     * On network drop or cancellation, the `.partial` file is preserved on disk so subsequent
+     * calls resume seamlessly from the last flushed byte.
+     */
+    func downloadIpa(appId: Int64, bundleId: String?, appName: String?, artworkUrl: String?, externalVersionId: String?, platform: FfiPlatform, autoPurchase: Bool, progress: FfiDownloadProgressCallback?, cancelToken: FfiCancelToken?) async throws  -> FfiDownloadedIpa
     
     /**
      * Resolves the human-readable `CFBundleShortVersionString` and release date for a specific
-     * historical `external_version_id` via HTTP Range partial-ZIP inspection.
+     * historical `external_version_id` on `platform`.
      */
-    func getVersionMetadata(appId: Int64, externalVersionId: String) async throws  -> FfiVersionMetadata
+    func getVersionMetadata(appId: Int64, externalVersionId: String, platform: FfiPlatform) async throws  -> FfiVersionMetadata
     
     /**
-     * Returns all locally downloaded `.ipa` packages, reconciled with the filesystem.
+     * Returns all locally downloaded `.ipa` and `.pkg` packages, reconciled with the filesystem.
      */
     func listDownloads() throws  -> [FfiDownloadedIpa]
     
     /**
-     * Lists available historical external version identifiers for `app_id` (ordered newest-first).
-     * When `auto_purchase` is `true`, automatically claims a free license first if needed.
+     * Lists available historical external version identifiers for `app_id` on `platform`
+     * (ordered newest-first). When `auto_purchase` is `true`, automatically claims a free
+     * license first if needed.
      */
-    func listVersions(appId: Int64, autoPurchase: Bool) async throws  -> FfiVersionList
+    func listVersions(appId: Int64, platform: FfiPlatform, autoPurchase: Bool) async throws  -> FfiVersionList
     
     /**
      * Signs in with an Apple ID and password.
@@ -1416,9 +1426,9 @@ public protocol IpatoolCoreProtocol: AnyObject, Sendable {
     func logout() throws 
     
     /**
-     * Looks up a single iOS App Store app by bundle identifier.
+     * Looks up a single App Store app by bundle identifier for `platform`.
      */
-    func lookupApp(bundleId: String, country: String) async throws  -> FfiApp?
+    func lookupApp(bundleId: String, country: String, platform: FfiPlatform) async throws  -> FfiApp?
     
     /**
      * Returns the SHA-256 fingerprint of the persistent local OTA Root CA (creating it if needed).
@@ -1426,14 +1436,15 @@ public protocol IpatoolCoreProtocol: AnyObject, Sendable {
     func otaCaFingerprint() throws  -> String
     
     /**
-     * Claims a free App Store license for `app_id` under the signed-in account.
+     * Claims a free App Store license for `app_id` on `platform` under the signed-in account.
      */
-    func purchaseLicense(appId: Int64) async throws 
+    func purchaseLicense(appId: Int64, platform: FfiPlatform) async throws 
     
     /**
-     * Searches the iOS App Store catalog in the given `country` storefront (e.g. `"US"`, `"CN"`).
+     * Searches the App Store catalog for `platform` (`iphone`, `ipad`, `appletv`, `macos`, `visionos`)
+     * in the given `country` storefront (e.g. `"US"`, `"CN"`).
      */
-    func searchApps(term: String, country: String, limit: UInt32) async throws  -> [FfiApp]
+    func searchApps(term: String, country: String, platform: FfiPlatform, limit: UInt32) async throws  -> [FfiApp]
     
     /**
      * Starts the local loopback `OtaServer` bound strictly to `127.0.0.1` (`host = "localhost"`),
@@ -1531,9 +1542,9 @@ open func cacheSizeBytes() -> UInt64  {
 }
     
     /**
-     * Purges reproducible cached assets under `cache_dir` (and leftover `.part` downloads),
+     * Purges reproducible cached assets under `cache_dir` (and leftover `.partial`/`.part` downloads),
      * returning the number of bytes freed while preserving credentials, ADI state, OTA Root CA,
-     * and completed `.ipa` downloads.
+     * and completed downloads.
      */
 open func clearCache()throws  -> UInt64  {
     return try  FfiConverterUInt64.lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
@@ -1557,7 +1568,7 @@ open func currentAccount() -> FfiAccountInfo?  {
 }
     
     /**
-     * Deletes a downloaded `.ipa` package from disk and removes its record.
+     * Deletes a downloaded package from disk and removes its record.
      */
 open func deleteDownload(id: String)throws   {try rustCallWithError(FfiConverterTypeFfiError_lift) {
         uniffiCallStatus in
@@ -1581,16 +1592,35 @@ open func deviceGuid() -> String  {
 }
     
     /**
-     * Acquires download info (optionally auto-purchasing a free license), streams the IPA
-     * to local storage with live progress & cancellation, patches `iTunesMetadata.plist`
-     * and `SC_Info/\*.sinf` **in place** without a 2x flash copy, and records the download.
+     * Discards any `.partial` staging file for an aborted/failed download task when the user
+     * explicitly removes the task from the queue, returning the number of bytes freed.
      */
-open func downloadIpa(appId: Int64, bundleId: String?, appName: String?, artworkUrl: String?, externalVersionId: String?, autoPurchase: Bool, progress: FfiDownloadProgressCallback?, cancelToken: FfiCancelToken?)async throws  -> FfiDownloadedIpa  {
+open func discardPartialDownload(bundleId: String, externalVersionId: String?, platform: FfiPlatform) -> UInt64  {
+    return try!  FfiConverterUInt64.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_ipatool_ffi_fn_method_ipatoolcore_discard_partial_download(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(bundleId),
+        FfiConverterOptionString.lower(externalVersionId),
+        FfiConverterTypeFfiPlatform_lower(platform),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Acquires download info for `platform` (optionally auto-purchasing a free license), streams
+     * the `.ipa` or macOS `.pkg` to a resumable `.partial` file with automatic HTTP `Range`
+     * retries and CDN URL refresh, finalizes in place without a 2x flash copy, and records it.
+     *
+     * On network drop or cancellation, the `.partial` file is preserved on disk so subsequent
+     * calls resume seamlessly from the last flushed byte.
+     */
+open func downloadIpa(appId: Int64, bundleId: String?, appName: String?, artworkUrl: String?, externalVersionId: String?, platform: FfiPlatform, autoPurchase: Bool, progress: FfiDownloadProgressCallback?, cancelToken: FfiCancelToken?)async throws  -> FfiDownloadedIpa  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_ipatool_ffi_fn_method_ipatoolcore_download_ipa(
-                        self.uniffiCloneHandle(),FfiConverterInt64.lower(appId),FfiConverterOptionString.lower(bundleId),FfiConverterOptionString.lower(appName),FfiConverterOptionString.lower(artworkUrl),FfiConverterOptionString.lower(externalVersionId),FfiConverterBool.lower(autoPurchase),FfiConverterOptionTypeFfiDownloadProgressCallback.lower(progress),FfiConverterOptionTypeFfiCancelToken.lower(cancelToken)
+                        self.uniffiCloneHandle(),FfiConverterInt64.lower(appId),FfiConverterOptionString.lower(bundleId),FfiConverterOptionString.lower(appName),FfiConverterOptionString.lower(artworkUrl),FfiConverterOptionString.lower(externalVersionId),FfiConverterTypeFfiPlatform_lower(platform),FfiConverterBool.lower(autoPurchase),FfiConverterOptionTypeFfiDownloadProgressCallback.lower(progress),FfiConverterOptionTypeFfiCancelToken.lower(cancelToken)
                 )
             },
             pollFunc: ffi_ipatool_ffi_rust_future_poll_rust_buffer,
@@ -1603,14 +1633,14 @@ open func downloadIpa(appId: Int64, bundleId: String?, appName: String?, artwork
     
     /**
      * Resolves the human-readable `CFBundleShortVersionString` and release date for a specific
-     * historical `external_version_id` via HTTP Range partial-ZIP inspection.
+     * historical `external_version_id` on `platform`.
      */
-open func getVersionMetadata(appId: Int64, externalVersionId: String)async throws  -> FfiVersionMetadata  {
+open func getVersionMetadata(appId: Int64, externalVersionId: String, platform: FfiPlatform)async throws  -> FfiVersionMetadata  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_ipatool_ffi_fn_method_ipatoolcore_get_version_metadata(
-                        self.uniffiCloneHandle(),FfiConverterInt64.lower(appId),FfiConverterString.lower(externalVersionId)
+                        self.uniffiCloneHandle(),FfiConverterInt64.lower(appId),FfiConverterString.lower(externalVersionId),FfiConverterTypeFfiPlatform_lower(platform)
                 )
             },
             pollFunc: ffi_ipatool_ffi_rust_future_poll_rust_buffer,
@@ -1622,7 +1652,7 @@ open func getVersionMetadata(appId: Int64, externalVersionId: String)async throw
 }
     
     /**
-     * Returns all locally downloaded `.ipa` packages, reconciled with the filesystem.
+     * Returns all locally downloaded `.ipa` and `.pkg` packages, reconciled with the filesystem.
      */
 open func listDownloads()throws  -> [FfiDownloadedIpa]  {
     return try  FfiConverterSequenceTypeFfiDownloadedIpa.lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
@@ -1634,15 +1664,16 @@ open func listDownloads()throws  -> [FfiDownloadedIpa]  {
 }
     
     /**
-     * Lists available historical external version identifiers for `app_id` (ordered newest-first).
-     * When `auto_purchase` is `true`, automatically claims a free license first if needed.
+     * Lists available historical external version identifiers for `app_id` on `platform`
+     * (ordered newest-first). When `auto_purchase` is `true`, automatically claims a free
+     * license first if needed.
      */
-open func listVersions(appId: Int64, autoPurchase: Bool)async throws  -> FfiVersionList  {
+open func listVersions(appId: Int64, platform: FfiPlatform, autoPurchase: Bool)async throws  -> FfiVersionList  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_ipatool_ffi_fn_method_ipatoolcore_list_versions(
-                        self.uniffiCloneHandle(),FfiConverterInt64.lower(appId),FfiConverterBool.lower(autoPurchase)
+                        self.uniffiCloneHandle(),FfiConverterInt64.lower(appId),FfiConverterTypeFfiPlatform_lower(platform),FfiConverterBool.lower(autoPurchase)
                 )
             },
             pollFunc: ffi_ipatool_ffi_rust_future_poll_rust_buffer,
@@ -1689,14 +1720,14 @@ open func logout()throws   {try rustCallWithError(FfiConverterTypeFfiError_lift)
 }
     
     /**
-     * Looks up a single iOS App Store app by bundle identifier.
+     * Looks up a single App Store app by bundle identifier for `platform`.
      */
-open func lookupApp(bundleId: String, country: String)async throws  -> FfiApp?  {
+open func lookupApp(bundleId: String, country: String, platform: FfiPlatform)async throws  -> FfiApp?  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_ipatool_ffi_fn_method_ipatoolcore_lookup_app(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(bundleId),FfiConverterString.lower(country)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(bundleId),FfiConverterString.lower(country),FfiConverterTypeFfiPlatform_lower(platform)
                 )
             },
             pollFunc: ffi_ipatool_ffi_rust_future_poll_rust_buffer,
@@ -1720,14 +1751,14 @@ open func otaCaFingerprint()throws  -> String  {
 }
     
     /**
-     * Claims a free App Store license for `app_id` under the signed-in account.
+     * Claims a free App Store license for `app_id` on `platform` under the signed-in account.
      */
-open func purchaseLicense(appId: Int64)async throws   {
+open func purchaseLicense(appId: Int64, platform: FfiPlatform)async throws   {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_ipatool_ffi_fn_method_ipatoolcore_purchase_license(
-                        self.uniffiCloneHandle(),FfiConverterInt64.lower(appId)
+                        self.uniffiCloneHandle(),FfiConverterInt64.lower(appId),FfiConverterTypeFfiPlatform_lower(platform)
                 )
             },
             pollFunc: ffi_ipatool_ffi_rust_future_poll_void,
@@ -1739,14 +1770,15 @@ open func purchaseLicense(appId: Int64)async throws   {
 }
     
     /**
-     * Searches the iOS App Store catalog in the given `country` storefront (e.g. `"US"`, `"CN"`).
+     * Searches the App Store catalog for `platform` (`iphone`, `ipad`, `appletv`, `macos`, `visionos`)
+     * in the given `country` storefront (e.g. `"US"`, `"CN"`).
      */
-open func searchApps(term: String, country: String, limit: UInt32)async throws  -> [FfiApp]  {
+open func searchApps(term: String, country: String, platform: FfiPlatform, limit: UInt32)async throws  -> [FfiApp]  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_ipatool_ffi_fn_method_ipatoolcore_search_apps(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(term),FfiConverterString.lower(country),FfiConverterUInt32.lower(limit)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(term),FfiConverterString.lower(country),FfiConverterTypeFfiPlatform_lower(platform),FfiConverterUInt32.lower(limit)
                 )
             },
             pollFunc: ffi_ipatool_ffi_rust_future_poll_rust_buffer,
@@ -1929,10 +1961,11 @@ public struct FfiApp: Equatable, Hashable {
     public var primaryGenre: String?
     public var averageRating: Double?
     public var currentVersionReleaseDate: String?
+    public var platform: FfiPlatform
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: Int64, bundleId: String, name: String, version: String?, price: Double, formattedPrice: String?, sellerName: String?, artworkUrl: String?, description: String?, releaseNotes: String?, fileSizeBytes: UInt64?, minimumOsVersion: String?, primaryGenre: String?, averageRating: Double?, currentVersionReleaseDate: String?) {
+    public init(id: Int64, bundleId: String, name: String, version: String?, price: Double, formattedPrice: String?, sellerName: String?, artworkUrl: String?, description: String?, releaseNotes: String?, fileSizeBytes: UInt64?, minimumOsVersion: String?, primaryGenre: String?, averageRating: Double?, currentVersionReleaseDate: String?, platform: FfiPlatform) {
         self.id = id
         self.bundleId = bundleId
         self.name = name
@@ -1948,6 +1981,7 @@ public struct FfiApp: Equatable, Hashable {
         self.primaryGenre = primaryGenre
         self.averageRating = averageRating
         self.currentVersionReleaseDate = currentVersionReleaseDate
+        self.platform = platform
     }
 
     
@@ -1980,7 +2014,8 @@ public struct FfiConverterTypeFfiApp: FfiConverterRustBuffer {
                 minimumOsVersion: FfiConverterOptionString.read(from: &buf), 
                 primaryGenre: FfiConverterOptionString.read(from: &buf), 
                 averageRating: FfiConverterOptionDouble.read(from: &buf), 
-                currentVersionReleaseDate: FfiConverterOptionString.read(from: &buf)
+                currentVersionReleaseDate: FfiConverterOptionString.read(from: &buf), 
+                platform: FfiConverterTypeFfiPlatform.read(from: &buf)
         )
     }
 
@@ -2000,6 +2035,7 @@ public struct FfiConverterTypeFfiApp: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.primaryGenre, into: &buf)
         FfiConverterOptionDouble.write(value.averageRating, into: &buf)
         FfiConverterOptionString.write(value.currentVersionReleaseDate, into: &buf)
+        FfiConverterTypeFfiPlatform.write(value.platform, into: &buf)
     }
 }
 
@@ -2020,7 +2056,7 @@ public func FfiConverterTypeFfiApp_lift(_ buf: RustBuffer) throws -> FfiApp {
 
 
 /**
- * Persisted record for a locally downloaded and patched `.ipa` package.
+ * Persisted record for a locally downloaded `.ipa` or macOS `.pkg` package.
  */
 public struct FfiDownloadedIpa: Equatable, Hashable {
     public var id: String
@@ -2036,10 +2072,13 @@ public struct FfiDownloadedIpa: Equatable, Hashable {
     public var fileSize: UInt64
     public var downloadedAtUnix: Int64
     public var hasSinf: Bool
+    public var platform: FfiPlatform
+    public var packageFormat: FfiPackageFormat
+    public var supportsLocalIosInstall: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, appId: Int64, displayName: String, bundleId: String, version: String, buildVersion: String?, externalVersionId: String?, artworkUrl: String?, appleId: String?, filePath: String, fileSize: UInt64, downloadedAtUnix: Int64, hasSinf: Bool) {
+    public init(id: String, appId: Int64, displayName: String, bundleId: String, version: String, buildVersion: String?, externalVersionId: String?, artworkUrl: String?, appleId: String?, filePath: String, fileSize: UInt64, downloadedAtUnix: Int64, hasSinf: Bool, platform: FfiPlatform, packageFormat: FfiPackageFormat, supportsLocalIosInstall: Bool) {
         self.id = id
         self.appId = appId
         self.displayName = displayName
@@ -2053,6 +2092,9 @@ public struct FfiDownloadedIpa: Equatable, Hashable {
         self.fileSize = fileSize
         self.downloadedAtUnix = downloadedAtUnix
         self.hasSinf = hasSinf
+        self.platform = platform
+        self.packageFormat = packageFormat
+        self.supportsLocalIosInstall = supportsLocalIosInstall
     }
 
     
@@ -2083,7 +2125,10 @@ public struct FfiConverterTypeFfiDownloadedIpa: FfiConverterRustBuffer {
                 filePath: FfiConverterString.read(from: &buf), 
                 fileSize: FfiConverterUInt64.read(from: &buf), 
                 downloadedAtUnix: FfiConverterInt64.read(from: &buf), 
-                hasSinf: FfiConverterBool.read(from: &buf)
+                hasSinf: FfiConverterBool.read(from: &buf), 
+                platform: FfiConverterTypeFfiPlatform.read(from: &buf), 
+                packageFormat: FfiConverterTypeFfiPackageFormat.read(from: &buf), 
+                supportsLocalIosInstall: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -2101,6 +2146,9 @@ public struct FfiConverterTypeFfiDownloadedIpa: FfiConverterRustBuffer {
         FfiConverterUInt64.write(value.fileSize, into: &buf)
         FfiConverterInt64.write(value.downloadedAtUnix, into: &buf)
         FfiConverterBool.write(value.hasSinf, into: &buf)
+        FfiConverterTypeFfiPlatform.write(value.platform, into: &buf)
+        FfiConverterTypeFfiPackageFormat.write(value.packageFormat, into: &buf)
+        FfiConverterBool.write(value.supportsLocalIosInstall, into: &buf)
     }
 }
 
@@ -2421,7 +2469,8 @@ public func FfiConverterTypeFfiVersionList_lift(_ buf: RustBuffer) throws -> Ffi
 
 
 /**
- * Detailed version string and release date resolved via HTTP Range partial-ZIP inspection.
+ * Detailed version string and release date resolved via HTTP Range partial-ZIP inspection
+ * (or commerce metadata for macOS `.pkg` archives).
  */
 public struct FfiVersionMetadata: Equatable, Hashable {
     public var externalVersionId: String
@@ -2495,6 +2544,8 @@ public enum FfiDownloadStage: Equatable, Hashable {
     case purchasingLicense
     case downloading(receivedBytes: UInt64, totalBytes: UInt64?, bytesPerSec: UInt64
     )
+    case retrying(attempt: UInt32, maxRetries: UInt32, receivedBytes: UInt64, totalBytes: UInt64?, reason: String
+    )
     case patching
     case completed
 
@@ -2525,9 +2576,12 @@ public struct FfiConverterTypeFfiDownloadStage: FfiConverterRustBuffer {
         case 3: return .downloading(receivedBytes: try FfiConverterUInt64.read(from: &buf), totalBytes: try FfiConverterOptionUInt64.read(from: &buf), bytesPerSec: try FfiConverterUInt64.read(from: &buf)
         )
         
-        case 4: return .patching
+        case 4: return .retrying(attempt: try FfiConverterUInt32.read(from: &buf), maxRetries: try FfiConverterUInt32.read(from: &buf), receivedBytes: try FfiConverterUInt64.read(from: &buf), totalBytes: try FfiConverterOptionUInt64.read(from: &buf), reason: try FfiConverterString.read(from: &buf)
+        )
         
-        case 5: return .completed
+        case 5: return .patching
+        
+        case 6: return .completed
         
         default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -2552,12 +2606,21 @@ public struct FfiConverterTypeFfiDownloadStage: FfiConverterRustBuffer {
             FfiConverterUInt64.write(bytesPerSec, into: &buf)
             
         
-        case .patching:
+        case let .retrying(attempt,maxRetries,receivedBytes,totalBytes,reason):
             writeInt(&buf, Int32(4))
+            FfiConverterUInt32.write(attempt, into: &buf)
+            FfiConverterUInt32.write(maxRetries, into: &buf)
+            FfiConverterUInt64.write(receivedBytes, into: &buf)
+            FfiConverterOptionUInt64.write(totalBytes, into: &buf)
+            FfiConverterString.write(reason, into: &buf)
+            
+        
+        case .patching:
+            writeInt(&buf, Int32(5))
         
         
         case .completed:
-            writeInt(&buf, Int32(5))
+            writeInt(&buf, Int32(6))
         
         }
     }
@@ -2841,6 +2904,165 @@ public func FfiConverterTypeFfiOtaEvent_lift(_ buf: RustBuffer) throws -> FfiOta
 #endif
 @Sendable public func FfiConverterTypeFfiOtaEvent_lower(_ value: FfiOtaEvent) -> RustBuffer {
     return FfiConverterTypeFfiOtaEvent.lower(value)
+}
+
+
+
+/**
+ * Deliverable archive container format (`.ipa` ZIP vs `.pkg` macOS installer).
+ */
+
+public enum FfiPackageFormat: Equatable, Hashable {
+    
+    case ipa
+    case pkg
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiPackageFormat: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiPackageFormat: FfiConverterRustBuffer {
+    typealias SwiftType = FfiPackageFormat
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPackageFormat {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .ipa
+        
+        case 2: return .pkg
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiPackageFormat, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .ipa:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .pkg:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPackageFormat_lift(_ buf: RustBuffer) throws -> FfiPackageFormat {
+    return try FfiConverterTypeFfiPackageFormat.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeFfiPackageFormat_lower(_ value: FfiPackageFormat) -> RustBuffer {
+    return FfiConverterTypeFfiPackageFormat.lower(value)
+}
+
+
+
+/**
+ * Target Apple App Store software platform exposed across FFI.
+ */
+
+public enum FfiPlatform: Equatable, Hashable {
+    
+    case iphone
+    case ipad
+    case appletv
+    case macos
+    case visionos
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiPlatform: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiPlatform: FfiConverterRustBuffer {
+    typealias SwiftType = FfiPlatform
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPlatform {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .iphone
+        
+        case 2: return .ipad
+        
+        case 3: return .appletv
+        
+        case 4: return .macos
+        
+        case 5: return .visionos
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiPlatform, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .iphone:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .ipad:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .appletv:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .macos:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .visionos:
+            writeInt(&buf, Int32(5))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPlatform_lift(_ buf: RustBuffer) throws -> FfiPlatform {
+    return try FfiConverterTypeFfiPlatform.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeFfiPlatform_lower(_ value: FfiPlatform) -> RustBuffer {
+    return FfiConverterTypeFfiPlatform.lower(value)
 }
 
 
@@ -3226,28 +3448,31 @@ private let initializationResult: InitializationResult = {
     if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_cache_size_bytes() != 13841) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_clear_cache() != 4434) {
+    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_clear_cache() != 55329) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_current_account() != 33863) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_delete_download() != 18735) {
+    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_delete_download() != 31545) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_device_guid() != 45702) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_download_ipa() != 42158) {
+    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_discard_partial_download() != 52803) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_get_version_metadata() != 21591) {
+    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_download_ipa() != 38423) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_list_downloads() != 35106) {
+    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_get_version_metadata() != 48732) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_list_versions() != 35973) {
+    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_list_downloads() != 15845) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_list_versions() != 44297) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_login() != 6194) {
@@ -3256,16 +3481,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_logout() != 17904) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_lookup_app() != 13582) {
+    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_lookup_app() != 52638) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_ota_ca_fingerprint() != 28264) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_purchase_license() != 64271) {
+    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_purchase_license() != 61230) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_search_apps() != 957) {
+    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_search_apps() != 51853) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_start_local_ota() != 2234) {

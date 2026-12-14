@@ -2,7 +2,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use tui_input::backend::crossterm::EventHandler;
 
 use super::action::Action;
-use super::app::{ActiveTab, App_, InputMode};
+use super::app::{ActiveTab, App_, DownloadStage, InputMode};
 
 pub fn handle_key(app: &mut App_, key: KeyEvent) {
     if key.kind == KeyEventKind::Release {
@@ -104,6 +104,9 @@ fn handle_search_normal(app: &mut App_, key: KeyEvent) {
         KeyCode::Char('/') | KeyCode::Char('s') => {
             app.input_mode = InputMode::SearchInput;
         }
+        KeyCode::Char('p') => {
+            app.action_tx.send(Action::CycleSearchPlatform).ok();
+        }
         KeyCode::Down | KeyCode::Char('j') => {
             if !app.search_results.is_empty() {
                 let i = app.search_table_state.selected().map_or(0, |i| {
@@ -137,6 +140,7 @@ fn handle_search_normal(app: &mut App_, key: KeyEvent) {
                         bundle_id: selected.bundle_id.clone(),
                         app_name: selected.name.clone(),
                         app_id: selected.id,
+                        platform: app.search_platform,
                         auto_install: false,
                     })
                     .ok();
@@ -147,10 +151,14 @@ fn handle_search_normal(app: &mut App_, key: KeyEvent) {
                 app.action_tx.send(Action::InstallSelectedFromSearch).ok();
             }
         }
-        KeyCode::Char('p') => {
+        KeyCode::Char('b') | KeyCode::Char('P') => {
             if let Some(selected) = app.selected_app() {
                 app.action_tx
-                    .send(Action::Purchase(selected.id, selected.name.clone()))
+                    .send(Action::Purchase {
+                        app_id: selected.id,
+                        app_name: selected.name.clone(),
+                        platform: app.search_platform,
+                    })
                     .ok();
             }
         }
@@ -181,6 +189,14 @@ fn handle_downloads_normal(app: &mut App_, key: KeyEvent) {
                 }
             });
             app.download_list_state.select(Some(i));
+        }
+        KeyCode::Char('r') => {
+            if let Some(idx) = app.download_list_state.selected()
+                && let Some(dl) = app.downloads.get(idx)
+                && matches!(dl.stage, DownloadStage::Failed | DownloadStage::Cancelled)
+            {
+                app.action_tx.send(Action::ResumeDownload(dl.id)).ok();
+            }
         }
         KeyCode::Char('i') => {
             if app.download_list_state.selected().is_some() {
@@ -308,13 +324,14 @@ mod tests {
     use ratatui::widgets::{ListState, TableState};
     use tokio::sync::mpsc::{self, UnboundedReceiver};
     use tokio::sync::{Mutex, Semaphore};
+    use tokio_util::sync::CancellationToken;
     use tui_input::Input;
 
     use ipatool_core::client::AppleClient;
     use ipatool_core::model::Platform;
 
     use super::*;
-    use crate::tui::app::{ActiveTab, App_, InputMode};
+    use crate::tui::app::{ActiveTab, App_, DownloadTask, InputMode};
 
     fn test_app_with_rx() -> (App_, UnboundedReceiver<Action>) {
         let (action_tx, action_rx) = mpsc::unbounded_channel();
@@ -443,5 +460,41 @@ mod tests {
         app.input_mode = InputMode::OtaInstall;
         handle_key(&mut app, key(KeyCode::Char('i'), KeyEventKind::Press));
         assert!(matches!(action_rx.try_recv(), Ok(Action::CloseOtaModal)));
+    }
+
+    #[test]
+    fn p_key_on_search_cycles_platform_and_r_key_on_downloads_resumes_failed_task() {
+        let (mut app, mut action_rx) = test_app_with_rx();
+
+        handle_key(&mut app, key(KeyCode::Char('p'), KeyEventKind::Press));
+        assert!(matches!(
+            action_rx.try_recv(),
+            Ok(Action::CycleSearchPlatform)
+        ));
+
+        app.active_tab = ActiveTab::Downloads;
+        app.downloads.push(DownloadTask {
+            id: 7,
+            app_id: 100,
+            bundle_id: "com.example.app".into(),
+            app_name: "Demo".into(),
+            platform: Platform::AppleTV,
+            stage: DownloadStage::Failed,
+            progress: 4096,
+            total: 8192,
+            output_path: None,
+            partial_path: None,
+            auto_install: false,
+            retry_status: None,
+            error: Some("connection reset".into()),
+            cancel_token: CancellationToken::new(),
+        });
+        app.download_list_state.select(Some(0));
+
+        handle_key(&mut app, key(KeyCode::Char('r'), KeyEventKind::Press));
+        assert!(matches!(
+            action_rx.try_recv(),
+            Ok(Action::ResumeDownload(7))
+        ));
     }
 }

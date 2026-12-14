@@ -57,6 +57,7 @@ pub enum DownloadStage {
     Queued,
     Purchasing,
     Downloading,
+    Retrying,
     Patching,
     Complete,
     Failed,
@@ -69,6 +70,7 @@ impl std::fmt::Display for DownloadStage {
             Self::Queued => write!(f, "Queued"),
             Self::Purchasing => write!(f, "Purchasing"),
             Self::Downloading => write!(f, "Downloading"),
+            Self::Retrying => write!(f, "Retrying"),
             Self::Patching => write!(f, "Patching"),
             Self::Complete => write!(f, "Complete"),
             Self::Failed => write!(f, "Failed"),
@@ -80,12 +82,16 @@ impl std::fmt::Display for DownloadStage {
 pub struct DownloadTask {
     pub id: usize,
     pub app_id: i64,
+    pub bundle_id: String,
     pub app_name: String,
+    pub platform: Platform,
     pub stage: DownloadStage,
     pub progress: u64,
     pub total: u64,
     pub output_path: Option<PathBuf>,
+    pub partial_path: Option<PathBuf>,
     pub auto_install: bool,
+    pub retry_status: Option<String>,
     pub error: Option<String>,
     pub cancel_token: CancellationToken,
 }
@@ -187,21 +193,11 @@ impl App_ {
         self.selected_detail = self.selected_app().cloned();
     }
 
-    pub fn download_by_id(&self, id: usize) -> Option<&DownloadTask> {
-        self.downloads.iter().find(|d| d.id == id)
-    }
-
     pub fn download_by_id_mut(&mut self, id: usize) -> Option<&mut DownloadTask> {
         self.downloads.iter_mut().find(|d| d.id == id)
     }
 
-    pub fn clear_finished_downloads(&mut self) {
-        self.downloads.retain(|d| {
-            !matches!(
-                d.stage,
-                DownloadStage::Complete | DownloadStage::Failed | DownloadStage::Cancelled
-            )
-        });
+    pub fn fix_download_selection(&mut self) {
         if self.downloads.is_empty() {
             self.download_list_state.select(None);
         } else if let Some(sel) = self.download_list_state.selected()
@@ -210,5 +206,13 @@ impl App_ {
             self.download_list_state
                 .select(Some(self.downloads.len() - 1));
         }
+    }
+
+    /// Clears completed downloads while preserving failed/resumable downloads in the list
+    /// so users can resume them with `r` (or remove an individual entry with `x`).
+    pub fn clear_finished_downloads(&mut self) {
+        self.downloads
+            .retain(|d| d.stage != DownloadStage::Complete);
+        self.fix_download_selection();
     }
 }

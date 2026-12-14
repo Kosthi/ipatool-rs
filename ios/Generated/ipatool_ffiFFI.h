@@ -315,14 +315,19 @@ void uniffi_ipatool_ffi_fn_method_ipatoolcore_delete_download(uint64_t ptr, Rust
 RustBuffer uniffi_ipatool_ffi_fn_method_ipatoolcore_device_guid(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_FN_METHOD_IPATOOLCORE_DISCARD_PARTIAL_DOWNLOAD
+#define UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_FN_METHOD_IPATOOLCORE_DISCARD_PARTIAL_DOWNLOAD
+uint64_t uniffi_ipatool_ffi_fn_method_ipatoolcore_discard_partial_download(uint64_t ptr, RustBuffer bundle_id, RustBuffer external_version_id, RustBuffer platform, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_FN_METHOD_IPATOOLCORE_DOWNLOAD_IPA
 #define UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_FN_METHOD_IPATOOLCORE_DOWNLOAD_IPA
-uint64_t uniffi_ipatool_ffi_fn_method_ipatoolcore_download_ipa(uint64_t ptr, int64_t app_id, RustBuffer bundle_id, RustBuffer app_name, RustBuffer artwork_url, RustBuffer external_version_id, int8_t auto_purchase, RustBuffer progress, RustBuffer cancel_token
+uint64_t uniffi_ipatool_ffi_fn_method_ipatoolcore_download_ipa(uint64_t ptr, int64_t app_id, RustBuffer bundle_id, RustBuffer app_name, RustBuffer artwork_url, RustBuffer external_version_id, RustBuffer platform, int8_t auto_purchase, RustBuffer progress, RustBuffer cancel_token
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_FN_METHOD_IPATOOLCORE_GET_VERSION_METADATA
 #define UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_FN_METHOD_IPATOOLCORE_GET_VERSION_METADATA
-uint64_t uniffi_ipatool_ffi_fn_method_ipatoolcore_get_version_metadata(uint64_t ptr, int64_t app_id, RustBuffer external_version_id
+uint64_t uniffi_ipatool_ffi_fn_method_ipatoolcore_get_version_metadata(uint64_t ptr, int64_t app_id, RustBuffer external_version_id, RustBuffer platform
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_FN_METHOD_IPATOOLCORE_LIST_DOWNLOADS
@@ -332,7 +337,7 @@ RustBuffer uniffi_ipatool_ffi_fn_method_ipatoolcore_list_downloads(uint64_t ptr,
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_FN_METHOD_IPATOOLCORE_LIST_VERSIONS
 #define UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_FN_METHOD_IPATOOLCORE_LIST_VERSIONS
-uint64_t uniffi_ipatool_ffi_fn_method_ipatoolcore_list_versions(uint64_t ptr, int64_t app_id, int8_t auto_purchase
+uint64_t uniffi_ipatool_ffi_fn_method_ipatoolcore_list_versions(uint64_t ptr, int64_t app_id, RustBuffer platform, int8_t auto_purchase
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_FN_METHOD_IPATOOLCORE_LOGIN
@@ -347,7 +352,7 @@ void uniffi_ipatool_ffi_fn_method_ipatoolcore_logout(uint64_t ptr, RustCallStatu
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_FN_METHOD_IPATOOLCORE_LOOKUP_APP
 #define UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_FN_METHOD_IPATOOLCORE_LOOKUP_APP
-uint64_t uniffi_ipatool_ffi_fn_method_ipatoolcore_lookup_app(uint64_t ptr, RustBuffer bundle_id, RustBuffer country
+uint64_t uniffi_ipatool_ffi_fn_method_ipatoolcore_lookup_app(uint64_t ptr, RustBuffer bundle_id, RustBuffer country, RustBuffer platform
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_FN_METHOD_IPATOOLCORE_OTA_CA_FINGERPRINT
@@ -357,12 +362,12 @@ RustBuffer uniffi_ipatool_ffi_fn_method_ipatoolcore_ota_ca_fingerprint(uint64_t 
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_FN_METHOD_IPATOOLCORE_PURCHASE_LICENSE
 #define UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_FN_METHOD_IPATOOLCORE_PURCHASE_LICENSE
-uint64_t uniffi_ipatool_ffi_fn_method_ipatoolcore_purchase_license(uint64_t ptr, int64_t app_id
+uint64_t uniffi_ipatool_ffi_fn_method_ipatoolcore_purchase_license(uint64_t ptr, int64_t app_id, RustBuffer platform
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_FN_METHOD_IPATOOLCORE_SEARCH_APPS
 #define UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_FN_METHOD_IPATOOLCORE_SEARCH_APPS
-uint64_t uniffi_ipatool_ffi_fn_method_ipatoolcore_search_apps(uint64_t ptr, RustBuffer term, RustBuffer country, uint32_t limit
+uint64_t uniffi_ipatool_ffi_fn_method_ipatoolcore_search_apps(uint64_t ptr, RustBuffer term, RustBuffer country, RustBuffer platform, uint32_t limit
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_FN_METHOD_IPATOOLCORE_START_LOCAL_OTA
@@ -748,6 +753,12 @@ uint16_t uniffi_ipatool_ffi_checksum_method_ipatoolcore_delete_download(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_CHECKSUM_METHOD_IPATOOLCORE_DEVICE_GUID
 #define UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_CHECKSUM_METHOD_IPATOOLCORE_DEVICE_GUID
 uint16_t uniffi_ipatool_ffi_checksum_method_ipatoolcore_device_guid(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_CHECKSUM_METHOD_IPATOOLCORE_DISCARD_PARTIAL_DOWNLOAD
+#define UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_CHECKSUM_METHOD_IPATOOLCORE_DISCARD_PARTIAL_DOWNLOAD
+uint16_t uniffi_ipatool_ffi_checksum_method_ipatoolcore_discard_partial_download(void
     
 );
 #endif

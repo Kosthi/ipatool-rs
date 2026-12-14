@@ -2,6 +2,84 @@ import Foundation
 import SwiftUI
 import UIKit
 
+extension FfiPlatform {
+    static let allPlatforms: [FfiPlatform] = [
+        .iphone, .ipad, .appletv, .macos, .visionos,
+    ]
+
+    var localizedTitle: String {
+        switch self {
+        case .iphone:
+            return L10n.tr("platform.iphone")
+        case .ipad:
+            return L10n.tr("platform.ipad")
+        case .appletv:
+            return L10n.tr("platform.appletv")
+        case .macos:
+            return L10n.tr("platform.macos")
+        case .visionos:
+            return L10n.tr("platform.visionos")
+        }
+    }
+
+    var osVersionPrefix: String {
+        switch self {
+        case .iphone:
+            return L10n.tr("platform.os_prefix.iphone")
+        case .ipad:
+            return L10n.tr("platform.os_prefix.ipad")
+        case .appletv:
+            return L10n.tr("platform.os_prefix.appletv")
+        case .macos:
+            return L10n.tr("platform.os_prefix.macos")
+        case .visionos:
+            return L10n.tr("platform.os_prefix.visionos")
+        }
+    }
+
+    var systemImageName: String {
+        switch self {
+        case .iphone:
+            return "iphone"
+        case .ipad:
+            return "ipad"
+        case .appletv:
+            return "appletv"
+        case .macos:
+            return "laptopcomputer"
+        case .visionos:
+            if UIImage(systemName: "visionpro") != nil {
+                return "visionpro"
+            }
+            return "eyeglasses"
+        }
+    }
+
+    var supportsLocalIosInstall: Bool {
+        switch self {
+        case .iphone, .ipad:
+            return true
+        case .appletv, .macos, .visionos:
+            return false
+        }
+    }
+
+    var badgeTintColor: Color {
+        switch self {
+        case .iphone:
+            return .blue
+        case .ipad:
+            return .cyan
+        case .appletv:
+            return .indigo
+        case .macos:
+            return .orange
+        case .visionos:
+            return .purple
+        }
+    }
+}
+
 enum Formatters {
     static func bytes(_ count: UInt64) -> String {
         let formatter = ByteCountFormatter()
@@ -45,6 +123,13 @@ enum Formatters {
         return scalars.isEmpty ? "🌐" : String(scalars)
     }
 
+    static func packageBadgeLabel(platform: FfiPlatform, format: FfiPackageFormat) -> String {
+        if format == .pkg || platform == .macos {
+            return L10n.tr("platform.badge.macos_pkg")
+        }
+        return platform.localizedTitle
+    }
+
     static func friendlyError(_ error: Error) -> String {
         if let ffiErr = error as? FfiError {
             switch ffiErr {
@@ -72,8 +157,28 @@ enum Formatters {
     }
 }
 
-/// iOS 15+ native UIKit Share Sheet (`UIActivityViewController`) wrapper for exporting `.ipa` files
-/// to Files, AirDrop, TrollStore, LiveContainer, or third-party signers.
+struct PlatformBadgePill: View {
+    let platform: FfiPlatform
+    var packageFormat: FfiPackageFormat = .ipa
+
+    var body: some View {
+        let color = platform.badgeTintColor
+        HStack(spacing: 3) {
+            Image(systemName: platform.systemImageName)
+                .font(.system(size: 8.5, weight: .semibold))
+            Text(Formatters.packageBadgeLabel(platform: platform, format: packageFormat))
+                .font(.system(size: 9.5, weight: .bold))
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(color.opacity(0.16))
+        .foregroundColor(color)
+        .clipShape(Capsule())
+    }
+}
+
+/// iOS 15+ native UIKit Share Sheet (`UIActivityViewController`) wrapper for exporting `.ipa` / `.pkg`
+/// files to Files, AirDrop, TrollStore, LiveContainer, or third-party signers.
 struct ShareItem: Identifiable {
     let id = UUID()
     let url: URL

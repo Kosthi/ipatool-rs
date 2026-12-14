@@ -1,12 +1,79 @@
 use std::sync::Arc;
 
-use ipatool_core::model::Account;
 use ipatool_core::model::app::App;
 use ipatool_core::model::storefront::country_code_from_store_front;
+use ipatool_core::model::{Account, PackageFormat, Platform};
 use ipatool_core::ota::{OtaEvent, OtaServer, OtaSessionInfo};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
+
+/// Target Apple App Store software platform exposed across FFI.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, uniffi::Enum,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum FfiPlatform {
+    #[default]
+    Iphone,
+    Ipad,
+    Appletv,
+    Macos,
+    Visionos,
+}
+
+impl From<Platform> for FfiPlatform {
+    fn from(value: Platform) -> Self {
+        match value {
+            Platform::IPhone => Self::Iphone,
+            Platform::IPad => Self::Ipad,
+            Platform::AppleTV => Self::Appletv,
+            Platform::MacOS => Self::Macos,
+            Platform::VisionOS => Self::Visionos,
+        }
+    }
+}
+
+impl From<FfiPlatform> for Platform {
+    fn from(value: FfiPlatform) -> Self {
+        match value {
+            FfiPlatform::Iphone => Self::IPhone,
+            FfiPlatform::Ipad => Self::IPad,
+            FfiPlatform::Appletv => Self::AppleTV,
+            FfiPlatform::Macos => Self::MacOS,
+            FfiPlatform::Visionos => Self::VisionOS,
+        }
+    }
+}
+
+/// Deliverable archive container format (`.ipa` ZIP vs `.pkg` macOS installer).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, uniffi::Enum,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum FfiPackageFormat {
+    #[default]
+    Ipa,
+    Pkg,
+}
+
+impl From<PackageFormat> for FfiPackageFormat {
+    fn from(value: PackageFormat) -> Self {
+        match value {
+            PackageFormat::Ipa => Self::Ipa,
+            PackageFormat::Pkg => Self::Pkg,
+        }
+    }
+}
+
+impl From<FfiPackageFormat> for PackageFormat {
+    fn from(value: FfiPackageFormat) -> Self {
+        match value {
+            FfiPackageFormat::Ipa => Self::Ipa,
+            FfiPackageFormat::Pkg => Self::Pkg,
+        }
+    }
+}
 
 /// Signed-in Apple Account summary (never exposes raw password or token to UI).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -65,10 +132,11 @@ pub struct FfiApp {
     pub primary_genre: Option<String>,
     pub average_rating: Option<f64>,
     pub current_version_release_date: Option<String>,
+    pub platform: FfiPlatform,
 }
 
-impl From<App> for FfiApp {
-    fn from(app: App) -> Self {
+impl FfiApp {
+    pub fn from_core(app: App, platform: Platform) -> Self {
         let str_field = |keys: &[&str]| -> Option<String> {
             keys.iter().find_map(|k| {
                 app.extra
@@ -107,7 +175,14 @@ impl From<App> for FfiApp {
             primary_genre: str_field(&["primaryGenreName"]),
             average_rating,
             current_version_release_date: str_field(&["currentVersionReleaseDate"]),
+            platform: FfiPlatform::from(platform),
         }
+    }
+}
+
+impl From<App> for FfiApp {
+    fn from(app: App) -> Self {
+        Self::from_core(app, Platform::IPhone)
     }
 }
 
@@ -127,7 +202,8 @@ pub struct FfiVersionList {
     pub versions: Vec<FfiVersionEntry>,
 }
 
-/// Detailed version string and release date resolved via HTTP Range partial-ZIP inspection.
+/// Detailed version string and release date resolved via HTTP Range partial-ZIP inspection
+/// (or commerce metadata for macOS `.pkg` archives).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiVersionMetadata {
     pub external_version_id: String,
@@ -145,6 +221,13 @@ pub enum FfiDownloadStage {
         received_bytes: u64,
         total_bytes: Option<u64>,
         bytes_per_sec: u64,
+    },
+    Retrying {
+        attempt: u32,
+        max_retries: u32,
+        received_bytes: u64,
+        total_bytes: Option<u64>,
+        reason: String,
     },
     Patching,
     Completed,
@@ -186,7 +269,11 @@ impl FfiCancelToken {
     }
 }
 
-/// Persisted record for a locally downloaded and patched `.ipa` package.
+const fn default_supports_ios_install() -> bool {
+    true
+}
+
+/// Persisted record for a locally downloaded `.ipa` or macOS `.pkg` package.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 pub struct FfiDownloadedIpa {
     pub id: String,
@@ -202,6 +289,26 @@ pub struct FfiDownloadedIpa {
     pub file_size: u64,
     pub downloaded_at_unix: i64,
     pub has_sinf: bool,
+    #[serde(default)]
+    pub platform: FfiPlatform,
+    #[serde(default)]
+    pub package_format: FfiPackageFormat,
+    #[serde(default = "default_supports_ios_install")]
+    pub supports_local_ios_install: bool,
+}
+
+impl FfiDownloadedIpa {
+    pub fn normalize_capabilities(&mut self) {
+        if self.file_path.to_ascii_lowercase().ends_with(".pkg")
+            || self.id.to_ascii_lowercase().ends_with(".pkg")
+        {
+            self.package_format = FfiPackageFormat::Pkg;
+            self.platform = FfiPlatform::Macos;
+        }
+        let core_platform = Platform::from(self.platform);
+        self.supports_local_ios_install = self.package_format == FfiPackageFormat::Ipa
+            && core_platform.supports_ios_ota_install();
+    }
 }
 
 /// Session endpoints and metadata for a running loopback `OtaServer` (`127.0.0.1` / `localhost`).

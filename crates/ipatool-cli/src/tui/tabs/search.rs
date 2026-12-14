@@ -20,15 +20,36 @@ pub fn render(f: &mut Frame, app: &mut App_, area: Rect) {
 
 fn render_search_bar(f: &mut Frame, app: &App_, area: Rect) {
     let is_active = app.input_mode == InputMode::SearchInput;
+    let platform_badge = format!("[{}]", app.search_platform.display_name());
+    let prefix_width = 2 + platform_badge.len() + 2;
 
     let input_text = app.search_input.value();
     let display = if input_text.is_empty() && !is_active {
-        Line::from(Span::styled(
-            "  Search apps... (press /)",
-            theme::input_placeholder(),
-        ))
+        Line::from(vec![
+            Span::styled("  ", theme::label()),
+            Span::styled(
+                platform_badge,
+                Style::default()
+                    .fg(theme::ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    "  Search {} apps... (press / to search, p to switch platform)",
+                    app.search_platform.display_name()
+                ),
+                theme::input_placeholder(),
+            ),
+        ])
     } else {
         Line::from(vec![
+            Span::styled("  ", theme::label()),
+            Span::styled(
+                platform_badge,
+                Style::default()
+                    .fg(theme::ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled("  ", theme::label()),
             Span::styled(input_text, theme::input_active()),
         ])
@@ -48,21 +69,36 @@ fn render_search_bar(f: &mut Frame, app: &App_, area: Rect) {
     f.render_widget(input, area);
 
     if is_active {
-        let cursor_x = area.x + app.search_input.visual_cursor() as u16 + 3;
+        let cursor_x = area.x + prefix_width as u16 + app.search_input.visual_cursor() as u16;
         let cursor_y = area.y;
         f.set_cursor_position((cursor_x, cursor_y));
     }
 }
 
 fn render_content(f: &mut Frame, app: &mut App_, area: Rect) {
+    let plat_name = app.search_platform.display_name();
+    let pkg_ext = app.search_platform.package_extension();
+
     if app.search_results.is_empty() {
         let msg = if app.is_loading {
             vec![
                 Line::from(""),
                 Line::from(""),
-                Line::from(Span::styled("  Searching...", theme::warning_style())),
+                Line::from(Span::styled(
+                    format!("  Searching {plat_name} App Store..."),
+                    theme::warning_style(),
+                )),
             ]
         } else {
+            let action_hint = if app.search_platform.supports_ios_ota_install() {
+                format!(
+                    "  Then d to download .{pkg_ext}, i to OTA install, b to purchase, p to cycle platform"
+                )
+            } else {
+                format!(
+                    "  Then d to download .{pkg_ext} ({plat_name}), b to purchase, p to cycle platform"
+                )
+            };
             vec![
                 Line::from(""),
                 Line::from(""),
@@ -70,13 +106,12 @@ fn render_content(f: &mut Frame, app: &mut App_, area: Rect) {
                 Line::from(Span::styled("  ipatool", theme::title())),
                 Line::from(""),
                 Line::from(Span::styled(
-                    "  Press / to search for iOS apps",
+                    format!(
+                        "  Press / to search for {plat_name} apps (iPhone / iPad / tvOS / macOS / visionOS)"
+                    ),
                     theme::label(),
                 )),
-                Line::from(Span::styled(
-                    "  Then d to download, i to OTA install, p to purchase",
-                    theme::label(),
-                )),
+                Line::from(Span::styled(action_hint, theme::label())),
             ]
         };
         let p = Paragraph::new(msg).alignment(Alignment::Left);
@@ -193,11 +228,37 @@ fn render_detail(f: &mut Frame, app: &App_, area: Rect) {
         .unwrap_or_else(|| "—".to_string());
 
     let app_id_str = selected.id.to_string();
+    let platform_info = format!(
+        "{} (.{})",
+        app.search_platform.display_name(),
+        app.search_platform.package_extension()
+    );
+    let accent = Style::default()
+        .fg(theme::ACCENT)
+        .add_modifier(Modifier::BOLD);
+
+    let mut action_spans = vec![
+        Span::styled("  d", accent),
+        Span::styled(
+            format!(" download .{}  ", app.search_platform.package_extension()),
+            theme::label(),
+        ),
+    ];
+    if app.search_platform.supports_ios_ota_install() {
+        action_spans.push(Span::styled("i", accent));
+        action_spans.push(Span::styled(" install  ", theme::label()));
+    }
+    action_spans.push(Span::styled("b", accent));
+    action_spans.push(Span::styled(" purchase  ", theme::label()));
+    action_spans.push(Span::styled("p", accent));
+    action_spans.push(Span::styled(" platform", theme::label()));
+
     let lines = vec![
         Line::from(""),
         Line::from(Span::styled(format!("  {}", selected.name), theme::title())),
         Line::from(Span::styled(format!("  {artist}"), theme::label())),
         Line::from(""),
+        detail_line("  Platform", &platform_info),
         detail_line("  Bundle", &selected.bundle_id),
         detail_line("  Version", selected.version.as_deref().unwrap_or("—")),
         detail_line("  ID", &app_id_str),
@@ -206,29 +267,7 @@ fn render_detail(f: &mut Frame, app: &App_, area: Rect) {
         detail_line("  Rating", &rating),
         detail_line("  Size", &size),
         Line::from(""),
-        Line::from(vec![
-            Span::styled(
-                "  d",
-                Style::default()
-                    .fg(theme::ACCENT)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" download  ", theme::label()),
-            Span::styled(
-                "i",
-                Style::default()
-                    .fg(theme::ACCENT)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" install  ", theme::label()),
-            Span::styled(
-                "p",
-                Style::default()
-                    .fg(theme::ACCENT)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" purchase", theme::label()),
-        ]),
+        Line::from(action_spans),
     ];
 
     let p = Paragraph::new(lines).block(block).wrap(Wrap { trim: true });

@@ -23,14 +23,14 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use tokio::sync::Mutex;
 use tokio::sync::mpsc;
-
-use ipatool_core::client::AppleClient;
-use ipatool_core::credential::StoreLocation;
-
 use tokio_util::sync::CancellationToken;
 
-use futures_util::StreamExt;
-use tokio::io::AsyncWriteExt;
+use ipatool_core::api::download::{
+    DownloadRetryPolicy, DownloadStreamEvent, download_file_resumable,
+};
+use ipatool_core::client::AppleClient;
+use ipatool_core::credential::StoreLocation;
+use ipatool_core::model::{PackageFormat, Platform};
 
 use crate::data_dir;
 
@@ -134,8 +134,19 @@ async fn process_action(app: &mut App_, action: Action) {
         Action::SwitchTab(tab) => {
             app.active_tab = tab;
         }
+        Action::CycleSearchPlatform => {
+            app.search_platform = app.search_platform.next();
+            app.status_message = format!(
+                "Platform switched to {} (.{})",
+                app.search_platform.display_name(),
+                app.search_platform.package_extension()
+            );
+            if !app.search_input.value().trim().is_empty() {
+                app.action_tx.send(Action::SubmitSearch).ok();
+            }
+        }
         Action::SubmitSearch => {
-            let query = app.search_input.value().to_string();
+            let query = app.search_input.value().trim().to_string();
             if query.is_empty() {
                 return;
             }
@@ -143,7 +154,10 @@ async fn process_action(app: &mut App_, action: Action) {
             app.search_results.clear();
             app.search_table_state.select(None);
             app.selected_detail = None;
-            app.status_message = format!("Searching for \"{query}\"...");
+            app.status_message = format!(
+                "Searching {} App Store for \"{query}\"...",
+                app.search_platform.display_name()
+            );
 
             let client = Arc::clone(&app.client);
             let tx = app.action_tx.clone();
@@ -173,7 +187,10 @@ async fn process_action(app: &mut App_, action: Action) {
                 app.search_table_state.select(Some(0));
                 app.update_selected_detail();
             }
-            app.status_message = format!("Found {count} results");
+            app.status_message = format!(
+                "Found {count} {} results",
+                app.search_platform.display_name()
+            );
         }
         Action::SearchError(err) => {
             app.is_loading = false;
@@ -183,9 +200,13 @@ async fn process_action(app: &mut App_, action: Action) {
             bundle_id,
             app_name,
             app_id,
+            platform,
             auto_install,
         } => {
-            enqueue_download(app, bundle_id, app_name, app_id, auto_install);
+            enqueue_download(app, bundle_id, app_name, app_id, platform, auto_install);
+        }
+        Action::ResumeDownload(id) => {
+            resume_download(app, id);
         }
         Action::DownloadProgress {
             id,
@@ -195,69 +216,120 @@ async fn process_action(app: &mut App_, action: Action) {
         } => {
             if let Some(dl) = app.download_by_id_mut(id) {
                 dl.stage = stage;
+                dl.retry_status = None;
+                if progress > 0 || stage != DownloadStage::Patching {
+                    dl.progress = progress;
+                }
+                if total > 0 {
+                    dl.total = total;
+                }
+            }
+        }
+        Action::DownloadRetrying {
+            id,
+            attempt,
+            max_retries,
+            progress,
+            total,
+            reason,
+        } => {
+            if let Some(dl) = app.download_by_id_mut(id) {
+                dl.stage = DownloadStage::Retrying;
                 dl.progress = progress;
-                dl.total = total;
+                if total > 0 {
+                    dl.total = total;
+                }
+                let status = format!("Auto-resuming ({attempt}/{max_retries}): {reason}");
+                dl.retry_status = Some(status.clone());
+                app.status_message = format!("{} — {status}", dl.app_name);
             }
         }
         Action::DownloadComplete { id, path } => {
             let mut should_install = false;
+            let mut can_ota = false;
             if let Some(dl) = app.download_by_id_mut(id) {
                 dl.stage = DownloadStage::Complete;
+                dl.retry_status = None;
+                dl.error = None;
                 dl.output_path = Some(path.clone());
-                should_install = dl.auto_install;
+                can_ota = dl.platform.supports_ios_ota_install() && !path_is_pkg(&path);
+                should_install = dl.auto_install && can_ota;
             }
-            // Auto-open only if that replaces no OTA session and steals no input focus; when it
-            // doesn't open, the "press i on Downloads tab" status message sent next is the hint.
             if should_install && app.ota_session.is_none() && app.input_mode == InputMode::Normal {
                 spawn_ota_install(app, path);
+            } else if !can_ota {
+                app.status_message = format!("Saved package to {}", path.display());
             }
         }
         Action::DownloadError { id, error } => {
             if let Some(dl) = app.download_by_id_mut(id) {
+                dl.retry_status = None;
                 if dl.cancel_token.is_cancelled() {
                     dl.stage = DownloadStage::Cancelled;
-                    app.status_message = "Download cancelled".to_string();
+                    app.status_message =
+                        "Download paused/cancelled (press r on Downloads tab to resume)"
+                            .to_string();
                 } else {
                     dl.stage = DownloadStage::Failed;
                     dl.error = Some(error.clone());
-                    app.status_message = format!("Download failed: {error}");
+                    app.status_message =
+                        format!("Download interrupted (press r to resume): {error}");
                 }
             }
         }
         Action::CancelDownload(id) => {
-            if let Some(dl) = app.download_by_id(id)
-                && !matches!(
-                    dl.stage,
-                    DownloadStage::Complete | DownloadStage::Failed | DownloadStage::Cancelled
-                )
-            {
-                dl.cancel_token.cancel();
+            if let Some(idx) = app.downloads.iter().position(|d| d.id == id) {
+                match app.downloads[idx].stage {
+                    DownloadStage::Failed | DownloadStage::Cancelled => {
+                        let removed = app.downloads.remove(idx);
+                        if let Some(part) = removed.partial_path {
+                            let _ = std::fs::remove_file(part);
+                        }
+                        app.fix_download_selection();
+                        app.status_message = format!("Removed {}", removed.app_name);
+                    }
+                    DownloadStage::Complete => {}
+                    _ => {
+                        app.downloads[idx].cancel_token.cancel();
+                    }
+                }
             }
         }
         Action::DownloadCancelled(id) => {
             if let Some(dl) = app.download_by_id_mut(id) {
                 dl.stage = DownloadStage::Cancelled;
+                dl.retry_status = None;
             }
-            app.status_message = "Download cancelled".to_string();
+            app.status_message =
+                "Download paused/cancelled (press r on Downloads tab to resume)".to_string();
         }
         Action::ClearFinishedDownloads => {
             app.clear_finished_downloads();
-            app.status_message = "Cleared finished downloads".to_string();
+            app.status_message = "Cleared completed downloads".to_string();
         }
         Action::InstallSelectedFromSearch => {
             let Some(selected) = app.selected_app().cloned() else {
                 return;
             };
+            let platform = app.search_platform;
 
-            // 1. If an active download is already running for this app, mark it for auto-install.
-            // This must precede steps 2 and 3: a re-download overwrites the same filename.
+            if !platform.supports_ios_ota_install() {
+                let msg = non_ios_ota_hint(platform, None);
+                app.status_message = msg.clone();
+                app.input_mode = InputMode::Popup(msg);
+                return;
+            }
+
+            // 1. If an active download is already running for this app+platform, mark it for auto-install.
             if let Some(active_dl) = app.downloads.iter_mut().find(|d| {
                 d.app_id == selected.id
+                    && d.platform == platform
                     && matches!(
                         d.stage,
                         DownloadStage::Queued
                             | DownloadStage::Purchasing
                             | DownloadStage::Downloading
+                            | DownloadStage::Retrying
                             | DownloadStage::Patching
                     )
             }) {
@@ -274,9 +346,13 @@ async fn process_action(app: &mut App_, action: Action) {
                 .downloads
                 .iter()
                 .rev()
-                .find(|d| d.app_id == selected.id && d.stage == DownloadStage::Complete)
+                .find(|d| {
+                    d.app_id == selected.id
+                        && d.platform == platform
+                        && d.stage == DownloadStage::Complete
+                })
                 .and_then(|d| d.output_path.clone())
-                .filter(|p| p.is_file())
+                .filter(|p| p.is_file() && !path_is_pkg(p))
             {
                 spawn_ota_install(app, existing_path);
                 return;
@@ -284,10 +360,13 @@ async fn process_action(app: &mut App_, action: Action) {
 
             // 3. Check if the default filename already exists on disk
             if let Some(ref ver) = selected.version {
-                let candidate = PathBuf::from(format!(
-                    "{}_{}_{}.ipa",
-                    selected.bundle_id, selected.id, ver
-                ));
+                let candidate = default_download_dest(
+                    &selected.bundle_id,
+                    selected.id,
+                    ver,
+                    platform,
+                    PackageFormat::Ipa,
+                );
                 if candidate.is_file() {
                     spawn_ota_install(app, candidate);
                     return;
@@ -295,7 +374,14 @@ async fn process_action(app: &mut App_, action: Action) {
             }
 
             // 4. Otherwise download and auto-open OTA QR code upon completion
-            enqueue_download(app, selected.bundle_id, selected.name, selected.id, true);
+            enqueue_download(
+                app,
+                selected.bundle_id,
+                selected.name,
+                selected.id,
+                platform,
+                true,
+            );
         }
         Action::InstallSelectedFromDownloads => {
             let Some(idx) = app.download_list_state.selected() else {
@@ -304,6 +390,14 @@ async fn process_action(app: &mut App_, action: Action) {
             let Some(dl) = app.downloads.get_mut(idx) else {
                 return;
             };
+
+            let is_pkg = dl.output_path.as_deref().is_some_and(path_is_pkg);
+            if !dl.platform.supports_ios_ota_install() || is_pkg {
+                let msg = non_ios_ota_hint(dl.platform, dl.output_path.as_deref());
+                app.status_message = msg.clone();
+                app.input_mode = InputMode::Popup(msg);
+                return;
+            }
 
             match dl.stage {
                 DownloadStage::Complete => {
@@ -318,6 +412,7 @@ async fn process_action(app: &mut App_, action: Action) {
                 DownloadStage::Queued
                 | DownloadStage::Purchasing
                 | DownloadStage::Downloading
+                | DownloadStage::Retrying
                 | DownloadStage::Patching => {
                     dl.auto_install = true;
                     app.status_message = format!(
@@ -326,7 +421,8 @@ async fn process_action(app: &mut App_, action: Action) {
                     );
                 }
                 DownloadStage::Failed | DownloadStage::Cancelled => {
-                    app.status_message = "Select a completed download to install".into();
+                    app.status_message =
+                        "Press r to resume this download first, or select a completed IPA".into();
                 }
             }
         }
@@ -495,12 +591,16 @@ async fn process_action(app: &mut App_, action: Action) {
                 app.status_message = "Logged out".to_string();
             }
         }
-        Action::Purchase(app_id, name) => {
+        Action::Purchase {
+            app_id,
+            app_name: name,
+            platform,
+        } => {
             if app.account.is_none() {
                 app.status_message = "Login required to purchase".to_string();
                 return;
             }
-            app.status_message = format!("Purchasing {name}...");
+            app.status_message = format!("Purchasing {name} ({})...", platform.display_name());
 
             let client = Arc::clone(&app.client);
             let tx = app.action_tx.clone();
@@ -509,7 +609,10 @@ async fn process_action(app: &mut App_, action: Action) {
             tokio::spawn(async move {
                 let result = {
                     let c = client.lock().await;
-                    ipatool_core::api::purchase::purchase(&c, app_id, &account).await
+                    ipatool_core::api::purchase::purchase_with_platform(
+                        &c, app_id, &account, platform,
+                    )
+                    .await
                 };
                 match result {
                     Ok(()) => {
@@ -525,8 +628,10 @@ async fn process_action(app: &mut App_, action: Action) {
                                 tx.send(Action::AccountRefreshed(new_acc.clone())).ok();
                                 let mut c = client.lock().await;
                                 c.set_account(new_acc.clone());
-                                match ipatool_core::api::purchase::purchase(&c, app_id, &new_acc)
-                                    .await
+                                match ipatool_core::api::purchase::purchase_with_platform(
+                                    &c, app_id, &new_acc, platform,
+                                )
+                                .await
                                 {
                                     Ok(()) => {
                                         tx.send(Action::PurchaseSuccess(name)).ok();
@@ -563,6 +668,48 @@ async fn process_action(app: &mut App_, action: Action) {
         Action::StatusMessage(msg) => {
             app.status_message = msg;
         }
+    }
+}
+
+fn path_is_pkg(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("pkg"))
+}
+
+fn non_ios_ota_hint(platform: Platform, saved_path: Option<&std::path::Path>) -> String {
+    match (platform, saved_path) {
+        (Platform::MacOS, Some(p)) => format!(
+            "macOS .pkg installer cannot be installed via iOS wireless OTA.\nOpen {} directly on a Mac.",
+            p.display()
+        ),
+        (Platform::MacOS, None) => {
+            "macOS .pkg packages cannot be installed via iOS wireless OTA.\nPress d to download the .pkg locally for Mac.".to_string()
+        }
+        (plat, Some(p)) => format!(
+            "Wireless iPhone OTA (itms-services://) only installs iPhone/iPad .ipa apps.\nSaved {} package at {}.",
+            plat.display_name(),
+            p.display()
+        ),
+        (plat, None) => format!(
+            "Wireless iPhone OTA (itms-services://) only installs iPhone/iPad .ipa apps.\nPress d to download the {} .ipa locally.",
+            plat.display_name()
+        ),
+    }
+}
+
+fn default_download_dest(
+    bundle_id: &str,
+    app_id: i64,
+    version: &str,
+    platform: Platform,
+    format: PackageFormat,
+) -> PathBuf {
+    let ext = format.extension();
+    if platform == Platform::IPhone {
+        PathBuf::from(format!("{bundle_id}_{app_id}_{version}.{ext}"))
+    } else {
+        PathBuf::from(format!("{bundle_id}_{platform}_{app_id}_{version}.{ext}"))
     }
 }
 
@@ -604,21 +751,22 @@ fn render_tabs(f: &mut ratatui::Frame, app: &App_, area: Rect) {
     }
 
     let country = &app.search_country;
-    let account_hint = if app.account.is_some() {
-        format!("[{country}] ")
+    let plat = app.search_platform.display_name();
+    let right_hint = if app.account.is_some() {
+        format!("[{plat}] [{country}] ")
     } else {
-        "not logged in ".to_string()
+        format!("[{plat}] not logged in ")
     };
     let remaining = area
         .width
         .saturating_sub(spans.iter().map(|s| s.width() as u16).sum::<u16>());
-    if remaining > account_hint.len() as u16 {
-        let pad = remaining - account_hint.len() as u16;
+    if remaining > right_hint.len() as u16 {
+        let pad = remaining - right_hint.len() as u16;
         spans.push(Span::styled(
             " ".repeat(pad as usize),
             theme::tab_inactive(),
         ));
-        spans.push(Span::styled(account_hint, theme::label()));
+        spans.push(Span::styled(right_hint, theme::label()));
     }
 
     f.render_widget(Paragraph::new(Line::from(spans)), area);
@@ -630,18 +778,20 @@ fn render_status_bar(f: &mut ratatui::Frame, app: &App_, area: Rect) {
             ActiveTab::Search => &[
                 ("q", "quit"),
                 ("/", "search"),
+                ("p", "platform"),
                 ("j/k", "nav"),
                 ("d", "download"),
                 ("i", "install"),
-                ("p", "purchase"),
+                ("b", "purchase"),
                 ("Tab", "next"),
             ],
             ActiveTab::Library => &[("q", "quit"), ("Tab", "next")],
             ActiveTab::Downloads => &[
                 ("q", "quit"),
                 ("j/k", "nav"),
+                ("r", "resume"),
                 ("i", "install"),
-                ("x", "cancel"),
+                ("x", "cancel/rm"),
                 ("c", "clear"),
                 ("Tab", "next"),
             ],
@@ -742,6 +892,7 @@ async fn run_download_task(
     app_id: i64,
     bundle_id: String,
     app_name: String,
+    platform: Platform,
     account: ipatool_core::model::Account,
     tx: mpsc::UnboundedSender<Action>,
     id: usize,
@@ -749,10 +900,22 @@ async fn run_download_task(
 ) {
     let mut account = account;
 
-    let item = match acquire_download_item(&client, app_id, &mut account, &tx, id).await {
+    let item = match acquire_download_item(&client, app_id, platform, &mut account, &tx, id).await {
         Ok(item) => item,
         Err(e) => {
             tx.send(Action::DownloadError { id, error: e }).ok();
+            return;
+        }
+    };
+
+    let package_format = match item.resolved_package_format(platform) {
+        Ok(fmt) => fmt,
+        Err(e) => {
+            tx.send(Action::DownloadError {
+                id,
+                error: e.to_string(),
+            })
+            .ok();
             return;
         }
     };
@@ -763,21 +926,92 @@ async fn run_download_task(
         .and_then(|v| v.as_string())
         .unwrap_or("unknown");
 
-    let filename = format!("{bundle_id}_{app_id}_{version}.ipa");
-    let dest = PathBuf::from(&filename);
-    let tmp_path = dest.with_extension("ipa.tmp");
+    let dest = default_download_dest(&bundle_id, app_id, version, platform, package_format);
+    let partial_path = PathBuf::from(format!("{}.partial", dest.display()));
 
     tx.send(Action::StatusMessage(format!(
-        "Downloading {app_name} — see Downloads tab"
+        "Downloading {app_name} ({}) — see Downloads tab",
+        platform.display_name()
     )))
     .ok();
 
-    if let Err(e) = stream_download(&client, &item.url, &tmp_path, &tx, id, &cancel_token).await {
-        std::fs::remove_file(&tmp_path).ok();
+    let http = {
+        let c = client.lock().await;
+        c.http().clone()
+    };
+    let refresh_client = Arc::clone(&client);
+    let refresh_account = account.clone();
+    let refresh_ver = item.latest_external_version_id();
+    let policy = DownloadRetryPolicy::default();
+
+    let stream_res = download_file_resumable(
+        &http,
+        &item.url,
+        &partial_path,
+        &policy,
+        &cancel_token,
+        || {
+            let c_arc = Arc::clone(&refresh_client);
+            let acc = refresh_account.clone();
+            let ver = refresh_ver.clone();
+            async move {
+                let c = c_arc.lock().await;
+                let refreshed = ipatool_core::api::download::get_download_info_for_platform(
+                    &c,
+                    app_id,
+                    &acc,
+                    ver.as_deref(),
+                    platform,
+                )
+                .await?;
+                Ok(Some(refreshed.url))
+            }
+        },
+        |event| match event {
+            DownloadStreamEvent::Progress {
+                received_bytes,
+                total_bytes,
+                ..
+            } => {
+                tx.send(Action::DownloadProgress {
+                    id,
+                    stage: DownloadStage::Downloading,
+                    progress: received_bytes,
+                    total: total_bytes.unwrap_or(0),
+                })
+                .ok();
+            }
+            DownloadStreamEvent::Retrying {
+                attempt,
+                max_retries,
+                received_bytes,
+                total_bytes,
+                reason,
+            } => {
+                tx.send(Action::DownloadRetrying {
+                    id,
+                    attempt,
+                    max_retries,
+                    progress: received_bytes,
+                    total: total_bytes.unwrap_or(0),
+                    reason,
+                })
+                .ok();
+            }
+        },
+    )
+    .await;
+
+    // Never delete `partial_path` on stream failure or cancellation so pressing `r` resumes seamlessly!
+    if let Err(err) = stream_res {
         if cancel_token.is_cancelled() {
             tx.send(Action::DownloadCancelled(id)).ok();
         } else {
-            tx.send(Action::DownloadError { id, error: e }).ok();
+            tx.send(Action::DownloadError {
+                id,
+                error: err.to_string(),
+            })
+            .ok();
         }
         return;
     }
@@ -790,22 +1024,57 @@ async fn run_download_task(
     })
     .ok();
 
-    if let Err(e) = ipatool_core::ipa::patch::patch_ipa(&tmp_path, &dest, &item, &account.email) {
-        std::fs::remove_file(&tmp_path).ok();
-        tx.send(Action::DownloadError {
-            id,
-            error: e.to_string(),
-        })
-        .ok();
-        return;
+    let part_for_patch = partial_path.clone();
+    let dest_for_patch = dest.clone();
+    let email_for_patch = account.email.clone();
+    let patch_res = tokio::task::spawn_blocking(move || {
+        ipatool_core::ipa::patch::finalize_downloaded_package(
+            &part_for_patch,
+            &dest_for_patch,
+            &item,
+            &email_for_patch,
+            platform,
+            package_format,
+        )
+    })
+    .await;
+
+    match patch_res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            tx.send(Action::DownloadError {
+                id,
+                error: e.to_string(),
+            })
+            .ok();
+            return;
+        }
+        Err(e) => {
+            tx.send(Action::DownloadError {
+                id,
+                error: format!("patch worker panicked: {e}"),
+            })
+            .ok();
+            return;
+        }
     }
 
-    std::fs::remove_file(&tmp_path).ok();
+    let filename = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     tx.send(Action::DownloadComplete { id, path: dest }).ok();
-    tx.send(Action::StatusMessage(format!(
-        "Download complete: {filename} (press i on Downloads tab to wireless install)"
-    )))
-    .ok();
+    if platform.supports_ios_ota_install() && package_format == PackageFormat::Ipa {
+        tx.send(Action::StatusMessage(format!(
+            "Download complete: {filename} (press i on Downloads tab to wireless install)"
+        )))
+        .ok();
+    } else {
+        tx.send(Action::StatusMessage(format!(
+            "Download complete: {filename}"
+        )))
+        .ok();
+    }
 }
 
 fn enqueue_download(
@@ -813,6 +1082,7 @@ fn enqueue_download(
     bundle_id: String,
     app_name: String,
     app_id: i64,
+    platform: Platform,
     auto_install: bool,
 ) {
     if app.account.is_none() {
@@ -824,18 +1094,52 @@ fn enqueue_download(
         return;
     }
 
+    // If a Failed/Cancelled task already exists for the same app + platform, resume it in place!
+    if let Some(existing_id) = app
+        .downloads
+        .iter()
+        .find(|d| {
+            d.app_id == app_id
+                && d.platform == platform
+                && matches!(d.stage, DownloadStage::Failed | DownloadStage::Cancelled)
+        })
+        .map(|d| d.id)
+    {
+        if auto_install && let Some(dl) = app.download_by_id_mut(existing_id) {
+            dl.auto_install = true;
+        }
+        resume_download(app, existing_id);
+        return;
+    }
+
     let cancel_token = CancellationToken::new();
     let id = app.next_download_id;
     app.next_download_id += 1;
+    let partial_hint = PathBuf::from(format!(
+        "{}.partial",
+        default_download_dest(
+            &bundle_id,
+            app_id,
+            "unknown",
+            platform,
+            platform.package_format()
+        )
+        .display()
+    ));
+
     app.downloads.push(app::DownloadTask {
         id,
         app_id,
+        bundle_id: bundle_id.clone(),
         app_name: app_name.clone(),
+        platform,
         stage: DownloadStage::Queued,
         progress: 0,
         total: 0,
         output_path: None,
+        partial_path: Some(partial_hint),
         auto_install,
+        retry_status: None,
         error: None,
         cancel_token: cancel_token.clone(),
     });
@@ -844,9 +1148,52 @@ fn enqueue_download(
     app.status_message = if auto_install {
         format!("Downloading {app_name} — OTA QR code will open when ready")
     } else {
-        format!("Queued {app_name} — see Downloads tab")
+        format!(
+            "Queued {app_name} ({}) — see Downloads tab",
+            platform.display_name()
+        )
     };
 
+    spawn_download_worker(app, id, app_id, bundle_id, app_name, platform, cancel_token);
+}
+
+fn resume_download(app: &mut App_, id: usize) {
+    if app.account.is_none() {
+        app.status_message = "Login required to resume download".to_string();
+        return;
+    }
+
+    let Some(dl) = app.download_by_id_mut(id) else {
+        return;
+    };
+    if !matches!(dl.stage, DownloadStage::Failed | DownloadStage::Cancelled) {
+        return;
+    }
+
+    let cancel_token = CancellationToken::new();
+    dl.stage = DownloadStage::Queued;
+    dl.error = None;
+    dl.retry_status = None;
+    dl.cancel_token = cancel_token.clone();
+
+    let app_id = dl.app_id;
+    let bundle_id = dl.bundle_id.clone();
+    let app_name = dl.app_name.clone();
+    let platform = dl.platform;
+
+    app.status_message = format!("Resuming {app_name} ({})...", platform.display_name());
+    spawn_download_worker(app, id, app_id, bundle_id, app_name, platform, cancel_token);
+}
+
+fn spawn_download_worker(
+    app: &App_,
+    id: usize,
+    app_id: i64,
+    bundle_id: String,
+    app_name: String,
+    platform: Platform,
+    cancel_token: CancellationToken,
+) {
     let client = Arc::clone(&app.client);
     let tx = app.action_tx.clone();
     let account = app.account.clone().unwrap();
@@ -866,6 +1213,7 @@ fn enqueue_download(
             app_id,
             bundle_id,
             app_name,
+            platform,
             account,
             tx,
             id,
@@ -918,6 +1266,7 @@ fn spawn_ota_install(app: &mut App_, ipa_path: PathBuf) {
 async fn acquire_download_item(
     client: &Arc<Mutex<AppleClient>>,
     app_id: i64,
+    platform: Platform,
     account: &mut ipatool_core::model::Account,
     tx: &mpsc::UnboundedSender<Action>,
     id: usize,
@@ -929,7 +1278,10 @@ async fn acquire_download_item(
     for attempt in 0..max_attempts {
         let result = {
             let c = client.lock().await;
-            ipatool_core::api::download::get_download_info(&c, app_id, account, None).await
+            ipatool_core::api::download::get_download_info_for_platform(
+                &c, app_id, account, None, platform,
+            )
+            .await
         };
 
         match result {
@@ -943,7 +1295,7 @@ async fn acquire_download_item(
                     total: 0,
                 })
                 .ok();
-                purchase_for_download(client, app_id, account, tx).await?;
+                purchase_for_download(client, app_id, platform, account, tx).await?;
                 purchase_attempted = true;
                 tx.send(Action::StatusMessage(
                     "Purchase successful, fetching download info...".into(),
@@ -982,12 +1334,13 @@ async fn acquire_download_item(
 async fn purchase_for_download(
     client: &Arc<Mutex<AppleClient>>,
     app_id: i64,
+    platform: Platform,
     account: &mut ipatool_core::model::Account,
     tx: &mpsc::UnboundedSender<Action>,
 ) -> Result<(), String> {
     let result = {
         let c = client.lock().await;
-        ipatool_core::api::purchase::purchase(&c, app_id, account).await
+        ipatool_core::api::purchase::purchase_with_platform(&c, app_id, account, platform).await
     };
     match result {
         Ok(()) => Ok(()),
@@ -1006,7 +1359,9 @@ async fn purchase_for_download(
             tx.send(Action::AccountRefreshed(new_acc)).ok();
             let mut c = client.lock().await;
             c.set_account(account.clone());
-            match ipatool_core::api::purchase::purchase(&c, app_id, account).await {
+            match ipatool_core::api::purchase::purchase_with_platform(&c, app_id, account, platform)
+                .await
+            {
                 Ok(()) => Ok(()),
                 Err(e) if e.is_license_already_exists() => Ok(()),
                 Err(e) => Err(format!("purchase failed after re-auth: {e}")),
@@ -1015,78 +1370,4 @@ async fn purchase_for_download(
         Err(e) if e.is_license_already_exists() => Ok(()),
         Err(e) => Err(format!("purchase failed: {e}")),
     }
-}
-
-async fn stream_download(
-    client: &Arc<Mutex<AppleClient>>,
-    url: &str,
-    tmp_path: &std::path::Path,
-    tx: &mpsc::UnboundedSender<Action>,
-    id: usize,
-    cancel_token: &CancellationToken,
-) -> Result<(), String> {
-    let http = {
-        let c = client.lock().await;
-        c.http().clone()
-    };
-
-    let resp = http.get(url).send().await.map_err(|e| e.to_string())?;
-    let total_size = resp.content_length().unwrap_or(0);
-
-    tx.send(Action::DownloadProgress {
-        id,
-        stage: DownloadStage::Downloading,
-        progress: 0,
-        total: total_size,
-    })
-    .ok();
-
-    let mut file = tokio::fs::File::create(tmp_path)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let mut stream = resp.bytes_stream();
-    let mut downloaded: u64 = 0;
-    let mut last_progress = tokio::time::Instant::now();
-    let progress_interval = std::time::Duration::from_millis(100);
-
-    loop {
-        tokio::select! {
-            chunk = stream.next() => {
-                match chunk {
-                    Some(Ok(bytes)) => {
-                        file.write_all(&bytes).await.map_err(|_| "write error".to_string())?;
-                        downloaded += bytes.len() as u64;
-                        let now = tokio::time::Instant::now();
-                        if now.duration_since(last_progress) >= progress_interval {
-                            last_progress = now;
-                            tx.send(Action::DownloadProgress {
-                                id,
-                                stage: DownloadStage::Downloading,
-                                progress: downloaded,
-                                total: total_size,
-                            })
-                            .ok();
-                        }
-                    }
-                    Some(Err(e)) => return Err(e.to_string()),
-                    None => break,
-                }
-            }
-            _ = cancel_token.cancelled() => {
-                return Err("cancelled".into());
-            }
-        }
-    }
-
-    tx.send(Action::DownloadProgress {
-        id,
-        stage: DownloadStage::Downloading,
-        progress: downloaded,
-        total: total_size,
-    })
-    .ok();
-
-    file.flush().await.map_err(|_| "flush error".to_string())?;
-    Ok(())
 }

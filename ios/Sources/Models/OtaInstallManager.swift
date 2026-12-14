@@ -53,6 +53,10 @@ final class OtaInstallManager: ObservableObject {
     /// persistent local Root CA via `URLSession` against `ping_url`, guides the user through
     /// one-time CA trust if untrusted, and launches `itms-services://` with background keep-alive.
     func startLoopbackOtaInstall(ipa: FfiDownloadedIpa, core: IpatoolCore?) {
+        guard ipa.supportsLocalIosInstall && ipa.packageFormat == .ipa else {
+            phase = .failed(L10n.tr("ota.error.unsupported_platform"))
+            return
+        }
         guard let core else {
             phase = .failed(L10n.tr("ota.error.core_uninitialized"))
             return
@@ -80,6 +84,10 @@ final class OtaInstallManager: ObservableObject {
 
     /// One-tap zero-CA direct installation via TrollStore (`apple-magnifier://install?url=http://127.0.0.1...`).
     func installViaTrollStore(ipa: FfiDownloadedIpa, core: IpatoolCore?) {
+        guard ipa.supportsLocalIosInstall && ipa.packageFormat == .ipa else {
+            phase = .failed(L10n.tr("ota.error.unsupported_platform"))
+            return
+        }
         guard let core else {
             phase = .failed(L10n.tr("ota.error.core_uninitialized"))
             return

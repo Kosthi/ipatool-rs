@@ -12,45 +12,57 @@ struct SearchTabView: View {
 
     var body: some View {
         NavigationView {
-            Group {
-                if isSearching {
-                    VStack(spacing: 14) {
-                        ProgressView()
-                            .scaleEffect(1.2)
-                        Text(L10n.fmt("search.loading", store.selectedCountry))
+            VStack(spacing: 0) {
+                platformSelectorBar
+
+                Divider()
+
+                Group {
+                    if isSearching {
+                        VStack(spacing: 14) {
+                            ProgressView()
+                                .scaleEffect(1.2)
+                            Text(
+                                L10n.fmt(
+                                    "search.loading_platform",
+                                    store.selectedCountry,
+                                    store.selectedPlatform.localizedTitle
+                                )
+                            )
                             .font(.subheadline)
                             .foregroundColor(.secondary)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if let err = errorMessage {
-                    VStack(spacing: 14) {
-                        Image(systemName: "wifi.exclamationmark")
-                            .font(.system(size: 40))
-                            .foregroundColor(.orange)
-                        Text(L10n.tr("search.failed_title"))
-                            .font(.headline)
-                        Text(err)
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 28)
-                        Button(L10n.tr("common.retry")) {
-                            performSearch()
                         }
-                        .buttonStyle(.borderedProminent)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if results.isEmpty {
-                    emptyPlaceholder
-                } else {
-                    List(results, id: \.id) { app in
-                        NavigationLink(destination: AppDetailView(app: app)) {
-                            SearchAppRow(app: app) {
-                                store.startDownload(app: app, externalVersionId: nil, versionLabel: app.version)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if let err = errorMessage {
+                        VStack(spacing: 14) {
+                            Image(systemName: "wifi.exclamationmark")
+                                .font(.system(size: 40))
+                                .foregroundColor(.orange)
+                            Text(L10n.tr("search.failed_title"))
+                                .font(.headline)
+                            Text(err)
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 28)
+                            Button(L10n.tr("common.retry")) {
+                                performSearch()
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if results.isEmpty {
+                        emptyPlaceholder
+                    } else {
+                        List(results, id: \.id) { app in
+                            NavigationLink(destination: AppDetailView(app: app)) {
+                                SearchAppRow(app: app) {
+                                    store.startDownload(app: app, externalVersionId: nil, versionLabel: app.version)
+                                }
                             }
                         }
+                        .listStyle(.plain)
                     }
-                    .listStyle(.plain)
                 }
             }
             .navigationTitle(L10n.tr("search.nav_title"))
@@ -92,6 +104,44 @@ struct SearchTabView: View {
         .navigationViewStyle(.stack)
     }
 
+    private var platformSelectorBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(FfiPlatform.allPlatforms, id: \.self) { platform in
+                    let isSelected = store.selectedPlatform == platform
+                    Button {
+                        guard store.selectedPlatform != platform else { return }
+                        store.selectedPlatform = platform
+                        if hasSearched && !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            performSearch()
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: platform.systemImageName)
+                                .font(.caption.weight(.semibold))
+                            Text(platform.localizedTitle)
+                                .font(.caption.weight(.semibold))
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(
+                            isSelected
+                                ? Color.accentColor
+                                : Color.secondary.opacity(0.12)
+                        )
+                        .foregroundColor(isSelected ? .white : .primary)
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(L10n.tr("search.platform_selector_accessibility"))
+    }
+
     private var emptyPlaceholder: some View {
         VStack(spacing: 16) {
             Image(systemName: hasSearched ? "magnifyingglass.circle" : "sparkles.rectangle.stack")
@@ -105,7 +155,10 @@ struct SearchTabView: View {
             .font(.headline)
             Text(
                 hasSearched
-                    ? L10n.fmt("search.empty.no_results_subtitle", store.selectedCountry)
+                    ? L10n.fmt(
+                        "search.empty.no_results_subtitle",
+                        "\(store.selectedPlatform.localizedTitle) · \(store.selectedCountry)"
+                    )
                     : L10n.tr("search.empty.initial_subtitle")
             )
             .font(.subheadline)
@@ -124,20 +177,28 @@ struct SearchTabView: View {
         errorMessage = nil
         hasSearched = true
         let country = store.selectedCountry
+        let platform = store.selectedPlatform
 
         Task {
             do {
                 var items: [FfiApp] = []
-                // If input looks like a reverse-DNS bundle identifier (e.g. com.toyopagroup.picaboo),
-                // try exact bundle lookup first and merge with keyword search results.
                 let looksLikeBundleId = trimmed.contains(".") && !trimmed.contains(" ")
                 if looksLikeBundleId,
-                   let exact = try await core.lookupApp(bundleId: trimmed, country: country)
+                   let exact = try await core.lookupApp(
+                       bundleId: trimmed,
+                       country: country,
+                       platform: platform
+                   )
                 {
                     items.append(exact)
                 }
 
-                let searched = try await core.searchApps(term: trimmed, country: country, limit: 35)
+                let searched = try await core.searchApps(
+                    term: trimmed,
+                    country: country,
+                    platform: platform,
+                    limit: 35
+                )
                 for app in searched where !items.contains(where: { $0.id == app.id }) {
                     items.append(app)
                 }
@@ -161,9 +222,17 @@ private struct SearchAppRow: View {
             AppArtworkView(urlString: app.artworkUrl, size: 58)
 
             VStack(alignment: .leading, spacing: 4) {
-                Text(app.name)
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(2)
+                HStack(spacing: 6) {
+                    Text(app.name)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                    if app.platform != .iphone {
+                        PlatformBadgePill(
+                            platform: app.platform,
+                            packageFormat: app.platform == .macos ? .pkg : .ipa
+                        )
+                    }
+                }
 
                 if let seller = app.sellerName {
                     Text(seller)
