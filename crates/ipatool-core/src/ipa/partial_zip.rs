@@ -1,8 +1,11 @@
 use std::io::Read;
+use std::time::Duration;
 
 use flate2::read::DeflateDecoder;
 
 use crate::error::ClientError;
+
+const METADATA_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 const LOCAL_FILE_HEADER_SIGNATURE: u32 = 0x0403_4b50;
 const CENTRAL_DIRECTORY_HEADER_SIGNATURE: u32 = 0x0201_4b50;
@@ -56,6 +59,7 @@ impl RemoteZip {
             .get(url)
             .header("Accept-Encoding", "identity")
             .header("Range", "bytes=0-0")
+            .timeout(METADATA_REQUEST_TIMEOUT)
             .send()
             .await?;
 
@@ -101,6 +105,7 @@ impl RemoteZip {
             .get(&self.url)
             .header("Accept-Encoding", "identity")
             .header("Range", range)
+            .timeout(METADATA_REQUEST_TIMEOUT)
             .send()
             .await?;
 

@@ -1,6 +1,6 @@
 #![allow(clippy::too_many_arguments)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
@@ -8,7 +8,7 @@ use ipatool_core::api;
 use ipatool_core::client::AppleClient;
 use ipatool_core::ipa::patch;
 use ipatool_core::model::storefront::country_code_from_store_front;
-use ipatool_core::model::{Account, Platform};
+use ipatool_core::model::{Account, PackageFormat, Platform};
 
 use super::{
     app_not_found_error, is_empty_song_list_error, reauth_or_fail, version_not_found_error,
@@ -38,21 +38,36 @@ pub async fn download(
             let app = api::lookup::lookup(client, bid, country, platform)
                 .await
                 .with_context(|| {
-                    format!("lookup failed for bundle identifier {bid} in storefront {country}")
+                    format!(
+                        "lookup failed for bundle identifier {bid} ({}) in storefront {country}",
+                        platform.display_name()
+                    )
                 })?
                 .ok_or_else(|| app_not_found_error(bid, country))?;
-            eprintln!("Found: {} (app id: {})", app.name, app.id);
+            eprintln!(
+                "Found: {} (app id: {}, platform: {})",
+                app.name,
+                app.id,
+                platform.display_name()
+            );
             app.id
         }
     };
 
-    eprintln!("Requesting download info...");
+    eprintln!("Requesting download info ({})...", platform.display_name());
     let mut item = None;
     let mut purchase_attempted = false;
     let mut last_download_error = None;
 
     for attempt in 0..MAX_ATTEMPTS {
-        match api::download::get_download_info(client, resolved_app_id, &account, version_id).await
+        match api::download::get_download_info_for_platform(
+            client,
+            resolved_app_id,
+            &account,
+            version_id,
+            platform,
+        )
+        .await
         {
             Ok(i) => {
                 item = Some(i);
@@ -61,7 +76,7 @@ pub async fn download(
             Err(e) if e.is_license_not_found() && do_purchase && !purchase_attempted => {
                 last_download_error = Some(e.to_string());
                 eprintln!("License not found, purchasing...");
-                purchase_for_download(client, resolved_app_id, &mut account).await?;
+                purchase_for_download(client, resolved_app_id, platform, &mut account).await?;
                 purchase_attempted = true;
                 eprintln!("Purchase successful");
             }
@@ -99,6 +114,10 @@ pub async fn download(
         )
     })?;
 
+    let package_format = item
+        .resolved_package_format(platform)
+        .context("invalid download package format")?;
+
     let version = item
         .metadata
         .get("bundleShortVersionString")
@@ -123,40 +142,163 @@ pub async fn download(
         },
     };
 
-    let bid = bundle_identifier.unwrap_or("app");
-    let filename = format!("{bid}_{filename_version}_{version}.ipa");
+    let bid = bundle_identifier
+        .or_else(|| {
+            item.metadata
+                .get("softwareVersionBundleId")
+                .and_then(|v| v.as_string())
+        })
+        .unwrap_or("app");
+    let ext = package_format.extension();
+    let filename = if platform == Platform::IPhone {
+        format!("{bid}_{filename_version}_{version}.{ext}")
+    } else {
+        format!("{bid}_{platform}_{filename_version}_{version}.{ext}")
+    };
+    let partial_path = staging_path(output.as_deref(), &filename, filename_version);
     let dest = output.unwrap_or_else(|| PathBuf::from(&filename));
-    let tmp_path = dest.with_extension("ipa.tmp");
 
-    eprintln!("Downloading to {}", tmp_path.display());
-    api::download::download_file(client, &item.url, &tmp_path, true)
-        .await
-        .context("download failed")?;
+    if partial_path.is_file()
+        && let Ok(meta) = std::fs::metadata(&partial_path)
+        && meta.len() > 0
+    {
+        eprintln!(
+            "Resuming partial download ({} bytes) at {}",
+            meta.len(),
+            partial_path.display()
+        );
+    } else {
+        eprintln!("Downloading to {}", partial_path.display());
+    }
 
-    eprintln!("Patching IPA...");
-    patch::patch_ipa(&tmp_path, &dest, &item, &account.email).context("failed to patch IPA")?;
+    let shared_account = std::sync::Arc::new(tokio::sync::Mutex::new(account));
+    let refresh_version = version_id
+        .map(str::to_string)
+        .or_else(|| latest_version_id.clone());
+    api::download::download_file_with_refresh(client, &item.url, &partial_path, true, || {
+        let acc_slot = std::sync::Arc::clone(&shared_account);
+        let ver = refresh_version.clone();
+        async move {
+            let acc = acc_slot.lock().await.clone();
+            let refreshed = match api::download::get_download_info_for_platform(
+                client,
+                resolved_app_id,
+                &acc,
+                ver.as_deref(),
+                platform,
+            )
+            .await
+            {
+                Ok(info) => info,
+                Err(e) if e.is_token_expired() => {
+                    let renewed = {
+                        let mut guard = acc_slot.lock().await;
+                        if !guard.password_token.is_empty()
+                            && guard.password_token != acc.password_token
+                        {
+                            guard.clone()
+                        } else {
+                            let new_acc = reauth_or_fail(client, &guard).await.map_err(|err| {
+                                let is_transient = err
+                                    .downcast_ref::<ipatool_core::error::ClientError>()
+                                    .is_some_and(|ce| {
+                                        matches!(ce, ipatool_core::error::ClientError::Http(_))
+                                    });
+                                if is_transient {
+                                    ipatool_core::error::ClientError::UnexpectedResponse(format!(
+                                        "{err:#}"
+                                    ))
+                                } else {
+                                    e
+                                }
+                            })?;
+                            *guard = new_acc.clone();
+                            new_acc
+                        }
+                    };
+                    api::download::get_download_info_for_platform(
+                        client,
+                        resolved_app_id,
+                        &renewed,
+                        ver.as_deref(),
+                        platform,
+                    )
+                    .await?
+                }
+                Err(e) => return Err(e),
+            };
+            Ok(Some(refreshed.url))
+        }
+    })
+    .await
+    .context("download failed (partial file kept on disk for automatic resume)")?;
 
-    std::fs::remove_file(&tmp_path).ok();
+    if package_format == PackageFormat::Ipa {
+        eprintln!("Patching IPA...");
+    } else {
+        eprintln!("Finalizing macOS .pkg package...");
+    }
+    let email = shared_account.lock().await.email.clone();
+    patch::finalize_downloaded_package(
+        &partial_path,
+        &dest,
+        &item,
+        &email,
+        platform,
+        package_format,
+    )
+    .context("failed to finalize downloaded package")?;
 
     eprintln!("Saved to {}", dest.display());
     Ok(())
 }
 
+/// The `.partial` file a download to `output` (or to `filename`) is staged in. A chosen `-o`
+/// path gains the version id, so resuming never splices another build into the file.
+fn staging_path(output: Option<&Path>, filename: &str, version_id: &str) -> PathBuf {
+    match output {
+        Some(dest) => PathBuf::from(format!("{}.{version_id}.partial", dest.display())),
+        None => PathBuf::from(format!("{filename}.partial")),
+    }
+}
+
 async fn purchase_for_download(
     client: &AppleClient,
     app_id: i64,
+    platform: Platform,
     account: &mut Account,
 ) -> Result<()> {
-    match api::purchase::purchase(client, app_id, account).await {
+    match api::purchase::purchase_with_platform(client, app_id, account, platform).await {
         Ok(()) => Ok(()),
         Err(e) if e.is_token_expired() => {
             eprintln!("Token expired during purchase, re-authenticating...");
             *account = reauth_or_fail(client, account).await?;
-            api::purchase::purchase(client, app_id, account)
+            api::purchase::purchase_with_platform(client, app_id, account, platform)
                 .await
                 .context("purchase failed after re-auth")
         }
         Err(e) if e.is_license_already_exists() => Ok(()),
         Err(e) => Err(e).context("purchase failed"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staging_path_keeps_builds_of_one_output_apart() {
+        assert_eq!(
+            staging_path(Some(Path::new("out/app.ipa")), "unused", "123"),
+            PathBuf::from("out/app.ipa.123.partial")
+        );
+        assert_ne!(
+            staging_path(Some(Path::new("out/app.ipa")), "unused", "123"),
+            staging_path(Some(Path::new("out/app.ipa")), "unused", "456")
+        );
+        assert_eq!(
+            staging_path(None, "com.example_123_1.0.ipa", "123"),
+            PathBuf::from("com.example_123_1.0.ipa.partial")
+        );
     }
 }

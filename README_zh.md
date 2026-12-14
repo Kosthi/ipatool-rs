@@ -91,15 +91,16 @@ ipatool download -b com.tencent.xin --version-id 865432100
 | **局域网扫码无线安装（OTA）** | ❌ 不支持 | ✅ 内置单端口 HTTP/HTTPS `itms-services://` 服务与终端二维码（`ipatool install` / TUI 按 `i`） |
 | **凭证安全存储** | 原生系统钥匙串 | ✅ 原生系统钥匙串（macOS / Linux / Windows） |
 | **可复用核心库** | Go 仓库内部包 | ✅ 独立的异步 `ipatool-core` Crate（`tokio` + `rustls`） |
-| **功能定位** | 多平台包（含 macOS `.pkg`）+ MCP | 专注极致轻量、高性能的 iOS `.ipa` TUI & CLI |
+| **功能定位** | 多平台包（含 macOS `.pkg`）+ MCP | 极致轻量、高性能的 TUI & CLI，支持 iPhone、iPad、tvOS、visionOS `.ipa` 与 macOS `.pkg` |
 
 ## 功能特性
 
 - **交互式 TUI 模式**：无参数运行 `ipatool`，即刻打开「搜索、资料库、下载、账号」四大标签页。
 - **原生级签名登录与设备证明**：自动完成 2026 年 11 月起强制要求的 Apple SAP 握手与 Store ADI（`X-Apple-AMD`）设备预配，且仓库与二进制不分发任何 Apple 版权文件。
 - **多区商店搜索**：支持按任意国家或地区代码（如 `--country CN`、`US`、`JP`）检索对应 App Store 目录。
+- **多平台下载**：`search`、`purchase`、`download`、`version` 均支持 `--platform`（`-p`），可选 `iphone`（默认）、`ipad`、`tvos`、`macos`、`visionos`；macOS 应用下载为 `.pkg` 安装包，其余平台为 `.ipa`。TUI 中按 `p` 切换平台。
 - **零重压缩 IPA 修补**：注入购买元数据（`iTunesMetadata.plist`）与 `SC_Info/*.sinf` 授权信息时直接透传原始 ZIP 压缩流，不对数 GB 应用主体做二次解压重编码。
-- **稳健的下载与会话恢复**：CLI 支持大文件流式传输与 HTTP Range 断点续传；已存凭证有效时遇到过期 Token 会自动刷新重试。
+- **稳健的下载与会话恢复**：应用包先流式写入 `.partial` 文件；网络中断时自动通过 HTTP `Range` 断点续传，配合指数退避重试，并在签名 CDN 链接过期时自动换取新链接。下载中断后，再次运行相同的 `ipatool download` 命令或在 TUI 中按 `r`，即可从已保存的进度继续；过期会话会使用已存凭证自动续期。
 - **局域网二维码无线安装（OTA）**：内置单端口 HTTP+HTTPS 自签名 `itms-services://` 服务，在 TUI 搜索结果或下载完成项上按 `i` 或运行 `ipatool install <app.ipa>` 即可直接在终端渲染二维码，iPhone / iPad 相机一扫即可隔空无线安装（引导页支持中英双语自动识别与切换）。
 - **自动化友好**：内置 `--format json` 结构化输出与 `--non-interactive` 无交互模式。
 
@@ -177,7 +178,7 @@ cargo build --release
 ipatool
 ```
 
-界面基于 [ratatui](https://ratatui.rs/) 与 [crossterm](https://github.com/crossterm-rs/crossterm) 构建，通过键盘即可流畅完成登录、搜索、领免单许可、查看进度与取消下载。
+界面基于 [ratatui](https://ratatui.rs/) 与 [crossterm](https://github.com/crossterm-rs/crossterm) 构建，通过键盘即可流畅完成登录、搜索、领免单许可、查看进度以及暂停与继续下载。
 
 #### 键盘快捷键
 
@@ -190,11 +191,13 @@ ipatool
 | | `Esc` | 取消输入或关闭弹窗 |
 | **搜索页** | `/` 或 `s` | 聚焦搜索输入框 |
 | | `Enter` | 执行搜索 |
+| | `p` | 切换平台：iPhone → iPad → tvOS → macOS → visionOS |
 | | `d` | 下载选中应用 |
 | | `i` | 按需先下载选中应用，再打开局域网扫码无线安装弹窗 |
-| | `p` | 获取选中应用的免费授权（Purchase） |
+| | `b` / `P` | 获取选中应用的免费授权（Purchase） |
 | **下载页** | `i` | 打开已完成下载项的局域网扫码无线安装弹窗（按 `n` 切换网卡 IP） |
-| | `x` | 取消选中的下载任务 |
+| | `r` | 从已保存的进度继续已暂停或失败的下载 |
+| | `x` | 暂停进行中的下载；移除已暂停或失败的下载并删除其 `.partial` 文件 |
 | | `c` | 清理已完成的下载记录 |
 | **账号页** | `l` | 登录 Apple ID |
 | | `r` | 退出登录并清除系统钥匙串凭证 |
@@ -229,7 +232,9 @@ ipatool search "Telegram" --limit 5 --country US
 
 #### 3. 获取免费授权并下载 IPA
 
-IPA 默认保存在当前目录下，命名格式为 `{bundle_id}_{version_id}_{version}.ipa`。加上 `--purchase` 可在账号尚未拥有该免费应用时自动领取授权后再下载。
+IPA 默认保存在当前目录下，命名格式为 `{bundle_id}_{version_id}_{version}.ipa`（其他平台会加上平台名：`{bundle_id}_{platform}_{version_id}_{version}.ipa`，macOS 为 `.pkg`）。加上 `--purchase` 可在账号尚未拥有该免费应用时自动领取授权后再下载。
+
+下载数据会先写入 `.partial` 文件。若下载中断，再次运行相同的命令即可从已保存的进度继续，无需从头开始。
 
 ```bash
 # 下载最新版 IPA（未入库则自动获取免费授权）
@@ -240,6 +245,10 @@ ipatool download -b com.tencent.xin --purchase -o ~/Downloads/wechat.ipa
 
 # 通过数字 App ID 下载
 ipatool download -i 414478124 --purchase
+
+# 其他平台：--platform ipad | tvos | macos | visionos
+ipatool search "Infuse" --platform tvos
+ipatool download -b <bundle_id> --platform tvos --purchase
 
 # 仅领取免费授权而不下载文件
 ipatool purchase -b com.tencent.xin

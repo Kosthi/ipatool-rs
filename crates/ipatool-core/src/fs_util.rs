@@ -1,8 +1,37 @@
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-/// Resolves the user's `~/.ipatool` data directory.
+/// Resolves the persistent application state directory:
+/// - iOS: `$HOME/Library/Application Support/ipatool`
+/// - Desktop: `$HOME/.ipatool`
 pub fn data_dir() -> PathBuf {
+    let home = resolved_home_dir();
+    #[cfg(target_os = "ios")]
+    {
+        ios_data_dir(&home)
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        desktop_data_dir(&home)
+    }
+}
+
+/// Resolves the purgeable asset cache directory:
+/// - iOS: `$HOME/Library/Caches/ipatool`
+/// - Desktop: `$HOME/.ipatool/cache`
+pub fn cache_dir() -> PathBuf {
+    let home = resolved_home_dir();
+    #[cfg(target_os = "ios")]
+    {
+        ios_cache_dir(&home)
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        desktop_cache_dir(&home)
+    }
+}
+
+fn resolved_home_dir() -> PathBuf {
     home_dir_from_env(
         std::env::var_os("HOME"),
         std::env::var_os("USERPROFILE"),
@@ -11,7 +40,28 @@ pub fn data_dir() -> PathBuf {
     )
     .or_else(std::env::home_dir)
     .unwrap_or_else(|| PathBuf::from("."))
-    .join(".ipatool")
+}
+
+#[cfg(any(target_os = "ios", test))]
+pub(crate) fn ios_data_dir(home: &Path) -> PathBuf {
+    home.join("Library")
+        .join("Application Support")
+        .join("ipatool")
+}
+
+#[cfg(any(target_os = "ios", test))]
+pub(crate) fn ios_cache_dir(home: &Path) -> PathBuf {
+    home.join("Library").join("Caches").join("ipatool")
+}
+
+#[cfg(any(not(target_os = "ios"), test))]
+pub(crate) fn desktop_data_dir(home: &Path) -> PathBuf {
+    home.join(".ipatool")
+}
+
+#[cfg(any(not(target_os = "ios"), test))]
+pub(crate) fn desktop_cache_dir(home: &Path) -> PathBuf {
+    desktop_data_dir(home).join("cache")
 }
 
 fn home_dir_from_env(
@@ -88,6 +138,33 @@ mod tests {
         assert_eq!(
             home_dir_from_env(None, None, Some(OsString::from("C:")), None),
             None
+        );
+    }
+
+    #[test]
+    fn ios_separates_application_support_and_caches_directories() {
+        let sandbox = Path::new("/var/mobile/Containers/Data/Application/1234-5678");
+        assert_eq!(
+            ios_data_dir(sandbox),
+            sandbox.join("Library/Application Support/ipatool")
+        );
+        assert_eq!(
+            ios_cache_dir(sandbox),
+            sandbox.join("Library/Caches/ipatool")
+        );
+        assert_ne!(ios_data_dir(sandbox), ios_cache_dir(sandbox));
+    }
+
+    #[test]
+    fn desktop_places_cache_under_dot_ipatool() {
+        let home = Path::new("/home/alice");
+        assert_eq!(
+            desktop_data_dir(home),
+            PathBuf::from("/home/alice/.ipatool")
+        );
+        assert_eq!(
+            desktop_cache_dir(home),
+            PathBuf::from("/home/alice/.ipatool/cache")
         );
     }
 }

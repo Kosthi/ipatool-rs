@@ -17,18 +17,13 @@ pub fn print_apps(apps: &[ipatool_core::model::App], format: OutputFormat) {
     match format {
         OutputFormat::Text => {
             for app in apps {
-                let price = if app.price == 0.0 {
-                    "Free".to_string()
-                } else {
-                    format!("${:.2}", app.price)
-                };
                 println!(
                     "{} ({}) - {} [{}] {}",
                     app.name,
                     app.bundle_id,
                     app.version.as_deref().unwrap_or("?"),
                     app.id,
-                    price
+                    app.price_label()
                 );
             }
         }

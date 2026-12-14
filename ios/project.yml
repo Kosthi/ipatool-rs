@@ -1,0 +1,85 @@
+name: IpatoolIOS
+
+options:
+  bundleIdPrefix: rs.ipatool
+  developmentLanguage: en
+  knownRegions:
+    - en
+    - zh-Hans
+  useBaseInternationalization: false
+  deploymentTarget:
+    iOS: "15.0"
+  generateEmptyDirectories: true
+
+targets:
+  IpatoolIOS:
+    type: application
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: Sources
+        excludes:
+          - "Info.plist"
+      - path: Resources
+      - path: Generated/ipatool_ffi.swift
+      - path: Assets.xcassets
+    info:
+      path: Sources/Info.plist
+      properties:
+        CFBundleDevelopmentRegion: $(DEVELOPMENT_LANGUAGE)
+        CFBundleLocalizations:
+          - en
+          - zh-Hans
+        CFBundleDisplayName: ipatool
+        # The workspace version from Cargo.toml, passed in by scripts/build-ios-ipa.sh.
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: "1"
+        LSRequiresIPhoneOS: true
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        LSApplicationQueriesSchemes:
+          - apple-magnifier
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+    settings:
+      base:
+        MARKETING_VERSION: "0.3.1"
+        DEVELOPMENT_LANGUAGE: en
+        PRODUCT_BUNDLE_IDENTIFIER: rs.ipatool.ios
+        PRODUCT_NAME: IpatoolIOS
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        SWIFT_VERSION: "5.9"
+        IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ENABLE_BITCODE: NO
+        UNICORN_TCI_LIB_DIR: "$(PROJECT_DIR)/../.cache/unicorn-tci-ios"
+        SWIFT_OBJC_BRIDGING_HEADER: "$(PROJECT_DIR)/Generated/ipatool_ffiFFI.h"
+        HEADER_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/Generated"
+        LIBRARY_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/../target/aarch64-apple-ios/release"
+          - "$(UNICORN_TCI_LIB_DIR)"
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/../target/aarch64-apple-ios/release/libipatool_ffi.a"
+          - "$(UNICORN_TCI_LIB_DIR)/libunicorn.a"
+          - "-lm"
+          - "-lpthread"
+          - "-lresolv"
+          - "-framework"
+          - "Security"
+          - "-framework"
+          - "CoreFoundation"
+          - "-framework"
+          - "SystemConfiguration"

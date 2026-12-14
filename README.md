@@ -91,15 +91,16 @@ While upstream Go [ipatool](https://github.com/majd/ipatool) has also been updat
 | **Wireless LAN QR OTA install** | ❌ Not available | ✅ Built-in single-port HTTP/HTTPS `itms-services://` server + terminal QR code (`ipatool install` / TUI `i`) |
 | **Credential storage** | Native OS keychain | ✅ Native OS keychain (macOS / Linux / Windows) |
 | **Reusable core library** | Go internal/pkg modules | ✅ Standalone async `ipatool-core` crate (`tokio` + `rustls`) |
-| **Scope** | Multi-platform packages (incl. macOS `.pkg`) + MCP | Focused, lightweight iOS `.ipa` TUI & CLI |
+| **Scope** | Multi-platform packages (incl. macOS `.pkg`) + MCP | Lightweight TUI & CLI for iPhone, iPad, tvOS, and visionOS `.ipa` plus macOS `.pkg` |
 
 ## Features
 
 - **Interactive TUI mode**: Run `ipatool` with no arguments for Search, Library, Downloads, and Account tabs.
 - **Signed sign-in & device proof**: Performs Apple's SAP handshake and Store ADI (`X-Apple-AMD`) device provisioning required by `auth/v1/native` since November 2026 — without redistributing Apple binaries.
 - **Multi-storefront search**: Query App Store catalogs across any country code (`--country US`, `JP`, `CN`, etc.).
+- **Multi-platform downloads**: `--platform` (`-p`) on `search`, `purchase`, `download`, and `version` selects `iphone` (default), `ipad`, `tvos`, `macos`, or `visionos`. macOS apps arrive as `.pkg` installers, the others as `.ipa`; in the TUI, `p` cycles the platform.
 - **Zero-recompression IPA patching**: Injects purchase metadata (`iTunesMetadata.plist`) and SINF authorization data by copying compressed ZIP streams directly without re-deflating the app payload.
-- **Resilient downloads & sessions**: Streams large IPA files with HTTP Range resume in CLI mode and automatic token refresh when stored credentials expire.
+- **Resilient downloads & sessions**: Packages stream into a `.partial` file. Network drops are retried automatically with HTTP `Range` resume, exponential backoff, and a fresh signed CDN URL when the old one expires. An interrupted download continues from the saved bytes when you run the same `ipatool download` again or press `r` in the TUI. Expired sessions are renewed automatically from stored credentials.
 - **Wireless LAN QR OTA install**: Spin up a local single-port HTTP/HTTPS `itms-services://` server and render a scannable QR code directly in `ratatui` (press `i` on a search result or a finished download) or via `ipatool install <app.ipa>` to install IPAs onto an iPhone/iPad over Wi-Fi without cables.
 - **Script-friendly CLI**: Structured `--format json` output and `--non-interactive` mode for headless environments.
 
@@ -190,11 +191,13 @@ Built with [ratatui](https://ratatui.rs/) and [crossterm](https://github.com/cro
 | | `Esc` | Cancel input or close popup |
 | **Search tab** | `/` or `s` | Focus the search bar |
 | | `Enter` | Run search |
+| | `p` | Cycle the platform: iPhone → iPad → tvOS → macOS → visionOS |
 | | `d` | Download selected app |
 | | `i` | Download selected app if needed, then open the wireless LAN QR code OTA installer |
-| | `p` | Purchase (obtain free license for) selected app |
+| | `b` / `P` | Purchase (obtain free license for) selected app |
 | **Downloads tab** | `i` | Open wireless LAN QR code OTA installer for finished download (`n` switches network interface) |
-| | `x` | Cancel selected download |
+| | `r` | Resume a paused or failed download from its saved bytes |
+| | `x` | Pause a running download; remove a paused or failed one along with its `.partial` file |
 | | `c` | Clear finished downloads |
 | **Account tab** | `l` | Log in |
 | | `r` | Revoke stored credentials |
@@ -229,7 +232,9 @@ ipatool search "Telegram" --limit 5 --country US
 
 #### 3. Obtain a Free License & Download IPAs
 
-By default, IPAs are saved in the current directory as `{bundle_id}_{version_id}_{version}.ipa`. Pass `--purchase` to automatically claim a free license if your account does not own the app yet.
+By default, IPAs are saved in the current directory as `{bundle_id}_{version_id}_{version}.ipa` (other platforms add the platform: `{bundle_id}_{platform}_{version_id}_{version}.ipa`, or `.pkg` for macOS). Pass `--purchase` to automatically claim a free license if your account does not own the app yet.
+
+Bytes are written to a `.partial` file first. If a download is interrupted, run the same command again to continue from the saved bytes instead of starting over.
 
 ```bash
 # Download latest IPA and auto-purchase free license if needed
@@ -240,6 +245,10 @@ ipatool download -b com.tencent.xin --purchase -o ~/Downloads/wechat.ipa
 
 # Download by numeric App ID
 ipatool download -i 414478124 --purchase
+
+# Other platforms: --platform ipad | tvos | macos | visionos
+ipatool search "Infuse" --platform tvos
+ipatool download -b <bundle_id> --platform tvos --purchase
 
 # Obtain a free license without downloading
 ipatool purchase -b com.tencent.xin

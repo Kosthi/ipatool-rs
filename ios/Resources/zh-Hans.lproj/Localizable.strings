@@ -1,0 +1,186 @@
+/* Common */
+"common.notice" = "提示";
+"common.ok" = "确定";
+"common.cancel" = "取消";
+"common.close" = "关闭";
+"common.retry" = "重试";
+"common.resume" = "继续下载";
+"common.remove" = "移除";
+"common.refresh" = "刷新";
+"common.delete" = "删除";
+"common.free" = "免费";
+
+/* Platforms */
+"platform.iphone" = "iPhone";
+"platform.ipad" = "iPad";
+"platform.appletv" = "tvOS";
+"platform.macos" = "macOS";
+"platform.visionos" = "visionOS";
+"platform.badge.macos_pkg" = "macOS · PKG";
+"platform.os_prefix.iphone" = "iOS";
+"platform.os_prefix.ipad" = "iPadOS";
+"platform.os_prefix.appletv" = "tvOS";
+"platform.os_prefix.macos" = "macOS";
+"platform.os_prefix.visionos" = "visionOS";
+
+/* Root Tabs */
+"tab.search" = "搜索";
+"tab.downloads" = "下载";
+"tab.account" = "账号";
+
+/* Errors & Core Status */
+"error.core_unavailable" = "核心组件不可用。";
+"error.core_not_ready" = "核心组件未就绪。";
+"error.auth_code_required" = "Apple ID 需要输入双重认证（2FA）6 位验证码。";
+"error.invalid_credentials" = "账号或密码/验证码错误：%@";
+"error.not_authenticated" = "请先在「账号」页登录 Apple ID。";
+"error.license_required" = "尚未持有该 App 许可：%@";
+"error.cancelled" = "操作已取消。";
+"error.network" = "网络请求失败：%@";
+"error.store" = "App Store 返回错误：%@";
+"error.io" = "本地文件读写错误：%@";
+
+/* Account Tab */
+"account.nav_title" = "Apple ID 账号";
+"account.signed_in.section" = "当前已登录账号";
+"account.signed_in.storefront_region" = "商店国家 / 地区";
+"account.signed_in.storefront_id" = "StoreFront ID";
+"account.signed_in.dsid" = "DSID";
+"account.signed_in.sign_out" = "退出登录并清除 Keychain 凭据";
+
+"account.signin.section" = "登录 App Store";
+"account.signin.email_placeholder" = "Apple ID 邮箱";
+"account.signin.password_placeholder" = "密码";
+"account.signin.button" = "登录 Apple ID";
+"account.signin.loading" = "正在通过 Unicorn-TCI 建立 SAP/ADI 签名…";
+"account.signin.loading_first_time" = "首次登录会下载约 35 MB 苹果签名资产，请稍候…";
+"account.signin.first_time_notice" = "首次登录会下载约 35 MB 苹果签名资产并缓存在本机，慢网速下请耐心等待，切勿关闭应用。";
+"account.signin.footer" = "凭据通过 iOS Security.framework 保存在本机 Keychain（AfterFirstUnlockThisDeviceOnly）；若当前安装方式无法使用 Keychain，则改存于本应用沙盒内的私有文件，并受 iOS 数据保护（Data Protection）加密保护。凭据仅用于直连 Apple 官方认证与购买下载接口。首次登录会自动下载并缓存约 35 MB 苹果签名资产。";
+
+"account.environment.section" = "存储与本机环境";
+"account.environment.device_guid" = "持久化设备 GUID";
+"account.environment.ota_ca_fingerprint" = "本机 OTA CA 指纹";
+"account.environment.trollstore_status" = "TrollStore 直装检测";
+"account.environment.trollstore_ready" = "已就绪 (apple-magnifier://)";
+"account.environment.trollstore_not_detected" = "未检测到";
+"account.environment.purgeable_cache" = "可清理框架/临时缓存";
+"account.environment.clear_cache_button" = "清理缓存 (保留账号与已下载 IPA)";
+"account.environment.clear_cache_busy_hint" = "请等待正在进行的下载完成后再清理缓存（清理缓存会一并清除已暂停的断点文件）。";
+"account.cache.cleared_message" = "已清理缓存，释放 %@ 空间。";
+
+"account.about.section" = "关于 ipatool iOS";
+"account.about.version" = "版本";
+"account.about.engine" = "执行引擎";
+
+"account.2fa.nav_title" = "双重认证 (2FA)";
+"account.2fa.section" = "Apple ID 双重认证";
+"account.2fa.prompt" = "请输入受信任苹果设备或短信收到的 6 位双重认证（2FA）验证码，以完成 %@ 的登录。";
+"account.2fa.code_placeholder" = "6 位验证码";
+"account.2fa.submit_button" = "验证并登录";
+
+/* Search Tab & Storefront Picker */
+"search.nav_title" = "App Store 搜索";
+"search.prompt" = "输入 App 名称或 Bundle ID (com.xxx)";
+"search.loading_platform" = "正在搜索 %@ 区 %@ App Store…";
+"search.platform_selector_accessibility" = "目标平台";
+"search.failed_title" = "搜索失败";
+"search.empty.no_results_title" = "未找到匹配的 App";
+"search.empty.no_results_subtitle" = "可尝试切换平台或右上角国家/地区（当前：%@），或输入完整 Bundle ID。";
+"search.empty.initial_title" = "搜索正版 App Store 应用";
+"search.empty.initial_subtitle" = "支持 iPhone · iPad · tvOS · macOS (.pkg) · visionOS — 免 JIT（Unicorn-TCI）、历史版本降级与自动断点续传。";
+"search.row.download_accessibility" = "下载 %@";
+
+"storefront.nav_title" = "切换商店地区";
+"storefront.popular_section" = "常用国家 / 地区";
+"storefront.all_section" = "全部 App Store 地区 (%@)";
+"storefront.search_prompt" = "搜索国家/地区代码 (如 US, CN, JP)";
+
+/* App Detail View */
+"detail.release_notes" = "版本更新说明";
+"detail.description" = "应用简介";
+"detail.expand_description" = "展开全部简介";
+"detail.copied_bundle_id" = "已复制 Bundle ID：%@";
+"detail.stat.version" = "当前版本";
+"detail.stat.size" = "大小";
+"detail.stat.min_os" = "最低系统";
+"detail.stat.price" = "价格";
+"detail.action.download_latest" = "一键下载最新版本 IPA";
+"detail.action.download_latest_version" = "一键下载最新版本 IPA (v%@)";
+"detail.action.download_latest_pkg" = "一键下载最新版本 PKG";
+"detail.action.download_latest_pkg_version" = "一键下载最新版本 PKG (v%@)";
+"detail.action.claim_free_license" = "仅领取免费 App 许可";
+"detail.export_only_notice" = "%@ 应用包下载后将保存在本机，可通过隔空投送（AirDrop）或「文件」导出到 %@ 设备使用。";
+"detail.versions.title" = "历史版本与降级";
+"detail.versions.load_button" = "查询历史版本";
+"detail.versions.empty" = "该应用未返回历史版本列表。";
+"detail.versions.count_hint" = "共 %@ 个版本记录（点击「解析版本号」可读取准确版本号与发布日期）：";
+"detail.versions.login_hint" = "需要已登录 Apple ID。点击「查询历史版本」获取该应用在 App Store 归档的全部历史版本 ID，支持任意旧版一键下载降级。";
+"detail.versions.build_id" = "Build ID %@";
+"detail.versions.latest_badge" = "最新";
+"detail.versions.resolve_button" = "解析版本号";
+"detail.versions.download_button" = "下载";
+"detail.versions.resolve_failed" = "解析版本 %@ 失败：%@";
+"detail.auth_required_for_license" = "请先登录 Apple ID。";
+"detail.license_claimed_message" = "已成功领取「%@」的免费 App Store 许可。";
+"detail.auth_required_for_versions" = "请先登录 Apple ID 后再查询历史版本。";
+
+/* Downloads & OTA Install */
+"download.auth_required_message" = "请先登录 Apple ID 后再下载应用包。";
+"download.version_latest_fallback" = "最新版";
+"download.stage.initializing" = "准备获取下载信息…";
+"download.stage.preparing" = "正在向 App Store 请求签名下载链接…";
+"download.stage.purchasing_license" = "正在自动领取免费 App 许可…";
+"download.stage.downloading" = "正在流式下载应用包…";
+"download.stage.retrying" = "网络中断，正在自动断点续传 (%@/%@)…";
+"download.stage.paused" = "已暂停，已保留本地断点进度";
+"download.stage.paused_failed" = "下载中断，已保留本地断点进度";
+"download.stage.patching" = "正在原地完成包封装（零双倍拷贝）…";
+"download.stage.completed" = "已完成";
+
+"downloads.nav_title" = "下载与安装";
+"downloads.ota.section" = "本机回环 OTA 安装会话 (127.0.0.1)";
+"downloads.active.section" = "下载队列 (%@)";
+"downloads.active.cancel_accessibility" = "取消下载";
+"downloads.active.pause_accessibility" = "暂停下载";
+"downloads.completed.section_packages" = "已就绪安装包 (%@)";
+"downloads.completed.empty_row" = "暂无已下载的应用包";
+"downloads.empty.title" = "暂无下载任务";
+"downloads.empty.subtitle" = "iPhone 与 iPad IPA 可通过本机 127.0.0.1 回环 OTA 直装到桌面；tvOS、macOS (.pkg) 与 visionOS 应用包支持一键 AirDrop 或导出分享。";
+"downloads.row.install_ota" = "本机安装";
+"downloads.row.install_disabled" = "不支持本机安装";
+"downloads.row.export" = "导出";
+"downloads.row.export_share" = "导出 / 分享";
+"downloads.row.non_ios_hint_pkg" = "macOS .pkg 安装包 — 请通过 AirDrop 或导出到 Mac 安装。";
+"downloads.row.non_ios_hint_ipa" = "%@ .ipa 应用包 — 请通过 AirDrop 或导出到 %@ 设备安装。";
+
+"downloads.ota.default_title" = "本机 OTA 服务";
+"downloads.ota.starting_server" = "正在启动 127.0.0.1 本机 HTTPS OTA 服务…";
+"downloads.ota.awaiting_ca_trust" = "首次安装需信任本机自签 OTA 根证书。";
+"downloads.ota.open_ca_guide_button" = "打开 CA 证书信任向导";
+"downloads.ota.prompting_install" = "已唤起系统安装弹窗（保活任务运行中），请在系统提示中点击「安装」。";
+"downloads.ota.retrigger_button" = "重新唤起安装弹窗";
+"downloads.ota.transferring" = "系统 installd 正在拉取 IPA…";
+"downloads.ota.completed" = "IPA 回环传输已完成！iOS 正在主屏幕完成应用安装，服务将自动优雅关闭。";
+"downloads.ota.failed" = "安装出错：%@";
+
+"ota.error.core_uninitialized" = "核心服务未初始化";
+"ota.error.trollstore_url_failed" = "构造 TrollStore URL 失败";
+"ota.error.trollstore_open_failed" = "无法打开 TrollStore，请确认已安装后重试。";
+"ota.error.invalid_itms_url" = "无效的 itms-services 地址";
+"ota.error.unsupported_platform" = "本机直装仅支持 iPhone 与 iPad 的 .ipa 应用包；macOS、tvOS 与 visionOS 应用包请使用「导出 / 分享」。";
+
+/* CA Trust Guide Sheet */
+"ca_guide.nav_title" = "CA 证书配置";
+"ca_guide.later_button" = "稍后";
+"ca_guide.header_title" = "一次性本机 OTA 证书信任引导";
+"ca_guide.header_subtitle" = "iOS 规定 itms-services:// 本地回环安装必须通过受信任的 HTTPS 连接。ipatool 已在您的设备本地生成专属自签名根证书（私钥仅保存在本机沙盒，永不上传），只需完成以下一次性设置即可永久免电脑直装：";
+"ca_guide.fingerprint_label" = "本机根证书 SHA-256 指纹（用于核对）";
+"ca_guide.step1.title" = "下载本机 CA 描述文件";
+"ca_guide.step1.detail" = "点击下方按钮在 Safari 打开 http://localhost/ca.cer，在系统弹窗中点击「允许」下载描述文件。";
+"ca_guide.step1.button" = "在 Safari 下载本机 CA 证书";
+"ca_guide.step2.title" = "在「设置」中安装描述文件";
+"ca_guide.step2.detail" = "打开系统「设置」App → 点击顶部的「已下载描述文件」(或 通用 → VPN 与设备管理) → 选择 ipatool Local OTA Root CA 并点击右上角「安装」。";
+"ca_guide.step3.title" = "开启针对根证书的完全信任";
+"ca_guide.step3.detail" = "前往「设置 → 通用 → 关于本机 → 证书信任设置（滑到最底部）」，打开 ipatool Local OTA Root CA 右侧开关并确认，然后切回本应用即可自动触发安装！";
+"ca_guide.verify_button" = "我已完成信任，立即检测并安装";
+"ca_guide.auto_verify_hint" = "提示：从系统「设置」切回本应用时会自动检测 HTTPS 信任状态并自动拉起安装。";

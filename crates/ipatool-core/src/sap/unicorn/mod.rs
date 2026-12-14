@@ -4,10 +4,16 @@
 //! digest-pinned prebuilt library at runtime rather than linked at build time.
 //! See [`artifact`] for why.
 
+#[cfg(not(any(feature = "unicorn-dlopen", feature = "unicorn-tci")))]
+compile_error!("ipatool-core requires either feature `unicorn-dlopen` (default) or `unicorn-tci`");
+
+#[cfg(feature = "unicorn-dlopen")]
 pub mod artifact;
+#[cfg(feature = "unicorn-dlopen")]
 pub mod library;
+#[cfg(feature = "unicorn-dlopen")]
 pub mod patch;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "unicorn-dlopen"))]
 pub mod windows;
 
 use std::ffi::{CStr, c_char, c_int, c_void};
@@ -15,6 +21,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::time::Duration;
 
+#[cfg(all(feature = "unicorn-dlopen", not(feature = "unicorn-tci")))]
 use libloading::Library;
 
 use crate::client::AppleClient;
@@ -68,8 +75,62 @@ struct Api {
         *mut c_void,
         u64,
         u64,
+        ...
     ) -> c_int,
     hook_del: unsafe extern "C" fn(Handle, HookHandle) -> c_int,
+}
+
+#[cfg(feature = "unicorn-tci")]
+mod ffi {
+    use std::ffi::{c_char, c_int, c_void};
+
+    use super::{Handle, HookHandle};
+
+    pub const TCI_DEFAULT_TB_BUFFER_BYTES: u32 = 32 * 1024 * 1024;
+    const UC_CTL_TCG_BUFFER_SIZE: u32 = 13;
+    const UC_CTL_IO_WRITE: u32 = 1;
+    const UC_CTL_IO_READ: u32 = 2;
+
+    pub const fn ctl_read_tcg_buffer_size() -> u32 {
+        UC_CTL_TCG_BUFFER_SIZE | (1 << 26) | (UC_CTL_IO_READ << 30)
+    }
+
+    pub const fn ctl_write_tcg_buffer_size() -> u32 {
+        UC_CTL_TCG_BUFFER_SIZE | (1 << 26) | (UC_CTL_IO_WRITE << 30)
+    }
+
+    unsafe extern "C" {
+        pub fn uc_version(major: *mut u32, minor: *mut u32) -> u32;
+        pub fn uc_open(arch: c_int, mode: c_int, uc: *mut Handle) -> c_int;
+        pub fn uc_close(uc: Handle) -> c_int;
+        pub fn uc_strerror(code: c_int) -> *const c_char;
+        pub fn uc_ctl(uc: Handle, control: u32, ...) -> c_int;
+        pub fn uc_mem_map(uc: Handle, address: u64, size: usize, perms: u32) -> c_int;
+        pub fn uc_mem_unmap(uc: Handle, address: u64, size: usize) -> c_int;
+        pub fn uc_mem_read(uc: Handle, address: u64, bytes: *mut c_void, size: usize) -> c_int;
+        pub fn uc_mem_write(uc: Handle, address: u64, bytes: *const c_void, size: usize) -> c_int;
+        pub fn uc_reg_read(uc: Handle, regid: c_int, value: *mut c_void) -> c_int;
+        pub fn uc_reg_write(uc: Handle, regid: c_int, value: *const c_void) -> c_int;
+        pub fn uc_emu_start(
+            uc: Handle,
+            begin: u64,
+            until: u64,
+            timeout: u64,
+            count: usize,
+        ) -> c_int;
+        pub fn uc_emu_stop(uc: Handle) -> c_int;
+        pub fn uc_hook_add(
+            uc: Handle,
+            hh: *mut HookHandle,
+            hook_type: c_int,
+            callback: *mut c_void,
+            user_data: *mut c_void,
+            begin: u64,
+            end: u64,
+            ...
+        ) -> c_int;
+        pub fn uc_hook_del(uc: Handle, hh: HookHandle) -> c_int;
+    }
 }
 
 /// Access to emulator state, usable both from outside and from within a hook.
@@ -184,13 +245,99 @@ pub struct Engine {
 
     // Declared last so they drop last: everything above borrows from them, and
     // the dependencies must outlive the library that needs them.
+    #[cfg(not(feature = "unicorn-tci"))]
     _library: Library,
+    #[cfg(not(feature = "unicorn-tci"))]
     _dependencies: Vec<Library>,
 }
 
 impl Engine {
+    /// Opens the statically linked Unicorn-TCI x86-64 emulator without runtime
+    /// downloads, `dlopen`, or RWX/JIT mappings, capping `code_gen_buffer` to
+    /// 32 MiB per engine so dual SAP + ADI instances stay well within iOS
+    /// Jetsam virtual memory limits.
+    #[cfg(feature = "unicorn-tci")]
+    pub fn open_static() -> Result<Self, ClientError> {
+        let api = Box::new(Api {
+            version: ffi::uc_version,
+            open: ffi::uc_open,
+            close: ffi::uc_close,
+            strerror: ffi::uc_strerror,
+            mem_map: ffi::uc_mem_map,
+            mem_unmap: ffi::uc_mem_unmap,
+            mem_read: ffi::uc_mem_read,
+            mem_write: ffi::uc_mem_write,
+            reg_read: ffi::uc_reg_read,
+            reg_write: ffi::uc_reg_write,
+            emu_start: ffi::uc_emu_start,
+            emu_stop: ffi::uc_emu_stop,
+            hook_add: ffi::uc_hook_add,
+            hook_del: ffi::uc_hook_del,
+        });
+
+        let mut major = 0u32;
+        let mut minor = 0u32;
+
+        // SAFETY: both pointers are valid for the call.
+        unsafe { (api.version)(&raw mut major, &raw mut minor) };
+
+        if (major, minor) != (2, 1) {
+            return Err(ClientError::Sap(format!(
+                "unsupported Unicorn API version {major}.{minor}"
+            )));
+        }
+
+        let mut handle: Handle = std::ptr::null_mut();
+
+        // SAFETY: `handle` is a valid out-parameter.
+        let code = unsafe { (api.open)(ARCH_X86, MODE_64, &raw mut handle) };
+        if code != 0 || handle.is_null() {
+            return Err(ClientError::Sap(format!(
+                "create x86-64 emulator: unicorn error {code}"
+            )));
+        }
+
+        let engine = Self {
+            api,
+            handle,
+            hooks: Vec::new(),
+        };
+
+        // Enforce the 32 MiB TB buffer ceiling explicitly before lazy TCG init,
+        // matching the patched CONFIG_TCG_INTERPRETER default.
+        // SAFETY: `engine.handle` is a freshly opened, uninitialized uc_engine.
+        let ctl_code = unsafe {
+            ffi::uc_ctl(
+                engine.handle,
+                ffi::ctl_write_tcg_buffer_size(),
+                ffi::TCI_DEFAULT_TB_BUFFER_BYTES,
+            )
+        };
+        engine.guest().check(ctl_code)?;
+
+        Ok(engine)
+    }
+
+    /// Reads the active TCG translation buffer size (triggers lazy TCG init if
+    /// not yet initialized).
+    #[cfg(feature = "unicorn-tci")]
+    pub fn tcg_buffer_size(&self) -> Result<u32, ClientError> {
+        let mut size = 0u32;
+        // SAFETY: `self.handle` is live and `&raw mut size` is a valid `uint32_t*`.
+        let code =
+            unsafe { ffi::uc_ctl(self.handle, ffi::ctl_read_tcg_buffer_size(), &raw mut size) };
+        self.guest().check(code)?;
+        Ok(size)
+    }
+
+    #[cfg(feature = "unicorn-tci")]
+    pub async fn open(_client: &AppleClient, _cache_dir: &Path) -> Result<Self, ClientError> {
+        Self::open_static()
+    }
+
     /// Downloads (or reuses) the pinned Unicorn build and opens an x86-64
     /// emulator.
+    #[cfg(not(feature = "unicorn-tci"))]
     pub async fn open(client: &AppleClient, cache_dir: &Path) -> Result<Self, ClientError> {
         let paths = library::ensure(client, cache_dir).await?;
 
@@ -399,6 +546,7 @@ unsafe extern "C" fn code_hook_trampoline(
 /// # Safety
 ///
 /// `T` must match the symbol's actual signature in the loaded library.
+#[cfg(not(feature = "unicorn-tci"))]
 unsafe fn symbol<T: Copy>(library: &Library, name: &[u8]) -> Result<T, ClientError> {
     let symbol: libloading::Symbol<T> = unsafe { library.get(name) }.map_err(|e| {
         ClientError::Sap(format!(
@@ -511,5 +659,40 @@ mod tests {
             .to_string();
 
         assert!(error.contains("refused at 0x1000"), "{error}");
+    }
+
+    #[cfg(feature = "unicorn-tci")]
+    #[test]
+    fn tci_static_executes_x86_64_hooks_and_caps_tb_buffer_to_32_mib() {
+        let mut engine = Engine::open_static().expect("open static TCI engine");
+        assert_eq!(
+            engine.tcg_buffer_size().expect("query tcg_buffer_size"),
+            32 * 1024 * 1024
+        );
+
+        let guest = engine.guest();
+        guest.mem_map(CODE, 0x1000).unwrap();
+        guest.mem_map(RETURN, 0x1000).unwrap();
+
+        // mov rax, rdi; add rax, rsi; jmp RETURN
+        let offset = (RETURN as i64 - (CODE as i64 + 11)) as i32;
+        let mut code = vec![0x48, 0x89, 0xF8, 0x48, 0x01, 0xF0, 0xE9];
+        code.extend_from_slice(&offset.to_le_bytes());
+        guest.mem_write(CODE, &code).unwrap();
+        guest.mem_write(RETURN, &[0xC3]).unwrap();
+
+        guest.reg_write(reg::RDI, 40).unwrap();
+        guest.reg_write(reg::RSI, 2).unwrap();
+
+        engine
+            .add_code_hook(RETURN, RETURN, |guest, _, _| {
+                let val = guest.reg_read(reg::RAX)?;
+                guest.reg_write(reg::RAX, val + 100)?;
+                guest.stop()
+            })
+            .unwrap();
+
+        engine.start(CODE, 0, Duration::from_secs(5), 1000).unwrap();
+        assert_eq!(engine.guest().reg_read(reg::RAX).unwrap(), 142);
     }
 }

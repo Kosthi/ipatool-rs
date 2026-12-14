@@ -10,6 +10,11 @@ readme.workspace = true
 keywords.workspace = true
 categories = ["api-bindings", "network-programming", "command-line-utilities"]
 
+[features]
+default = ["unicorn-dlopen"]
+unicorn-dlopen = ["dep:libloading", "dep:sevenz-rust2", "dep:ruzstd", "dep:tar"]
+unicorn-tci = []
+
 [dependencies]
 tokio.workspace = true
 tokio-util.workspace = true
@@ -30,15 +35,14 @@ base64 = "0.22"
 bytes = "1"
 futures-util = "0.3"
 phf = { version = "0.11", features = ["macros"] }
-mac_address = "1"
 indicatif = "0.17"
 sha2 = "0.10"
 quick-xml = "0.37"
 bzip2 = "0.6"
-libloading = "0.8"
-sevenz-rust2 = "0.22"
-ruzstd = "0.9"
-tar = "0.4"
+libloading = { version = "0.8", optional = true }
+sevenz-rust2 = { version = "0.22", optional = true }
+ruzstd = { version = "0.9", optional = true }
+tar = { version = "0.4", optional = true }
 getrandom = "0.3"
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -49,6 +53,9 @@ hyper-util = { version = "0.1", features = ["tokio", "server", "server-graceful"
 http = "1"
 http-body-util = "0.1"
 if-addrs = "0.13"
+
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+mac_address = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3"

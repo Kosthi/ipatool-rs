@@ -1,19 +1,29 @@
-use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 
 use crate::api::download::{DownloadItem, Sinf};
 use crate::error::IpaError;
+use crate::model::{PackageFormat, Platform};
 
-/// Writes the patched IPA to a sibling `.partial` file and renames it onto `dest` only once
-/// it is complete, so `dest` never holds a half-written or failed archive.
+const ZIP_LOCAL_FILE_HEADER_SIG: u32 = 0x0403_4b50;
+const ZIP_CENTRAL_DIR_HEADER_SIG: u32 = 0x0201_4b50;
+const ZIP_EOCD_SIG: u32 = 0x0605_4b50;
+const ZIP_EOCD64_SIG: u32 = 0x0606_4b50;
+const ZIP_EOCD64_LOCATOR_SIG: u32 = 0x0706_4b50;
+const ZIP64_EXTRA_HEADER_ID: u16 = 0x0001;
+const DEFAULT_DOS_DATE_1980_01_01: u16 = 0x0021;
+
+/// Writes the patched IPA to a sibling `.patch-tmp` file and renames it onto `dest` only once
+/// it is complete, so `dest` never holds a half-written or failed archive and never collides
+/// with `.partial` resumable download staging files.
 pub fn patch_ipa(
     src: &Path,
     dest: &Path,
     item: &DownloadItem,
     email: &str,
 ) -> Result<(), IpaError> {
-    let temp = dest.with_extension("ipa.partial");
+    let temp = PathBuf::from(format!("{}.patch-tmp", dest.display()));
     if let Err(e) = write_patched_ipa(src, &temp, item, email) {
         std::fs::remove_file(&temp).ok();
         return Err(e);
@@ -23,6 +33,457 @@ pub fn patch_ipa(
         return Err(e.into());
     }
     Ok(())
+}
+
+/// Validates that the top-level `Payload/<App>.app/Info.plist` inside `ipa_path` matches the
+/// requested [`Platform`] slice (for example rejecting an `iPhoneOS` slice when `Platform::AppleTV`
+/// was requested).
+pub fn validate_ipa_platform_slice(
+    ipa_path: &Path,
+    expected_platform: Platform,
+) -> Result<(), IpaError> {
+    let file = std::fs::File::open(ipa_path)?;
+    let mut zip = zip::ZipArchive::new(file)?;
+    let app_dir = find_app_dir(&mut zip)?;
+    let info_plist_path = format!("{app_dir}Info.plist");
+    let mut entry = zip.by_name(&info_plist_path)?;
+    let mut buf = Vec::new();
+    entry.read_to_end(&mut buf)?;
+    drop(entry);
+
+    let dict: plist::Dictionary =
+        plist::from_bytes(&buf).map_err(|e| IpaError::Other(format!("Info.plist: {e}")))?;
+
+    if !expected_platform.matches_info_plist_slice(&dict) {
+        let detected = Platform::detect_from_info_plist(&dict)
+            .map(Platform::display_name)
+            .unwrap_or("unknown");
+        return Err(IpaError::Other(format!(
+            "downloaded IPA slice targets {detected} rather than requested {} platform",
+            expected_platform.display_name()
+        )));
+    }
+    Ok(())
+}
+
+/// Validates and patches a completed `.partial` download in place without renaming it:
+/// - [`PackageFormat::Pkg`] (macOS `.pkg`): skips IPA ZIP `sinf`/`iTunesMetadata.plist`
+///   injection completely and returns `Ok(())`.
+/// - [`PackageFormat::Ipa`] (iPhone, iPad, tvOS, visionOS): verifies the `Info.plist` platform
+///   slice and injects `iTunesMetadata.plist` and `SC_Info/*.sinf` in place with zero 2x disk copy.
+///
+/// A wrong platform slice or a corrupt archive deletes `staged_partial_path`. A plain I/O
+/// failure while patching (e.g. a full disk) keeps it, since [`patch_ipa_in_place`] leaves it
+/// resumable: retrying after freeing space needs no re-download.
+pub fn prepare_staged_package(
+    staged_partial_path: &Path,
+    item: &DownloadItem,
+    email: &str,
+    platform: Platform,
+    format: PackageFormat,
+) -> Result<(), IpaError> {
+    match format {
+        PackageFormat::Pkg => Ok(()),
+        PackageFormat::Ipa => {
+            if let Err(err) = validate_ipa_platform_slice(staged_partial_path, platform) {
+                let _ = std::fs::remove_file(staged_partial_path);
+                return Err(err);
+            }
+            if let Err(err) = patch_ipa_in_place(staged_partial_path, item, email) {
+                if !matches!(err, IpaError::Io(_)) {
+                    let _ = std::fs::remove_file(staged_partial_path);
+                }
+                return Err(err);
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Finalizes a completed `.partial` download into `final_dest_path` by running
+/// [`prepare_staged_package`] in place and atomically renaming `staged_partial_path`
+/// onto `final_dest_path`.
+pub fn finalize_downloaded_package(
+    staged_partial_path: &Path,
+    final_dest_path: &Path,
+    item: &DownloadItem,
+    email: &str,
+    platform: Platform,
+    format: PackageFormat,
+) -> Result<(), IpaError> {
+    prepare_staged_package(staged_partial_path, item, email, platform, format)?;
+    std::fs::rename(staged_partial_path, final_dest_path)?;
+    Ok(())
+}
+
+/// Appends `iTunesMetadata.plist` and `SC_Info/*.sinf` directly onto `ipa_path` in place by
+/// overwriting the trailing Central Directory with the new `Stored` entries followed immediately
+/// by the updated Central Directory and EOCD (with full ZIP64 support).
+///
+/// This avoids duplicating multi-gigabyte IPA payloads on flash-constrained mobile devices while
+/// keeping local file headers strictly contiguous (required by iOS `StreamingZip` / `installd`).
+/// If validation fails, `ipa_path` is untouched; if the trailing write fails mid-flight, a
+/// best-effort rollback restores the original Central Directory tail. If even that fails, the
+/// file is cut back to the start of the Central Directory, so a resumed download re-fetches
+/// just the small tail instead of keeping corrupt bytes.
+pub fn patch_ipa_in_place(
+    ipa_path: &Path,
+    item: &DownloadItem,
+    email: &str,
+) -> Result<(), IpaError> {
+    let metadata_bytes = build_itunes_metadata_bytes(&item.metadata, email)?;
+
+    let (sinf_targets, central_dir_start, old_entry_count, archive_comment) = {
+        let src_file = std::fs::File::open(ipa_path)?;
+        let mut src_zip = zip::ZipArchive::new(src_file)?;
+
+        let sinf_targets = resolve_sinf_paths(&mut src_zip, &item.sinfs)?;
+        let mut new_names: HashSet<&str> = HashSet::with_capacity(1 + sinf_targets.len());
+        new_names.insert("iTunesMetadata.plist");
+        for (path, _) in &sinf_targets {
+            if !new_names.insert(path.as_str()) {
+                return Err(IpaError::Zip(zip::result::ZipError::InvalidArchive(
+                    "Duplicate filename",
+                )));
+            }
+        }
+
+        let count = src_zip.len();
+        if count == 0 {
+            return Err(IpaError::Other("no .app directory found in IPA".into()));
+        }
+
+        let mut min_cd_start = u64::MAX;
+        let mut max_payload_end = 0u64;
+        for i in 0..count {
+            let entry = src_zip.by_index_raw(i)?;
+            if new_names.contains(entry.name()) {
+                return Err(IpaError::Zip(zip::result::ZipError::InvalidArchive(
+                    "Duplicate filename",
+                )));
+            }
+            let cd_pos = entry.central_header_start();
+            min_cd_start = min_cd_start.min(cd_pos);
+            let payload_end = entry
+                .data_start()
+                .checked_add(entry.compressed_size())
+                .ok_or_else(|| IpaError::Other("ZIP entry offset overflow".into()))?;
+            max_payload_end = max_payload_end.max(payload_end);
+        }
+
+        if max_payload_end > min_cd_start {
+            return Err(IpaError::Other(
+                "non-standard ZIP layout: entry payload extends past central directory start"
+                    .into(),
+            ));
+        }
+
+        let comment = src_zip.comment().to_vec();
+        (sinf_targets, min_cd_start, count, comment)
+    };
+
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(ipa_path)?;
+    let original_len = file.metadata()?.len();
+    if central_dir_start >= original_len {
+        return Err(IpaError::Other(
+            "invalid central directory offset in IPA".into(),
+        ));
+    }
+
+    let tail_len = usize::try_from(original_len - central_dir_start)
+        .map_err(|_| IpaError::Other("central directory tail exceeds addressable memory".into()))?;
+    let mut old_tail = vec![0u8; tail_len];
+    file.seek(SeekFrom::Start(central_dir_start))?;
+    file.read_exact(&mut old_tail)?;
+
+    let (old_cd_end_rel, had_zip64_eocd) = parse_existing_cd_span(&old_tail, old_entry_count)?;
+    let old_cd_bytes = &old_tail[..old_cd_end_rel];
+
+    let mut to_append: Vec<(&str, &[u8])> = Vec::with_capacity(1 + sinf_targets.len());
+    to_append.push(("iTunesMetadata.plist", &metadata_bytes));
+    for (path, sinf) in &sinf_targets {
+        to_append.push((path.as_str(), sinf.sinf.as_slice()));
+    }
+
+    let new_tail = build_appended_tail(
+        central_dir_start,
+        old_entry_count,
+        old_cd_bytes,
+        had_zip64_eocd,
+        &archive_comment,
+        &to_append,
+    )?;
+
+    let write_res = (|| -> std::io::Result<()> {
+        file.seek(SeekFrom::Start(central_dir_start))?;
+        file.write_all(&new_tail)?;
+        file.set_len(central_dir_start + new_tail.len() as u64)?;
+        file.flush()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        // Best-effort rollback so the original unpatched archive stays readable.
+        let rollback = (|| -> std::io::Result<()> {
+            file.seek(SeekFrom::Start(central_dir_start))?;
+            file.write_all(&old_tail)?;
+            file.set_len(original_len)?;
+            file.flush()
+        })();
+        if rollback.is_err() {
+            let _ = file.set_len(central_dir_start);
+        }
+        return Err(IpaError::Io(err));
+    }
+
+    Ok(())
+}
+
+fn parse_existing_cd_span(old_tail: &[u8], entry_count: usize) -> Result<(usize, bool), IpaError> {
+    let mut pos = 0usize;
+    for _ in 0..entry_count {
+        if pos + 46 > old_tail.len() {
+            return Err(IpaError::Other(
+                "truncated central directory header in IPA".into(),
+            ));
+        }
+        let sig = u32::from_le_bytes(old_tail[pos..pos + 4].try_into().unwrap());
+        if sig != ZIP_CENTRAL_DIR_HEADER_SIG {
+            return Err(IpaError::Other(format!(
+                "unexpected central directory header signature {sig:#010x}"
+            )));
+        }
+        let name_len =
+            u16::from_le_bytes(old_tail[pos + 28..pos + 30].try_into().unwrap()) as usize;
+        let extra_len =
+            u16::from_le_bytes(old_tail[pos + 30..pos + 32].try_into().unwrap()) as usize;
+        let comment_len =
+            u16::from_le_bytes(old_tail[pos + 32..pos + 34].try_into().unwrap()) as usize;
+        pos = pos
+            .checked_add(46 + name_len + extra_len + comment_len)
+            .ok_or_else(|| IpaError::Other("central directory size overflow".into()))?;
+    }
+
+    if pos + 4 > old_tail.len() {
+        return Err(IpaError::Other(
+            "missing EOCD signature after central directory".into(),
+        ));
+    }
+    let next_sig = u32::from_le_bytes(old_tail[pos..pos + 4].try_into().unwrap());
+    match next_sig {
+        ZIP_EOCD_SIG => Ok((pos, false)),
+        ZIP_EOCD64_SIG => Ok((pos, true)),
+        other => Err(IpaError::Other(format!(
+            "unexpected record signature after central directory: {other:#010x}"
+        ))),
+    }
+}
+
+struct AppendedEntryMeta<'a> {
+    name: &'a str,
+    crc32: u32,
+    size: u64,
+    local_header_offset: u64,
+}
+
+fn build_appended_tail(
+    central_dir_start: u64,
+    old_entry_count: usize,
+    old_cd_bytes: &[u8],
+    had_zip64_eocd: bool,
+    archive_comment: &[u8],
+    entries: &[(&str, &[u8])],
+) -> Result<Vec<u8>, IpaError> {
+    let payload_sum: usize = entries.iter().map(|(n, d)| 30 + n.len() + d.len()).sum();
+    let cd_added_est: usize = entries.iter().map(|(n, _)| 74 + n.len()).sum();
+    let mut out = Vec::with_capacity(
+        payload_sum + old_cd_bytes.len() + cd_added_est + 98 + archive_comment.len(),
+    );
+
+    let mut metas = Vec::with_capacity(entries.len());
+
+    for &(name, data) in entries {
+        let name_bytes = name.as_bytes();
+        let name_len = u16::try_from(name_bytes.len())
+            .map_err(|_| IpaError::Other("ZIP entry filename exceeds 65535 bytes".into()))?;
+        let local_header_offset = central_dir_start + out.len() as u64;
+        let size = data.len() as u64;
+        let crc = crc32_ieee(data);
+        let flags: u16 = if name.is_ascii() { 0 } else { 1 << 11 };
+
+        let mut local_extra = Vec::new();
+        let (version_needed, size_32) = if size >= u32::MAX as u64 {
+            local_extra.extend_from_slice(&ZIP64_EXTRA_HEADER_ID.to_le_bytes());
+            local_extra.extend_from_slice(&16u16.to_le_bytes());
+            local_extra.extend_from_slice(&size.to_le_bytes());
+            local_extra.extend_from_slice(&size.to_le_bytes());
+            (45u16, u32::MAX)
+        } else {
+            (20u16, size as u32)
+        };
+
+        out.extend_from_slice(&ZIP_LOCAL_FILE_HEADER_SIG.to_le_bytes());
+        out.extend_from_slice(&version_needed.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // Stored (0)
+        out.extend_from_slice(&0u16.to_le_bytes()); // DOS time 00:00:00
+        out.extend_from_slice(&DEFAULT_DOS_DATE_1980_01_01.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size_32.to_le_bytes());
+        out.extend_from_slice(&size_32.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&(local_extra.len() as u16).to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(&local_extra);
+        out.extend_from_slice(data);
+
+        metas.push(AppendedEntryMeta {
+            name,
+            crc32: crc,
+            size,
+            local_header_offset,
+        });
+    }
+
+    let new_cd_start = central_dir_start + out.len() as u64;
+    out.extend_from_slice(old_cd_bytes);
+
+    for meta in &metas {
+        let name_bytes = meta.name.as_bytes();
+        let name_len = name_bytes.len() as u16;
+        let flags: u16 = if meta.name.is_ascii() { 0 } else { 1 << 11 };
+
+        let need_size64 = meta.size >= u32::MAX as u64;
+        let need_offset64 = meta.local_header_offset >= u32::MAX as u64;
+
+        let mut cd_extra = Vec::new();
+        if need_size64 || need_offset64 {
+            let mut payload = Vec::with_capacity(24);
+            if need_size64 {
+                payload.extend_from_slice(&meta.size.to_le_bytes());
+                payload.extend_from_slice(&meta.size.to_le_bytes());
+            }
+            if need_offset64 {
+                payload.extend_from_slice(&meta.local_header_offset.to_le_bytes());
+            }
+            cd_extra.extend_from_slice(&ZIP64_EXTRA_HEADER_ID.to_le_bytes());
+            cd_extra.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+            cd_extra.extend_from_slice(&payload);
+        }
+
+        let version_needed: u16 = if cd_extra.is_empty() { 20 } else { 45 };
+        // Upper byte 3 = Unix, matching zip::ZipWriter on Unix/macOS/iOS.
+        let version_made_by: u16 = (3 << 8) | version_needed;
+        let size_32 = if need_size64 {
+            u32::MAX
+        } else {
+            meta.size as u32
+        };
+        let offset_32 = if need_offset64 {
+            u32::MAX
+        } else {
+            meta.local_header_offset as u32
+        };
+        // Regular file 0o100644 in upper 16 bits.
+        let external_attrs: u32 = 0o100644u32 << 16;
+
+        out.extend_from_slice(&ZIP_CENTRAL_DIR_HEADER_SIG.to_le_bytes());
+        out.extend_from_slice(&version_made_by.to_le_bytes());
+        out.extend_from_slice(&version_needed.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // Stored (0)
+        out.extend_from_slice(&0u16.to_le_bytes()); // DOS time
+        out.extend_from_slice(&DEFAULT_DOS_DATE_1980_01_01.to_le_bytes());
+        out.extend_from_slice(&meta.crc32.to_le_bytes());
+        out.extend_from_slice(&size_32.to_le_bytes());
+        out.extend_from_slice(&size_32.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&(cd_extra.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // file comment len
+        out.extend_from_slice(&0u16.to_le_bytes()); // disk number start
+        out.extend_from_slice(&0u16.to_le_bytes()); // internal file attributes
+        out.extend_from_slice(&external_attrs.to_le_bytes());
+        out.extend_from_slice(&offset_32.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(&cd_extra);
+    }
+
+    let cd_end = central_dir_start + out.len() as u64;
+    let new_cd_size = cd_end - new_cd_start;
+    let total_entries = (old_entry_count + metas.len()) as u64;
+
+    let needs_zip64 = had_zip64_eocd
+        || total_entries >= u16::MAX as u64
+        || new_cd_size >= u32::MAX as u64
+        || new_cd_start >= u32::MAX as u64;
+
+    if needs_zip64 {
+        let zip64_eocd_offset = central_dir_start + out.len() as u64;
+        // Zip64 End of Central Directory Record (56 bytes)
+        out.extend_from_slice(&ZIP_EOCD64_SIG.to_le_bytes());
+        out.extend_from_slice(&44u64.to_le_bytes()); // remaining size of record
+        out.extend_from_slice(&((3u16 << 8) | 45u16).to_le_bytes()); // version made by
+        out.extend_from_slice(&45u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0u32.to_le_bytes()); // disk number
+        out.extend_from_slice(&0u32.to_le_bytes()); // disk with CD
+        out.extend_from_slice(&total_entries.to_le_bytes());
+        out.extend_from_slice(&total_entries.to_le_bytes());
+        out.extend_from_slice(&new_cd_size.to_le_bytes());
+        out.extend_from_slice(&new_cd_start.to_le_bytes());
+
+        // Zip64 End of Central Directory Locator (20 bytes)
+        out.extend_from_slice(&ZIP_EOCD64_LOCATOR_SIG.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // disk with Zip64 EOCD
+        out.extend_from_slice(&zip64_eocd_offset.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes()); // total number of disks
+    }
+
+    let comment_len = u16::try_from(archive_comment.len())
+        .map_err(|_| IpaError::Other("ZIP archive comment exceeds 65535 bytes".into()))?;
+    let entries_16 = if total_entries >= u16::MAX as u64 {
+        u16::MAX
+    } else {
+        total_entries as u16
+    };
+    let cd_size_32 = if new_cd_size >= u32::MAX as u64 {
+        u32::MAX
+    } else {
+        new_cd_size as u32
+    };
+    let cd_start_32 = if new_cd_start >= u32::MAX as u64 {
+        u32::MAX
+    } else {
+        new_cd_start as u32
+    };
+
+    // Classic End of Central Directory Record (22 bytes + comment)
+    out.extend_from_slice(&ZIP_EOCD_SIG.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // disk number
+    out.extend_from_slice(&0u16.to_le_bytes()); // disk where CD starts
+    out.extend_from_slice(&entries_16.to_le_bytes());
+    out.extend_from_slice(&entries_16.to_le_bytes());
+    out.extend_from_slice(&cd_size_32.to_le_bytes());
+    out.extend_from_slice(&cd_start_32.to_le_bytes());
+    out.extend_from_slice(&comment_len.to_le_bytes());
+    out.extend_from_slice(archive_comment);
+
+    Ok(out)
+}
+
+/// Standard IEEE 802.3 CRC-32 (`0xEDB88320` reflected polynomial) used by ZIP.
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
 }
 
 fn write_patched_ipa(
@@ -55,11 +516,10 @@ fn write_patched_ipa(
     Ok(())
 }
 
-fn write_itunes_metadata(
-    zip: &mut zip::ZipWriter<std::fs::File>,
+fn build_itunes_metadata_bytes(
     metadata: &HashMap<String, plist::Value>,
     email: &str,
-) -> Result<(), IpaError> {
+) -> Result<Vec<u8>, IpaError> {
     let mut meta_dict = plist::Dictionary::new();
     for (k, v) in metadata {
         meta_dict.insert(k.clone(), v.clone());
@@ -70,6 +530,15 @@ fn write_itunes_metadata(
     let mut buf = Vec::new();
     plist::to_writer_binary(&mut buf, &meta_dict)
         .map_err(|e| IpaError::Other(format!("plist serialize: {e}")))?;
+    Ok(buf)
+}
+
+fn write_itunes_metadata(
+    zip: &mut zip::ZipWriter<std::fs::File>,
+    metadata: &HashMap<String, plist::Value>,
+    email: &str,
+) -> Result<(), IpaError> {
+    let buf = build_itunes_metadata_bytes(metadata, email)?;
 
     let opts =
         zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
@@ -79,11 +548,10 @@ fn write_itunes_metadata(
     Ok(())
 }
 
-fn write_sinfs(
-    dest_zip: &mut zip::ZipWriter<std::fs::File>,
+fn resolve_sinf_paths<'a>(
     src_zip: &mut zip::ZipArchive<std::fs::File>,
-    sinfs: &[Sinf],
-) -> Result<(), IpaError> {
+    sinfs: &'a [Sinf],
+) -> Result<Vec<(String, &'a Sinf)>, IpaError> {
     let app_dir = find_app_dir(src_zip)?;
 
     let manifest_path = format!("{app_dir}SC_Info/Manifest.plist");
@@ -97,11 +565,12 @@ fn write_sinfs(
                 )));
             }
 
-            for (sinf, sinf_path) in sinfs.iter().zip(sinf_paths.iter()) {
-                let full_path = format!("{app_dir}{sinf_path}");
-                write_sinf_file(dest_zip, &full_path, sinf)?;
-            }
-            return Ok(());
+            let resolved = sinfs
+                .iter()
+                .zip(sinf_paths.iter())
+                .map(|(sinf, sinf_path)| (format!("{app_dir}{sinf_path}"), sinf))
+                .collect();
+            return Ok(resolved);
         }
         Err(IpaError::Zip(zip::result::ZipError::FileNotFound)) => {}
         Err(err) => return Err(err),
@@ -114,14 +583,23 @@ fn write_sinfs(
         .first()
         .ok_or_else(|| IpaError::Other("missing sinf data".into()))?;
     let sinf_path = format!("{app_dir}SC_Info/{executable}.sinf");
-    write_sinf_file(dest_zip, &sinf_path, sinf)?;
+    Ok(vec![(sinf_path, sinf)])
+}
 
+fn write_sinfs(
+    dest_zip: &mut zip::ZipWriter<std::fs::File>,
+    src_zip: &mut zip::ZipArchive<std::fs::File>,
+    sinfs: &[Sinf],
+) -> Result<(), IpaError> {
+    for (full_path, sinf) in resolve_sinf_paths(src_zip, sinfs)? {
+        write_sinf_file(dest_zip, &full_path, sinf)?;
+    }
     Ok(())
 }
 
 fn find_app_dir(zip: &mut zip::ZipArchive<std::fs::File>) -> Result<String, IpaError> {
     for i in 0..zip.len() {
-        let name = zip.by_index(i)?.name().to_string();
+        let name = zip.by_index_raw(i)?.name().to_string();
         let Some(rest) = name.strip_prefix("Payload/") else {
             continue;
         };
@@ -153,7 +631,9 @@ fn read_manifest_sinf_paths(
 ) -> Result<Vec<String>, IpaError> {
     let mut entry = zip.by_name(path)?;
     let mut buf = Vec::new();
-    entry.read_to_end(&mut buf)?;
+    entry
+        .read_to_end(&mut buf)
+        .map_err(|e| IpaError::Other(format!("read {path}: {e}")))?;
     drop(entry);
 
     let dict: plist::Dictionary =
@@ -180,7 +660,9 @@ fn read_bundle_executable(
 ) -> Result<String, IpaError> {
     let mut entry = zip.by_name(info_plist_path)?;
     let mut buf = Vec::new();
-    entry.read_to_end(&mut buf)?;
+    entry
+        .read_to_end(&mut buf)
+        .map_err(|e| IpaError::Other(format!("read {info_plist_path}: {e}")))?;
     drop(entry);
 
     let dict: plist::Dictionary =
@@ -202,10 +684,20 @@ mod tests {
     use super::*;
 
     fn item_with_sinfs(sinfs: Vec<Sinf>) -> DownloadItem {
+        let mut metadata = HashMap::new();
+        metadata.insert("itemName".into(), plist::Value::String("Demo App".into()));
+        metadata.insert(
+            "softwareVersionBundleId".into(),
+            plist::Value::String("com.example.demo".into()),
+        );
+        metadata.insert(
+            "bundleShortVersionString".into(),
+            plist::Value::String("1.2.3".into()),
+        );
         DownloadItem {
             url: "https://example.invalid/app.ipa".into(),
             sinfs,
-            metadata: HashMap::new(),
+            metadata,
         }
     }
 
@@ -213,6 +705,7 @@ mod tests {
         Sinf {
             id: 1,
             sinf: bytes.to_vec(),
+            dp_info: Vec::new(),
         }
     }
 
@@ -236,6 +729,14 @@ mod tests {
         info.insert(
             "CFBundleExecutable".into(),
             plist::Value::String(executable.into()),
+        );
+        info.insert(
+            "CFBundleIdentifier".into(),
+            plist::Value::String("com.example.demo".into()),
+        );
+        info.insert(
+            "CFBundleShortVersionString".into(),
+            plist::Value::String("1.2.3".into()),
         );
         let mut buf = Vec::new();
         plist::to_writer_binary(&mut buf, &info).unwrap();
@@ -368,6 +869,72 @@ mod tests {
         write_info_plist(&mut writer, "Payload/Demo.app/Info.plist");
 
         writer.finish().unwrap();
+    }
+
+    fn assert_zip_archives_equivalent(copy_patched: &Path, in_place_patched: &Path) {
+        let mut zip_a = zip::ZipArchive::new(File::open(copy_patched).unwrap()).unwrap();
+        let mut zip_b = zip::ZipArchive::new(File::open(in_place_patched).unwrap()).unwrap();
+
+        assert_eq!(zip_a.len(), zip_b.len());
+        assert_eq!(zip_a.comment(), zip_b.comment());
+
+        for i in 0..zip_a.len() {
+            let mut a = zip_a.by_index(i).unwrap();
+            let mut b = zip_b.by_index(i).unwrap();
+            assert_eq!(a.name(), b.name(), "entry {i} name mismatch");
+            assert_eq!(a.is_dir(), b.is_dir(), "entry {} dir mismatch", a.name());
+            assert_eq!(
+                a.compression(),
+                b.compression(),
+                "entry {} compression mismatch",
+                a.name()
+            );
+            assert_eq!(a.crc32(), b.crc32(), "entry {} crc32 mismatch", a.name());
+            assert_eq!(a.size(), b.size(), "entry {} size mismatch", a.name());
+
+            let mut bytes_a = Vec::new();
+            let mut bytes_b = Vec::new();
+            a.read_to_end(&mut bytes_a).unwrap();
+            b.read_to_end(&mut bytes_b).unwrap();
+            assert_eq!(bytes_a, bytes_b, "entry {} content mismatch", a.name());
+        }
+
+        // Also confirm inspect_ipa parses identical application metadata from both archives.
+        let mut meta_a = crate::ipa::info::inspect_ipa(copy_patched).unwrap();
+        let mut meta_b = crate::ipa::info::inspect_ipa(in_place_patched).unwrap();
+        meta_a.file_size = 0;
+        meta_b.file_size = 0;
+        assert_eq!(meta_a, meta_b);
+
+        // Verify local file headers in `in_place_patched` are strictly contiguous up to `PK\x01\x02`
+        // with zero dead central-directory gap bytes (required by iOS StreamingZip / installd).
+        let raw = std::fs::read(in_place_patched).unwrap();
+        let mut offset = 0usize;
+        for _ in 0..zip_b.len() {
+            let sig = u32::from_le_bytes(raw[offset..offset + 4].try_into().unwrap());
+            assert_eq!(
+                sig, ZIP_LOCAL_FILE_HEADER_SIG,
+                "expected contiguous local file header at offset {offset}"
+            );
+            let flags = u16::from_le_bytes(raw[offset + 6..offset + 8].try_into().unwrap());
+            let comp_size =
+                u32::from_le_bytes(raw[offset + 18..offset + 22].try_into().unwrap()) as usize;
+            let name_len =
+                u16::from_le_bytes(raw[offset + 26..offset + 28].try_into().unwrap()) as usize;
+            let extra_len =
+                u16::from_le_bytes(raw[offset + 28..offset + 30].try_into().unwrap()) as usize;
+            assert_eq!(
+                flags & 0x0008,
+                0,
+                "test archive entries have no streaming data descriptor"
+            );
+            offset += 30 + name_len + extra_len + comp_size;
+        }
+        let cd_sig = u32::from_le_bytes(raw[offset..offset + 4].try_into().unwrap());
+        assert_eq!(
+            cd_sig, ZIP_CENTRAL_DIR_HEADER_SIG,
+            "central directory must start immediately after the last local entry"
+        );
     }
 
     #[test]
@@ -561,5 +1128,276 @@ mod tests {
 
         std::fs::remove_file(src).ok();
         std::fs::remove_file(dest).ok();
+    }
+
+    #[test]
+    fn patch_ipa_in_place_matches_patch_ipa_for_fallback_and_manifest_sinfs() {
+        // Case 1: Fallback via Info.plist CFBundleExecutable + explicit directory entries
+        let src_a = temp_path("inplace-fallback-src");
+        let copy_dest_a = temp_path("inplace-fallback-copy");
+        let inplace_a = temp_path("inplace-fallback-target");
+        write_ipa_with_explicit_directories(&src_a);
+        std::fs::copy(&src_a, &inplace_a).unwrap();
+
+        let item_a = item_with_sinfs(vec![sinf(b"fallback-sinf-payload")]);
+        patch_ipa(&src_a, &copy_dest_a, &item_a, "user@example.com").unwrap();
+        patch_ipa_in_place(&inplace_a, &item_a, "user@example.com").unwrap();
+        assert_zip_archives_equivalent(&copy_dest_a, &inplace_a);
+
+        // Verify explicit directory permissions in `inplace_a` were preserved bit-for-bit.
+        let mut archive = zip::ZipArchive::new(File::open(&inplace_a).unwrap()).unwrap();
+        {
+            let app_dir = archive.by_name("Payload/Demo.app/").unwrap();
+            assert_eq!(app_dir.unix_mode().unwrap() & 0o777, 0o755);
+        }
+        {
+            let exec = archive.by_name("Payload/Demo.app/DemoExec").unwrap();
+            assert_eq!(exec.unix_mode().unwrap() & 0o777, 0o755);
+        }
+        drop(archive);
+
+        std::fs::remove_file(&src_a).ok();
+        std::fs::remove_file(&copy_dest_a).ok();
+        std::fs::remove_file(&inplace_a).ok();
+
+        // Case 2: Multi-SINF Manifest.plist (main binary + App Extension framework)
+        let src_b = temp_path("inplace-manifest-src");
+        let copy_dest_b = temp_path("inplace-manifest-copy");
+        let inplace_b = temp_path("inplace-manifest-target");
+        write_base_ipa(
+            &src_b,
+            Some(&[
+                "SC_Info/DemoExec.sinf",
+                "PlugIns/Widget.appex/SC_Info/Widget.sinf",
+            ]),
+        );
+        std::fs::copy(&src_b, &inplace_b).unwrap();
+
+        let item_b = item_with_sinfs(vec![sinf(b"main-sinf-bytes"), sinf(b"widget-sinf-bytes")]);
+        patch_ipa(&src_b, &copy_dest_b, &item_b, "multi@example.com").unwrap();
+        patch_ipa_in_place(&inplace_b, &item_b, "multi@example.com").unwrap();
+        assert_zip_archives_equivalent(&copy_dest_b, &inplace_b);
+
+        std::fs::remove_file(&src_b).ok();
+        std::fs::remove_file(&copy_dest_b).ok();
+        std::fs::remove_file(&inplace_b).ok();
+    }
+
+    #[test]
+    fn patch_ipa_in_place_leaves_original_archive_intact_on_validation_failure() {
+        let inplace = temp_path("inplace-validation-fail");
+        write_base_ipa(
+            &inplace,
+            Some(&["SC_Info/DemoExec.sinf", "SC_Info/Second.sinf"]),
+        );
+        let original_bytes = std::fs::read(&inplace).unwrap();
+
+        let err = patch_ipa_in_place(
+            &inplace,
+            &item_with_sinfs(vec![sinf(b"only-one-sinf")]),
+            "user@example.com",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("sinf count mismatch"));
+        assert_eq!(std::fs::read(&inplace).unwrap(), original_bytes);
+
+        // Rejects double-patching cleanly without corrupting the already-patched IPA.
+        let ok_item = item_with_sinfs(vec![sinf(b"sinf-1"), sinf(b"sinf-2")]);
+        patch_ipa_in_place(&inplace, &ok_item, "user@example.com").unwrap();
+        let patched_bytes = std::fs::read(&inplace).unwrap();
+        assert!(patch_ipa_in_place(&inplace, &ok_item, "user@example.com").is_err());
+        assert_eq!(std::fs::read(&inplace).unwrap(), patched_bytes);
+
+        std::fs::remove_file(&inplace).ok();
+    }
+
+    #[test]
+    fn finalize_pkg_skips_ipa_zip_patching_and_preserves_raw_bytes() {
+        let partial = temp_path("macos-raw.pkg.partial");
+        let dest = temp_path("macos-final.pkg");
+        let raw_xar_header_and_body = b"xar!\x00\x1c\x00\x01macos-installer-pkg-payload";
+        std::fs::write(&partial, raw_xar_header_and_body).unwrap();
+
+        let item = DownloadItem {
+            url: "https://example.invalid/Xcode.pkg".into(),
+            sinfs: Vec::new(),
+            metadata: HashMap::new(),
+        };
+
+        finalize_downloaded_package(
+            &partial,
+            &dest,
+            &item,
+            "mac@example.com",
+            Platform::MacOS,
+            PackageFormat::Pkg,
+        )
+        .unwrap();
+
+        assert!(!partial.exists());
+        assert_eq!(std::fs::read(&dest).unwrap(), raw_xar_header_and_body);
+        std::fs::remove_file(&dest).ok();
+    }
+
+    #[test]
+    fn finalize_appletv_ipa_rejects_ios_slice_and_accepts_tvos_slice() {
+        let write_platform_ipa = |path: &Path, supported_platform: &str| {
+            let file = File::create(path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            writer
+                .start_file(
+                    "Payload/Demo.app/DemoExec",
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap();
+            writer.write_all(b"tvos-or-ios-exec").unwrap();
+
+            let mut info = plist::Dictionary::new();
+            info.insert(
+                "CFBundleExecutable".into(),
+                plist::Value::String("DemoExec".into()),
+            );
+            info.insert(
+                "CFBundleIdentifier".into(),
+                plist::Value::String("com.example.demo".into()),
+            );
+            info.insert(
+                "CFBundleShortVersionString".into(),
+                plist::Value::String("1.0".into()),
+            );
+            info.insert(
+                "CFBundleSupportedPlatforms".into(),
+                plist::Value::Array(vec![plist::Value::String(supported_platform.into())]),
+            );
+            let mut buf = Vec::new();
+            plist::to_writer_binary(&mut buf, &info).unwrap();
+            writer
+                .start_file(
+                    "Payload/Demo.app/Info.plist",
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap();
+            writer.write_all(&buf).unwrap();
+            writer.finish().unwrap();
+        };
+
+        // 1. iPhoneOS slice must be rejected when AppleTV was requested.
+        let wrong_partial = temp_path("tvos-wrong.ipa.partial");
+        let wrong_dest = temp_path("tvos-wrong.ipa");
+        write_platform_ipa(&wrong_partial, "iPhoneOS");
+
+        let err = finalize_downloaded_package(
+            &wrong_partial,
+            &wrong_dest,
+            &item_with_sinfs(vec![sinf(b"sinf-bytes")]),
+            "tv@example.com",
+            Platform::AppleTV,
+            PackageFormat::Ipa,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("tvOS"));
+        assert!(!wrong_dest.exists());
+
+        // 2. AppleTVOS slice succeeds and receives iTunesMetadata.plist + SC_Info/*.sinf.
+        let right_partial = temp_path("tvos-right.ipa.partial");
+        let right_dest = temp_path("tvos-right.ipa");
+        write_platform_ipa(&right_partial, "AppleTVOS");
+
+        finalize_downloaded_package(
+            &right_partial,
+            &right_dest,
+            &item_with_sinfs(vec![sinf(b"tv-sinf-bytes")]),
+            "tv@example.com",
+            Platform::AppleTV,
+            PackageFormat::Ipa,
+        )
+        .unwrap();
+
+        let meta = crate::ipa::info::inspect_ipa(&right_dest).unwrap();
+        assert!(meta.has_sinf);
+        assert_eq!(meta.platform, Some(Platform::AppleTV));
+        std::fs::remove_file(&right_dest).ok();
+    }
+
+    #[test]
+    fn finalize_keeps_partial_on_io_error_and_drops_it_on_corrupt_archive() {
+        let item = item_with_sinfs(vec![sinf(b"sinf-bytes")]);
+        let finalize = |partial: &Path, dest: &Path| {
+            finalize_downloaded_package(
+                partial,
+                dest,
+                &item,
+                "user@example.com",
+                Platform::IPhone,
+                PackageFormat::Ipa,
+            )
+        };
+
+        // 1. A write failure (here a read-only file) keeps the `.partial` for a retry.
+        let partial = temp_path("finalize-io.ipa.partial");
+        let dest = temp_path("finalize-io.ipa");
+        write_base_ipa(&partial, None);
+        let original_bytes = std::fs::read(&partial).unwrap();
+        let writable = std::fs::metadata(&partial).unwrap().permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&partial, read_only).unwrap();
+
+        // Privileged runs ignore the read-only bit; there is no write failure to observe then.
+        if std::fs::OpenOptions::new()
+            .write(true)
+            .open(&partial)
+            .is_err()
+        {
+            let err = finalize(&partial, &dest).unwrap_err();
+            assert!(matches!(err, IpaError::Io(_)), "{err}");
+            assert_eq!(std::fs::read(&partial).unwrap(), original_bytes);
+            assert!(!dest.exists());
+        }
+
+        // Once the cause is fixed, the kept `.partial` finalizes without a re-download.
+        std::fs::set_permissions(&partial, writable).unwrap();
+        finalize(&partial, &dest).unwrap();
+        assert!(!partial.exists());
+        assert!(crate::ipa::info::inspect_ipa(&dest).unwrap().has_sinf);
+        std::fs::remove_file(&dest).ok();
+
+        // 2. A corrupt archive (manifest/sinf mismatch) cannot succeed on retry: it is deleted.
+        let corrupt = temp_path("finalize-corrupt.ipa.partial");
+        write_base_ipa(
+            &corrupt,
+            Some(&["SC_Info/DemoExec.sinf", "SC_Info/Extra.sinf"]),
+        );
+        let err = finalize(&corrupt, &dest).unwrap_err();
+        assert!(!matches!(err, IpaError::Io(_)), "{err}");
+        assert!(!corrupt.exists());
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn prepare_staged_package_patches_in_place_without_renaming() {
+        let partial = temp_path("staged-only.ipa.partial");
+        let existing_dest = temp_path("staged-only.ipa");
+        std::fs::write(&existing_dest, b"original-finished-package").unwrap();
+        write_base_ipa(&partial, None);
+
+        prepare_staged_package(
+            &partial,
+            &item_with_sinfs(vec![sinf(b"staged-sinf")]),
+            "user@example.com",
+            Platform::IPhone,
+            PackageFormat::Ipa,
+        )
+        .unwrap();
+
+        assert!(partial.exists());
+        assert!(crate::ipa::info::inspect_ipa(&partial).unwrap().has_sinf);
+        assert_eq!(
+            std::fs::read(&existing_dest).unwrap(),
+            b"original-finished-package"
+        );
+
+        std::fs::remove_file(&partial).ok();
+        std::fs::remove_file(&existing_dest).ok();
     }
 }

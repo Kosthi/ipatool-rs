@@ -4,6 +4,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::error::IpaError;
+use crate::model::Platform;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct IpaMetadata {
@@ -15,6 +16,8 @@ pub struct IpaMetadata {
     pub apple_id: Option<String>,
     pub external_version_id: Option<u64>,
     pub has_sinf: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform: Option<Platform>,
 }
 
 pub fn inspect_ipa(path: &Path) -> Result<IpaMetadata, IpaError> {
@@ -111,6 +114,8 @@ pub fn inspect_ipa(path: &Path) -> Result<IpaMetadata, IpaError> {
         .and_then(|d| d.get("softwareVersionExternalIdentifier"))
         .and_then(|v| v.as_unsigned_integer());
 
+    let platform = Platform::detect_from_info_plist(&info_dict);
+
     Ok(IpaMetadata {
         display_name,
         bundle_id,
@@ -120,6 +125,7 @@ pub fn inspect_ipa(path: &Path) -> Result<IpaMetadata, IpaError> {
         apple_id,
         external_version_id,
         has_sinf,
+        platform,
     })
 }
 

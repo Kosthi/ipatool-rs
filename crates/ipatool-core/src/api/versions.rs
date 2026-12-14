@@ -5,7 +5,7 @@ use time::format_description::well_known::Rfc3339;
 
 use crate::client::AppleClient;
 use crate::error::{ClientError, StoreError};
-use crate::model::Account;
+use crate::model::{Account, PackageFormat, Platform};
 
 #[derive(Debug, Serialize)]
 pub struct ListVersionsOutput {
@@ -34,14 +34,41 @@ pub async fn list_versions(
     app_id: i64,
     account: &Account,
 ) -> Result<ListVersionsOutput, ClientError> {
-    let dict =
-        crate::api::download::fetch_download_product_dict(client, app_id, account, None).await?;
-    list_versions_from_response_dict(app_id, &dict)
+    list_versions_for_platform(client, app_id, account, Platform::IPhone).await
 }
 
+pub async fn list_versions_for_platform(
+    client: &AppleClient,
+    app_id: i64,
+    account: &Account,
+    platform: Platform,
+) -> Result<ListVersionsOutput, ClientError> {
+    let (dict, pinned_version) =
+        crate::api::download::fetch_download_product_dict_for_version_list(
+            client, app_id, account, platform,
+        )
+        .await?;
+    list_versions_from_response_dict_for_platform(
+        app_id,
+        &dict,
+        platform,
+        pinned_version.as_deref(),
+    )
+}
+
+#[cfg(test)]
 fn list_versions_from_response_dict(
     app_id: i64,
     dict: &HashMap<String, plist::Value>,
+) -> Result<ListVersionsOutput, ClientError> {
+    list_versions_from_response_dict_for_platform(app_id, dict, Platform::IPhone, None)
+}
+
+fn list_versions_from_response_dict_for_platform(
+    app_id: i64,
+    dict: &HashMap<String, plist::Value>,
+    platform: Platform,
+    pinned_version: Option<&str>,
 ) -> Result<ListVersionsOutput, ClientError> {
     match StoreError::from_plist_dict(dict) {
         Some(StoreError::LicenseAlreadyExists) if dict.contains_key("songList") => {}
@@ -73,6 +100,17 @@ fn list_versions_from_response_dict(
     let first = song_list
         .first()
         .ok_or_else(|| ClientError::UnexpectedResponse("empty songList".into()))?;
+
+    if platform == Platform::MacOS && pinned_version.is_none() {
+        let item = crate::api::download::download_item_from_response_dict(dict)?;
+        if item.resolved_package_format(Platform::MacOS).is_err() {
+            return Err(ClientError::UnexpectedResponse(
+                "App Store returned an iPhone/iPad package for the requested macOS platform; \
+                 use --platform iphone or --platform ipad to list iOS versions"
+                    .into(),
+            ));
+        }
+    }
 
     let item = first
         .as_dictionary()
@@ -153,9 +191,35 @@ pub async fn get_version_metadata(
     account: &Account,
     external_version_id: &str,
 ) -> Result<VersionMetadata, ClientError> {
-    let item =
-        crate::api::download::get_download_info(client, app_id, account, Some(external_version_id))
-            .await?;
+    get_version_metadata_for_platform(
+        client,
+        app_id,
+        account,
+        external_version_id,
+        Platform::IPhone,
+    )
+    .await
+}
+
+pub async fn get_version_metadata_for_platform(
+    client: &AppleClient,
+    app_id: i64,
+    account: &Account,
+    external_version_id: &str,
+    platform: Platform,
+) -> Result<VersionMetadata, ClientError> {
+    let item = crate::api::download::get_download_info_for_platform(
+        client,
+        app_id,
+        account,
+        Some(external_version_id),
+        platform,
+    )
+    .await?;
+
+    if item.resolved_package_format(platform)? == PackageFormat::Pkg {
+        return version_metadata_from_download_metadata(item.metadata);
+    }
 
     let info = crate::ipa::partial_zip::read_remote_info_plist(client.http(), &item.url)
         .await
@@ -164,6 +228,30 @@ pub async fn get_version_metadata(
         })?;
 
     version_metadata_from_info_plist(&info.plist, info.modified, item.metadata)
+}
+
+fn version_metadata_from_download_metadata(
+    extra: HashMap<String, plist::Value>,
+) -> Result<VersionMetadata, ClientError> {
+    let bundle_short_version = extra
+        .get("bundleShortVersionString")
+        .and_then(metadata_value_to_string);
+    let bundle_version = extra
+        .get("bundleVersion")
+        .and_then(metadata_value_to_string);
+    let release_date = match extra
+        .get("releaseDate")
+        .or_else(|| extra.get("ReleaseDate"))
+    {
+        Some(v) => Some(parse_release_date_value(v)?),
+        None => None,
+    };
+    Ok(VersionMetadata {
+        bundle_short_version,
+        bundle_version,
+        release_date,
+        extra,
+    })
 }
 
 fn version_metadata_from_info_plist(
@@ -536,5 +624,109 @@ mod tests {
         assert!(
             matches!(err, ClientError::UnexpectedResponse(msg) if msg == "invalid version identifier")
         );
+    }
+
+    #[test]
+    fn unpinned_macos_version_list_allows_standalone_pkg_and_map_format_but_rejects_ios_slice() {
+        // 1. Delisted standalone Mac `.pkg` succeeds unpinned.
+        let mut mac_meta = plist::Dictionary::new();
+        mac_meta.insert(
+            "software-platform".into(),
+            plist::Value::String("macos".into()),
+        );
+        mac_meta.insert(
+            "softwareVersionExternalIdentifiers".into(),
+            plist::Value::Array(vec![
+                plist::Value::Integer(810000001.into()),
+                plist::Value::Integer(820000002.into()),
+            ]),
+        );
+        mac_meta.insert(
+            "softwareVersionExternalIdentifier".into(),
+            plist::Value::Integer(820000002.into()),
+        );
+        let mut mac_item = plist::Dictionary::new();
+        mac_item.insert(
+            "URL".into(),
+            plist::Value::String(
+                "https://osxapps.itunes.apple.com/apple-assets/DelistedMacApp.pkg".into(),
+            ),
+        );
+        mac_item.insert("metadata".into(), plist::Value::Dictionary(mac_meta));
+        let mac_dict =
+            response_with_song_list(plist::Value::Array(vec![plist::Value::Dictionary(
+                mac_item,
+            )]));
+
+        let mac_out = list_versions_from_response_dict_for_platform(
+            497799835,
+            &mac_dict,
+            Platform::MacOS,
+            None,
+        )
+        .expect("standalone delisted Mac .pkg must be allowed");
+        assert_eq!(mac_out.versions.len(), 2);
+        assert_eq!(
+            mac_out.latest_external_version_id.as_deref(),
+            Some("820000002")
+        );
+
+        // 2. Delisted universal app returning an iOS `.ipa` slice unpinned must be rejected on macOS.
+        let mut ios_sinf = plist::Dictionary::new();
+        ios_sinf.insert("id".into(), plist::Value::Integer(1.into()));
+        ios_sinf.insert("sinf".into(), plist::Value::Data(vec![1, 2, 3]));
+        let mut ios_meta = plist::Dictionary::new();
+        ios_meta.insert(
+            "software-platform".into(),
+            plist::Value::String("ios".into()),
+        );
+        ios_meta.insert(
+            "softwareVersionExternalIdentifiers".into(),
+            plist::Value::Array(vec![plist::Value::Integer(111111111.into())]),
+        );
+        let mut ios_item = plist::Dictionary::new();
+        ios_item.insert(
+            "URL".into(),
+            plist::Value::String("https://iosapps.itunes.apple.com/UniversalApp.ipa".into()),
+        );
+        ios_item.insert(
+            "sinfs".into(),
+            plist::Value::Array(vec![plist::Value::Dictionary(ios_sinf)]),
+        );
+        ios_item.insert("metadata".into(), plist::Value::Dictionary(ios_meta));
+        let ios_dict =
+            response_with_song_list(plist::Value::Array(vec![plist::Value::Dictionary(
+                ios_item,
+            )]));
+
+        let err = list_versions_from_response_dict_for_platform(
+            497799835,
+            &ios_dict,
+            Platform::MacOS,
+            None,
+        )
+        .expect_err("iOS slice must not be reported as macOS versions");
+        assert!(err.to_string().contains("--platform iphone"), "{err}");
+        assert!(
+            !err.to_string().contains("--version-id"),
+            "version list error must not suggest --version-id: {err}"
+        );
+
+        // 3. Legacy `songList` dictionary map format remains compatible even when unpinned on macOS.
+        let mut song_map = plist::Dictionary::new();
+        song_map.insert(
+            "810000001".into(),
+            plist::Value::Dictionary(plist::Dictionary::new()),
+        );
+        let map_dict = response_with_song_list(plist::Value::Dictionary(song_map));
+        let map_out = list_versions_from_response_dict_for_platform(
+            497799835,
+            &map_dict,
+            Platform::MacOS,
+            None,
+        )
+        .expect("legacy songList dictionary format must remain compatible");
+        assert_eq!(map_out.versions.len(), 1);
+        assert_eq!(map_out.versions[0].external_version_id, "810000001");
     }
 }

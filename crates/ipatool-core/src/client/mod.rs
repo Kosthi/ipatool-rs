@@ -57,6 +57,8 @@ impl AppleClient {
 
         let http = reqwest::Client::builder()
             .user_agent(USER_AGENT)
+            .connect_timeout(std::time::Duration::from_secs(20))
+            .tcp_keepalive(std::time::Duration::from_secs(15))
             .cookie_provider(cookie_store.clone())
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 let from_auth = attempt.previous().last().is_some_and(is_auth_endpoint);

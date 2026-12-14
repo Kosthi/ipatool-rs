@@ -1,0 +1,186 @@
+/* Common */
+"common.notice" = "Notice";
+"common.ok" = "OK";
+"common.cancel" = "Cancel";
+"common.close" = "Close";
+"common.retry" = "Retry";
+"common.resume" = "Resume";
+"common.remove" = "Remove";
+"common.refresh" = "Refresh";
+"common.delete" = "Delete";
+"common.free" = "Free";
+
+/* Platforms */
+"platform.iphone" = "iPhone";
+"platform.ipad" = "iPad";
+"platform.appletv" = "tvOS";
+"platform.macos" = "macOS";
+"platform.visionos" = "visionOS";
+"platform.badge.macos_pkg" = "macOS · PKG";
+"platform.os_prefix.iphone" = "iOS";
+"platform.os_prefix.ipad" = "iPadOS";
+"platform.os_prefix.appletv" = "tvOS";
+"platform.os_prefix.macos" = "macOS";
+"platform.os_prefix.visionos" = "visionOS";
+
+/* Root Tabs */
+"tab.search" = "Search";
+"tab.downloads" = "Downloads";
+"tab.account" = "Account";
+
+/* Errors & Core Status */
+"error.core_unavailable" = "Core engine is unavailable.";
+"error.core_not_ready" = "Core engine is not ready.";
+"error.auth_code_required" = "A 6-digit two-factor authentication (2FA) verification code is required.";
+"error.invalid_credentials" = "Incorrect Apple ID credentials or verification code: %@";
+"error.not_authenticated" = "Please sign in to your Apple ID in the Account tab first.";
+"error.license_required" = "App license not owned yet: %@";
+"error.cancelled" = "Operation cancelled.";
+"error.network" = "Network request failed: %@";
+"error.store" = "App Store returned an error: %@";
+"error.io" = "Local file I/O error: %@";
+
+/* Account Tab */
+"account.nav_title" = "Apple ID Account";
+"account.signed_in.section" = "Signed-In Account";
+"account.signed_in.storefront_region" = "Store Region";
+"account.signed_in.storefront_id" = "StoreFront ID";
+"account.signed_in.dsid" = "DSID";
+"account.signed_in.sign_out" = "Sign Out & Clear Keychain Credentials";
+
+"account.signin.section" = "Sign In to App Store";
+"account.signin.email_placeholder" = "Apple ID Email";
+"account.signin.password_placeholder" = "Password";
+"account.signin.button" = "Sign In with Apple ID";
+"account.signin.loading" = "Establishing SAP/ADI signature via Unicorn-TCI…";
+"account.signin.loading_first_time" = "First sign-in: downloading ~35 MB of Apple signing assets…";
+"account.signin.first_time_notice" = "First sign-in downloads ~35 MB of Apple signing assets and caches them locally. This may take a moment on slow networks — please wait.";
+"account.signin.footer" = "Credentials are stored in the iOS Keychain via Security.framework (AfterFirstUnlockThisDeviceOnly). If this build cannot use the Keychain, they are kept in a private file inside this app's sandbox instead, protected by iOS Data Protection. They are only used to connect directly to Apple's official authentication and App Store endpoints. First sign-in automatically downloads and caches ~35 MB of Apple signing assets.";
+
+"account.environment.section" = "Storage & Local Environment";
+"account.environment.device_guid" = "Persistent Device GUID";
+"account.environment.ota_ca_fingerprint" = "Local OTA CA Fingerprint";
+"account.environment.trollstore_status" = "TrollStore Direct Install";
+"account.environment.trollstore_ready" = "Available (apple-magnifier://)";
+"account.environment.trollstore_not_detected" = "Not Detected";
+"account.environment.purgeable_cache" = "Purgeable Signing & Temp Cache";
+"account.environment.clear_cache_button" = "Clear Cache (Keep Account & IPAs)";
+"account.environment.clear_cache_busy_hint" = "Wait for running downloads to finish before clearing cache (clearing also removes paused partial downloads).";
+"account.cache.cleared_message" = "Cache cleared, freed %@.";
+
+"account.about.section" = "About ipatool iOS";
+"account.about.version" = "Version";
+"account.about.engine" = "Execution Engine";
+
+"account.2fa.nav_title" = "Two-Factor Auth (2FA)";
+"account.2fa.section" = "Apple ID Two-Factor Authentication";
+"account.2fa.prompt" = "Enter the 6-digit two-factor authentication (2FA) code sent to your trusted Apple device or phone number to finish signing in to %@.";
+"account.2fa.code_placeholder" = "6-Digit Verification Code";
+"account.2fa.submit_button" = "Verify & Sign In";
+
+/* Search Tab & Storefront Picker */
+"search.nav_title" = "App Store Search";
+"search.prompt" = "App name or Bundle ID (com.example.app)";
+"search.loading_platform" = "Searching %@ (%@) App Store…";
+"search.platform_selector_accessibility" = "Target Platform";
+"search.failed_title" = "Search Failed";
+"search.empty.no_results_title" = "No Matching Apps Found";
+"search.empty.no_results_subtitle" = "Try switching the platform or storefront region in the top-right corner (current: %@) or enter an exact Bundle ID.";
+"search.empty.initial_title" = "Search Official App Store Apps";
+"search.empty.initial_subtitle" = "iPhone · iPad · tvOS · macOS (.pkg) · visionOS — Zero-JIT (Unicorn-TCI), Historical Downgrades & Resumable Downloads.";
+"search.row.download_accessibility" = "Download %@";
+
+"storefront.nav_title" = "Select Storefront";
+"storefront.popular_section" = "Popular Regions";
+"storefront.all_section" = "All App Store Regions (%@)";
+"storefront.search_prompt" = "Filter by country/region or code (e.g. US, CN, JP)";
+
+/* App Detail View */
+"detail.release_notes" = "What's New";
+"detail.description" = "Description";
+"detail.expand_description" = "Read More";
+"detail.copied_bundle_id" = "Copied Bundle ID: %@";
+"detail.stat.version" = "Version";
+"detail.stat.size" = "Size";
+"detail.stat.min_os" = "Min OS";
+"detail.stat.price" = "Price";
+"detail.action.download_latest" = "Download Latest IPA";
+"detail.action.download_latest_version" = "Download Latest IPA (v%@)";
+"detail.action.download_latest_pkg" = "Download Latest PKG";
+"detail.action.download_latest_pkg_version" = "Download Latest PKG (v%@)";
+"detail.action.claim_free_license" = "Claim Free App License Only";
+"detail.export_only_notice" = "%@ packages are saved locally for AirDrop or Files export to your %@ device.";
+"detail.versions.title" = "Version History & Downgrade";
+"detail.versions.load_button" = "Fetch Versions";
+"detail.versions.empty" = "No historical version list returned for this app.";
+"detail.versions.count_hint" = "%@ archived versions found (tap \"Resolve\" to inspect exact version & release date):";
+"detail.versions.login_hint" = "Requires a signed-in Apple ID. Tap \"Fetch Versions\" to retrieve all archived App Store version IDs and download any older build.";
+"detail.versions.build_id" = "Build ID %@";
+"detail.versions.latest_badge" = "LATEST";
+"detail.versions.resolve_button" = "Resolve";
+"detail.versions.download_button" = "Download";
+"detail.versions.resolve_failed" = "Failed to resolve version %@: %@";
+"detail.auth_required_for_license" = "Please sign in to your Apple ID first.";
+"detail.license_claimed_message" = "Successfully claimed free App Store license for \"%@\".";
+"detail.auth_required_for_versions" = "Please sign in to your Apple ID before fetching version history.";
+
+/* Downloads & OTA Install */
+"download.auth_required_message" = "Please sign in to your Apple ID before downloading packages.";
+"download.version_latest_fallback" = "Latest";
+"download.stage.initializing" = "Preparing download request…";
+"download.stage.preparing" = "Requesting signed download URL from App Store…";
+"download.stage.purchasing_license" = "Claiming free App Store license…";
+"download.stage.downloading" = "Streaming package download…";
+"download.stage.retrying" = "Network interrupted — auto-resuming (%@/%@)…";
+"download.stage.paused" = "Paused — partial data saved";
+"download.stage.paused_failed" = "Download interrupted — partial data saved";
+"download.stage.patching" = "Finalizing package in place…";
+"download.stage.completed" = "Completed";
+
+"downloads.nav_title" = "Downloads & Install";
+"downloads.ota.section" = "Local Loopback OTA Session (127.0.0.1)";
+"downloads.active.section" = "Downloads Queue (%@)";
+"downloads.active.cancel_accessibility" = "Cancel Download";
+"downloads.active.pause_accessibility" = "Pause Download";
+"downloads.completed.section_packages" = "Ready Packages (%@)";
+"downloads.completed.empty_row" = "No downloaded packages yet";
+"downloads.empty.title" = "No Downloads Yet";
+"downloads.empty.subtitle" = "iPhone & iPad IPAs can be installed directly via 127.0.0.1 loopback OTA, while tvOS, macOS (.pkg), and visionOS packages can be exported or AirDropped.";
+"downloads.row.install_ota" = "Install";
+"downloads.row.install_disabled" = "Install Unavailable";
+"downloads.row.export" = "Export";
+"downloads.row.export_share" = "Export / Share";
+"downloads.row.non_ios_hint_pkg" = "macOS .pkg installer — AirDrop or export to install on a Mac.";
+"downloads.row.non_ios_hint_ipa" = "%@ .ipa package — AirDrop or export to install on %@.";
+
+"downloads.ota.default_title" = "Local OTA Server";
+"downloads.ota.starting_server" = "Starting 127.0.0.1 local HTTPS OTA server…";
+"downloads.ota.awaiting_ca_trust" = "First-time install requires trusting the local self-signed OTA Root CA.";
+"downloads.ota.open_ca_guide_button" = "Open CA Certificate Setup Guide";
+"downloads.ota.prompting_install" = "System install prompt triggered (background keep-alive active). Tap \"Install\" in the iOS dialog.";
+"downloads.ota.retrigger_button" = "Re-open Install Prompt";
+"downloads.ota.transferring" = "iOS installd is pulling IPA…";
+"downloads.ota.completed" = "Loopback IPA transfer complete! iOS is finishing installation on your Home Screen; server will shut down automatically.";
+"downloads.ota.failed" = "Install failed: %@";
+
+"ota.error.core_uninitialized" = "Core service is not initialized.";
+"ota.error.trollstore_url_failed" = "Failed to construct TrollStore install URL.";
+"ota.error.trollstore_open_failed" = "Could not open TrollStore. Make sure it is installed, then try again.";
+"ota.error.invalid_itms_url" = "Invalid itms-services install URL.";
+"ota.error.unsupported_platform" = "Local iPhone installation only supports iPhone and iPad .ipa packages. Use Export / Share for macOS, tvOS, or visionOS packages.";
+
+/* CA Trust Guide Sheet */
+"ca_guide.nav_title" = "CA Certificate Setup";
+"ca_guide.later_button" = "Later";
+"ca_guide.header_title" = "One-Time Local OTA Certificate Setup";
+"ca_guide.header_subtitle" = "iOS requires a trusted HTTPS connection for itms-services:// local loopback installation. ipatool has generated a dedicated self-signed Root CA locally on your device (its private key never leaves your app sandbox). Complete these three steps once for permanent PC-free installation:";
+"ca_guide.fingerprint_label" = "Local Root CA SHA-256 Fingerprint (for verification)";
+"ca_guide.step1.title" = "Download Local CA Profile";
+"ca_guide.step1.detail" = "Tap the button below to open http://localhost/ca.cer in Safari, then tap \"Allow\" when iOS asks to download the configuration profile.";
+"ca_guide.step1.button" = "Download Local CA Certificate in Safari";
+"ca_guide.step2.title" = "Install Profile in Settings";
+"ca_guide.step2.detail" = "Open the iOS Settings app → tap \"Profile Downloaded\" near the top (or General → VPN & Device Management) → select \"ipatool Local OTA Root CA\" and tap \"Install\".";
+"ca_guide.step3.title" = "Enable Full Root Trust";
+"ca_guide.step3.detail" = "Go to Settings → General → About → Certificate Trust Settings (at the very bottom), enable full trust for \"ipatool Local OTA Root CA\", then return to ipatool to start installation automatically!";
+"ca_guide.verify_button" = "I've Trusted the CA — Verify & Install";
+"ca_guide.auto_verify_hint" = "Tip: Returning to ipatool from Settings automatically probes the local HTTPS endpoint and launches installation once trusted.";

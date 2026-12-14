@@ -43,6 +43,16 @@ pub async fn install(
     if !ipa.is_file() {
         anyhow::bail!("IPA file not found: {}", ipa.display());
     }
+    if ipa
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("pkg"))
+    {
+        anyhow::bail!(
+            "macOS .pkg installer packages cannot be installed via iOS wireless OTA (itms-services://): {}",
+            ipa.display()
+        );
+    }
 
     let ca_dir = crate::data_dir().join("ota");
     let mut cfg = OtaServerConfig::new(ipa.clone(), ca_dir);

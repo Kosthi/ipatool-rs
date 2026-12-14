@@ -1,19 +1,32 @@
 use std::collections::HashMap;
+use std::time::Duration;
 
 use crate::client::AppleClient;
 use crate::error::{ClientError, StoreError};
-use crate::model::Account;
+use crate::model::{Account, Platform};
 
 const MAX_PURCHASE_ATTEMPTS: u32 = 3;
+const COMMERCE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub async fn purchase(
     client: &AppleClient,
     app_id: i64,
     account: &Account,
 ) -> Result<(), ClientError> {
+    purchase_with_platform(client, app_id, account, Platform::IPhone).await
+}
+
+pub async fn purchase_with_platform(
+    client: &AppleClient,
+    app_id: i64,
+    account: &Account,
+    platform: Platform,
+) -> Result<(), ClientError> {
     for attempt in 0..MAX_PURCHASE_ATTEMPTS {
         let result = match try_purchase(client, app_id, account, "STDQ").await {
-            Err(ClientError::Store(StoreError::TemporarilyUnavailable)) => {
+            Err(ClientError::Store(StoreError::TemporarilyUnavailable))
+                if allows_arcade_pricing_fallback(platform) =>
+            {
                 tracing::info!("STDQ unavailable, trying GAME pricing");
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 try_purchase(client, app_id, account, "GAME").await
@@ -39,14 +52,18 @@ pub async fn purchase(
     Err(ClientError::Store(StoreError::TemporarilyUnavailable))
 }
 
-async fn try_purchase(
-    client: &AppleClient,
-    app_id: i64,
-    account: &Account,
-    pricing_parameters: &str,
-) -> Result<(), ClientError> {
-    let url = buy_url(account);
+pub(crate) const fn allows_arcade_pricing_fallback(platform: Platform) -> bool {
+    match platform {
+        Platform::IPhone | Platform::IPad | Platform::AppleTV | Platform::VisionOS => true,
+        Platform::MacOS => false,
+    }
+}
 
+pub(crate) fn build_purchase_body(
+    app_id: i64,
+    guid: &str,
+    pricing_parameters: &str,
+) -> plist::Dictionary {
     let mut body = plist::Dictionary::new();
     body.insert("appExtVrsId".into(), plist::Value::String("0".into()));
     body.insert(
@@ -65,10 +82,7 @@ async fn try_purchase(
         "hasBeenAuthedForBuy".into(),
         plist::Value::String("true".into()),
     );
-    body.insert(
-        "guid".into(),
-        plist::Value::String(client.guid().to_string()),
-    );
+    body.insert("guid".into(), plist::Value::String(guid.to_string()));
     body.insert("needDiv".into(), plist::Value::String("0".into()));
     body.insert(
         "origPage".into(),
@@ -88,6 +102,17 @@ async fn try_purchase(
         "salableAdamId".into(),
         plist::Value::String(app_id.to_string()),
     );
+    body
+}
+
+async fn try_purchase(
+    client: &AppleClient,
+    app_id: i64,
+    account: &Account,
+    pricing_parameters: &str,
+) -> Result<(), ClientError> {
+    let url = buy_url(account);
+    let body = build_purchase_body(app_id, client.guid(), pricing_parameters);
 
     let mut body_bytes = Vec::new();
     plist::to_writer_xml(&mut body_bytes, &body)
@@ -120,7 +145,11 @@ async fn try_purchase(
         )
         .await?;
 
-        let resp = request.body(body_bytes.clone()).send().await?;
+        let resp = request
+            .timeout(COMMERCE_REQUEST_TIMEOUT)
+            .body(body_bytes.clone())
+            .send()
+            .await?;
 
         let challenge_header = resp
             .headers()
@@ -219,4 +248,33 @@ fn buy_url(account: &Account) -> String {
         None => "buy.itunes.apple.com".to_string(),
     };
     format!("https://{host}/WebObjects/MZFinance.woa/wa/buyProduct")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_valid_purchase_body_and_platform_pricing_rules() {
+        let body = build_purchase_body(544007664, "AABBCCDDEEFF", "STDQ");
+        assert_eq!(
+            body.get("salableAdamId").and_then(plist::Value::as_string),
+            Some("544007664")
+        );
+        assert_eq!(
+            body.get("pricingParameters")
+                .and_then(plist::Value::as_string),
+            Some("STDQ")
+        );
+        assert_eq!(
+            body.get("productType").and_then(plist::Value::as_string),
+            Some("C")
+        );
+
+        assert!(allows_arcade_pricing_fallback(Platform::IPhone));
+        assert!(allows_arcade_pricing_fallback(Platform::IPad));
+        assert!(allows_arcade_pricing_fallback(Platform::AppleTV));
+        assert!(allows_arcade_pricing_fallback(Platform::VisionOS));
+        assert!(!allows_arcade_pricing_fallback(Platform::MacOS));
+    }
 }

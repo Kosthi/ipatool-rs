@@ -448,6 +448,7 @@ mod tests {
             apple_id: Some("user@example.com".into()),
             external_version_id: None,
             has_sinf: true,
+            platform: None,
         };
 
         let en_html = render_landing_html(&LandingPageParams {

@@ -19,7 +19,7 @@ use output::OutputFormat;
 #[command(
     name = "ipatool",
     version,
-    about = "Download iOS IPA files from the App Store"
+    about = "Download Apple App Store packages (.ipa / .pkg) across iPhone, iPad, tvOS, macOS, and visionOS"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -44,7 +44,7 @@ enum Commands {
         term: String,
         #[arg(short, long, default_value = "5")]
         limit: u32,
-        #[arg(long, default_value = "iphone")]
+        #[arg(short = 'p', long, default_value = "iphone")]
         platform: Platform,
         #[arg(long, default_value = "US")]
         country: String,
@@ -52,6 +52,8 @@ enum Commands {
     Purchase {
         #[arg(short = 'b', long)]
         bundle_identifier: String,
+        #[arg(short = 'p', long, default_value = "iphone")]
+        platform: Platform,
     },
     Download {
         #[arg(short = 'b', long)]
@@ -64,7 +66,7 @@ enum Commands {
         output: Option<PathBuf>,
         #[arg(long)]
         purchase: bool,
-        #[arg(long, default_value = "iphone")]
+        #[arg(short = 'p', long, default_value = "iphone")]
         platform: Platform,
     },
     Version {
@@ -108,6 +110,8 @@ enum VersionAction {
         app_id: Option<i64>,
         #[arg(short = 'b', long)]
         bundle_identifier: Option<String>,
+        #[arg(short = 'p', long, default_value = "iphone")]
+        platform: Platform,
     },
     Meta {
         #[arg(short = 'i', long)]
@@ -116,6 +120,8 @@ enum VersionAction {
         bundle_identifier: Option<String>,
         #[arg(long)]
         version_id: String,
+        #[arg(short = 'p', long, default_value = "iphone")]
+        platform: Platform,
     },
 }
 
@@ -187,10 +193,20 @@ async fn main() -> Result<()> {
         } => {
             commands::search::search(&client, &term, limit, platform, &country, cli.format).await?
         }
-        Commands::Purchase { bundle_identifier } => {
+        Commands::Purchase {
+            bundle_identifier,
+            platform,
+        } => {
             let account = load_account()?;
             client.set_account(account.clone());
-            commands::purchase::purchase(&client, &bundle_identifier, &account, cli.format).await?
+            commands::purchase::purchase(
+                &client,
+                &bundle_identifier,
+                platform,
+                &account,
+                cli.format,
+            )
+            .await?
         }
         Commands::Download {
             bundle_identifier,
@@ -221,11 +237,13 @@ async fn main() -> Result<()> {
                 VersionAction::List {
                     app_id,
                     bundle_identifier,
+                    platform,
                 } => {
                     commands::version::list(
                         &client,
                         app_id,
                         bundle_identifier.as_deref(),
+                        platform,
                         &account,
                         cli.format,
                     )
@@ -235,12 +253,14 @@ async fn main() -> Result<()> {
                     app_id,
                     bundle_identifier,
                     version_id,
+                    platform,
                 } => {
                     commands::version::meta(
                         &client,
                         app_id,
                         bundle_identifier.as_deref(),
                         &version_id,
+                        platform,
                         &account,
                         cli.format,
                     )
@@ -263,11 +283,61 @@ pub(crate) fn data_dir() -> PathBuf {
 /// Where the SAP runtime keeps its downloads. Separate from the data directory
 /// because it holds tens of megabytes that are reproducible from the network.
 pub(crate) fn cache_dir() -> PathBuf {
-    data_dir().join("cache")
+    ipatool_core::fs_util::cache_dir()
 }
 
 fn load_account() -> Result<ipatool_core::model::Account> {
     credential::load_account()
         .context("failed to load credentials")?
         .context("not logged in, run `ipatool auth login` first")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_all_platforms_and_aliases_across_subcommands() {
+        for (arg, expected) in [
+            ("iphone", Platform::IPhone),
+            ("ipad", Platform::IPad),
+            ("tvos", Platform::AppleTV),
+            ("appletv", Platform::AppleTV),
+            ("mac", Platform::MacOS),
+            ("macos", Platform::MacOS),
+            ("vision", Platform::VisionOS),
+            ("visionos", Platform::VisionOS),
+        ] {
+            let search = Cli::try_parse_from(["ipatool", "search", "Demo", "--platform", arg])
+                .expect("parse search");
+            match search.command {
+                Some(Commands::Search { platform, .. }) => assert_eq!(platform, expected),
+                _ => panic!("expected Search"),
+            }
+
+            let dl = Cli::try_parse_from(["ipatool", "download", "-b", "com.demo", "-p", arg])
+                .expect("parse download");
+            match dl.command {
+                Some(Commands::Download { platform, .. }) => assert_eq!(platform, expected),
+                _ => panic!("expected Download"),
+            }
+
+            let purchase =
+                Cli::try_parse_from(["ipatool", "purchase", "-b", "com.demo", "--platform", arg])
+                    .expect("parse purchase");
+            match purchase.command {
+                Some(Commands::Purchase { platform, .. }) => assert_eq!(platform, expected),
+                _ => panic!("expected Purchase"),
+            }
+
+            let vlist = Cli::try_parse_from(["ipatool", "version", "list", "-i", "42", "-p", arg])
+                .expect("parse version list");
+            match vlist.command {
+                Some(Commands::Version {
+                    action: VersionAction::List { platform, .. },
+                }) => assert_eq!(platform, expected),
+                _ => panic!("expected Version List"),
+            }
+        }
+    }
 }

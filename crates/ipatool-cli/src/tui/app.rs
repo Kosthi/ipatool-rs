@@ -57,10 +57,21 @@ pub enum DownloadStage {
     Queued,
     Purchasing,
     Downloading,
+    Retrying,
     Patching,
     Complete,
     Failed,
     Cancelled,
+}
+
+impl DownloadStage {
+    /// Whether a worker is (or is about to be) running for the download.
+    pub fn is_active(self) -> bool {
+        matches!(
+            self,
+            Self::Queued | Self::Purchasing | Self::Downloading | Self::Retrying | Self::Patching
+        )
+    }
 }
 
 impl std::fmt::Display for DownloadStage {
@@ -69,6 +80,7 @@ impl std::fmt::Display for DownloadStage {
             Self::Queued => write!(f, "Queued"),
             Self::Purchasing => write!(f, "Purchasing"),
             Self::Downloading => write!(f, "Downloading"),
+            Self::Retrying => write!(f, "Retrying"),
             Self::Patching => write!(f, "Patching"),
             Self::Complete => write!(f, "Complete"),
             Self::Failed => write!(f, "Failed"),
@@ -80,12 +92,18 @@ impl std::fmt::Display for DownloadStage {
 pub struct DownloadTask {
     pub id: usize,
     pub app_id: i64,
+    pub bundle_id: String,
     pub app_name: String,
+    pub platform: Platform,
     pub stage: DownloadStage,
     pub progress: u64,
     pub total: u64,
     pub output_path: Option<PathBuf>,
+    pub partial_path: Option<PathBuf>,
+    /// The build being downloaded, so a resume continues the same one.
+    pub external_version_id: Option<String>,
     pub auto_install: bool,
+    pub retry_status: Option<String>,
     pub error: Option<String>,
     pub cancel_token: CancellationToken,
 }
@@ -103,6 +121,8 @@ pub struct App_ {
     pub search_country: String,
     pub is_loading: bool,
     pub selected_detail: Option<App>,
+    pub search_seq: u64,
+    pub search_task: Option<tokio::task::JoinHandle<()>>,
 
     pub downloads: Vec<DownloadTask>,
     pub download_list_state: ListState,
@@ -156,6 +176,8 @@ impl App_ {
             search_country,
             is_loading: false,
             selected_detail: None,
+            search_seq: 0,
+            search_task: None,
 
             downloads: Vec::new(),
             download_list_state: ListState::default(),
@@ -187,21 +209,11 @@ impl App_ {
         self.selected_detail = self.selected_app().cloned();
     }
 
-    pub fn download_by_id(&self, id: usize) -> Option<&DownloadTask> {
-        self.downloads.iter().find(|d| d.id == id)
-    }
-
     pub fn download_by_id_mut(&mut self, id: usize) -> Option<&mut DownloadTask> {
         self.downloads.iter_mut().find(|d| d.id == id)
     }
 
-    pub fn clear_finished_downloads(&mut self) {
-        self.downloads.retain(|d| {
-            !matches!(
-                d.stage,
-                DownloadStage::Complete | DownloadStage::Failed | DownloadStage::Cancelled
-            )
-        });
+    pub fn fix_download_selection(&mut self) {
         if self.downloads.is_empty() {
             self.download_list_state.select(None);
         } else if let Some(sel) = self.download_list_state.selected()
@@ -210,5 +222,13 @@ impl App_ {
             self.download_list_state
                 .select(Some(self.downloads.len() - 1));
         }
+    }
+
+    /// Clears completed downloads while preserving failed/resumable downloads in the list
+    /// so users can resume them with `r` (or remove an individual entry with `x`).
+    pub fn clear_finished_downloads(&mut self) {
+        self.downloads
+            .retain(|d| d.stage != DownloadStage::Complete);
+        self.fix_download_selection();
     }
 }

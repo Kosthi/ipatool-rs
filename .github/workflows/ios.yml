@@ -1,0 +1,100 @@
+name: iOS Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/ipatool-core/**"
+      - "crates/ipatool-ffi/**"
+      - "patches/**"
+      - "scripts/**"
+      - "ios/**"
+      - ".github/workflows/ios.yml"
+  pull_request:
+    branches: [master]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/ipatool-core/**"
+      - "crates/ipatool-ffi/**"
+      - "patches/**"
+      - "scripts/**"
+      - "ios/**"
+      - ".github/workflows/ios.yml"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-ios:
+    name: Build Ad-Hoc Signed iOS IPA (arm64 / Unicorn-TCI)
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    env:
+      UNICORN_TCI_LIB_DIR: ${{ github.workspace }}/.cache/unicorn-tci-ios
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (aarch64-apple-ios)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Cache Unicorn-TCI iOS static archive
+        id: unicorn-cache
+        uses: actions/cache@v4
+        with:
+          path: .cache/unicorn-tci-ios
+          key: unicorn-tci-ios-v2-2.1.4-${{ hashFiles('patches/unicorn-2.1.4-tci.patch', 'scripts/build-unicorn-tci-ios.sh') }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ios-aarch64
+
+      - name: Install CMake and XcodeGen
+        run: |
+          brew list cmake >/dev/null 2>&1 || brew install cmake
+          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+
+      - name: Cache Unicorn-TCI macOS host static archive
+        uses: actions/cache@v4
+        with:
+          path: .cache/unicorn-tci-host
+          key: unicorn-tci-host-v1-2.1.4-${{ runner.arch }}-${{ hashFiles('patches/unicorn-2.1.4-tci.patch', 'scripts/build-unicorn-tci-ios.sh') }}
+
+      # The iOS app links the same patched TCI engine, which cannot run tests on an iOS device.
+      - name: Test ipatool-core against the host Unicorn-TCI engine
+        run: |
+          if [[ ! -s .cache/unicorn-tci-host/libunicorn.a ]]; then
+            ./scripts/build-unicorn-tci-ios.sh --host
+          fi
+          UNICORN_TCI_LIB_DIR="$GITHUB_WORKSPACE/.cache/unicorn-tci-host" \
+            cargo test -p ipatool-core --no-default-features --features unicorn-tci --locked
+
+      - name: Build Unicorn-TCI, ipatool-ffi, Swift bindings, and ad-hoc signed IPA
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+        run: ./scripts/build-ios-ipa.sh
+
+      - name: Check committed Swift bindings match the FFI crate
+        run: git diff --exit-code -- ios/Generated
+
+      - name: Verify packaged IPA structure
+        run: |
+          unzip -l build/ipatool-ios.ipa | grep "Payload/IpatoolIOS.app/IpatoolIOS"
+          unzip -l build/ipatool-ios.ipa | grep "Payload/IpatoolIOS.app/_CodeSignature/CodeResources"
+          unzip -l build/ipatool-ios.ipa | grep "Payload/IpatoolIOS.app/en.lproj/Localizable.strings"
+          unzip -l build/ipatool-ios.ipa | grep "Payload/IpatoolIOS.app/zh-Hans.lproj/Localizable.strings"
+          shasum -a 256 build/ipatool-ios.ipa
+
+      - name: Upload ad-hoc signed ipatool-ios.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipatool-ios.ipa
+          path: build/ipatool-ios.ipa
+          if-no-files-found: error

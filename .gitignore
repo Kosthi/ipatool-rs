@@ -25,8 +25,14 @@ target
 *.ipa.tmp
 *.ipa.partial
 
-# Local release packaging output
+# Local release packaging and build caches
+.cache/
 dist/
+build/
+
+# Generated iOS Xcode project artifacts
+ios/*.xcodeproj/
+ios/Sources/Info.plist
 
 # macOS
 .DS_Store

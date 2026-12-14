@@ -2,7 +2,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use tui_input::backend::crossterm::EventHandler;
 
 use super::action::Action;
-use super::app::{ActiveTab, App_, InputMode};
+use super::app::{ActiveTab, App_, DownloadStage, InputMode};
 
 pub fn handle_key(app: &mut App_, key: KeyEvent) {
     if key.kind == KeyEventKind::Release {
@@ -104,6 +104,9 @@ fn handle_search_normal(app: &mut App_, key: KeyEvent) {
         KeyCode::Char('/') | KeyCode::Char('s') => {
             app.input_mode = InputMode::SearchInput;
         }
+        KeyCode::Char('p') => {
+            app.action_tx.send(Action::CycleSearchPlatform).ok();
+        }
         KeyCode::Down | KeyCode::Char('j') => {
             if !app.search_results.is_empty() {
                 let i = app.search_table_state.selected().map_or(0, |i| {
@@ -137,6 +140,7 @@ fn handle_search_normal(app: &mut App_, key: KeyEvent) {
                         bundle_id: selected.bundle_id.clone(),
                         app_name: selected.name.clone(),
                         app_id: selected.id,
+                        platform: app.search_platform,
                         auto_install: false,
                     })
                     .ok();
@@ -147,10 +151,14 @@ fn handle_search_normal(app: &mut App_, key: KeyEvent) {
                 app.action_tx.send(Action::InstallSelectedFromSearch).ok();
             }
         }
-        KeyCode::Char('p') => {
+        KeyCode::Char('b') | KeyCode::Char('P') => {
             if let Some(selected) = app.selected_app() {
                 app.action_tx
-                    .send(Action::Purchase(selected.id, selected.name.clone()))
+                    .send(Action::Purchase {
+                        app_id: selected.id,
+                        app_name: selected.name.clone(),
+                        platform: app.search_platform,
+                    })
                     .ok();
             }
         }
@@ -181,6 +189,14 @@ fn handle_downloads_normal(app: &mut App_, key: KeyEvent) {
                 }
             });
             app.download_list_state.select(Some(i));
+        }
+        KeyCode::Char('r') => {
+            if let Some(idx) = app.download_list_state.selected()
+                && let Some(dl) = app.downloads.get(idx)
+                && matches!(dl.stage, DownloadStage::Failed | DownloadStage::Cancelled)
+            {
+                app.action_tx.send(Action::ResumeDownload(dl.id)).ok();
+            }
         }
         KeyCode::Char('i') => {
             if app.download_list_state.selected().is_some() {
@@ -308,13 +324,14 @@ mod tests {
     use ratatui::widgets::{ListState, TableState};
     use tokio::sync::mpsc::{self, UnboundedReceiver};
     use tokio::sync::{Mutex, Semaphore};
+    use tokio_util::sync::CancellationToken;
     use tui_input::Input;
 
     use ipatool_core::client::AppleClient;
     use ipatool_core::model::Platform;
 
     use super::*;
-    use crate::tui::app::{ActiveTab, App_, InputMode};
+    use crate::tui::app::{ActiveTab, App_, DownloadTask, InputMode};
 
     fn test_app_with_rx() -> (App_, UnboundedReceiver<Action>) {
         let (action_tx, action_rx) = mpsc::unbounded_channel();
@@ -340,6 +357,8 @@ mod tests {
             search_country: "US".to_string(),
             is_loading: false,
             selected_detail: None,
+            search_seq: 0,
+            search_task: None,
             downloads: Vec::new(),
             download_list_state: ListState::default(),
             download_semaphore: Arc::new(Semaphore::new(3)),
@@ -443,5 +462,271 @@ mod tests {
         app.input_mode = InputMode::OtaInstall;
         handle_key(&mut app, key(KeyCode::Char('i'), KeyEventKind::Press));
         assert!(matches!(action_rx.try_recv(), Ok(Action::CloseOtaModal)));
+    }
+
+    #[test]
+    fn p_key_on_search_cycles_platform_and_r_key_on_downloads_resumes_failed_task() {
+        let (mut app, mut action_rx) = test_app_with_rx();
+
+        handle_key(&mut app, key(KeyCode::Char('p'), KeyEventKind::Press));
+        assert!(matches!(
+            action_rx.try_recv(),
+            Ok(Action::CycleSearchPlatform)
+        ));
+
+        app.active_tab = ActiveTab::Downloads;
+        app.downloads.push(DownloadTask {
+            id: 7,
+            app_id: 100,
+            bundle_id: "com.example.app".into(),
+            app_name: "Demo".into(),
+            platform: Platform::AppleTV,
+            stage: DownloadStage::Failed,
+            progress: 4096,
+            total: 8192,
+            output_path: None,
+            partial_path: None,
+            external_version_id: None,
+            auto_install: false,
+            retry_status: None,
+            error: Some("connection reset".into()),
+            cancel_token: CancellationToken::new(),
+        });
+        app.download_list_state.select(Some(0));
+
+        handle_key(&mut app, key(KeyCode::Char('r'), KeyEventKind::Press));
+        assert!(matches!(
+            action_rx.try_recv(),
+            Ok(Action::ResumeDownload(7))
+        ));
+    }
+
+    fn tv_download(stage: DownloadStage) -> DownloadTask {
+        DownloadTask {
+            id: 7,
+            app_id: 100,
+            bundle_id: "com.example.app".into(),
+            app_name: "Demo".into(),
+            platform: Platform::AppleTV,
+            stage,
+            progress: 0,
+            total: 0,
+            output_path: None,
+            partial_path: None,
+            external_version_id: None,
+            auto_install: false,
+            retry_status: None,
+            error: None,
+            cancel_token: CancellationToken::new(),
+        }
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("ipatool-tui-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn downloading_an_app_again_joins_its_running_download() {
+        let mut app = test_app();
+        app.account = Some(ipatool_core::model::Account {
+            email: "user@example.com".into(),
+            password_token: "token".into(),
+            directory_services_id: "1".into(),
+            name: "User".into(),
+            store_front: "143441-1,29".into(),
+            pod: None,
+            password: None,
+        });
+        app.downloads.push(tv_download(DownloadStage::Downloading));
+
+        crate::tui::enqueue_download(
+            &mut app,
+            "com.example.app".into(),
+            "Demo".into(),
+            100,
+            Platform::AppleTV,
+            true,
+        );
+
+        assert_eq!(app.downloads.len(), 1);
+        assert_eq!(app.next_download_id, 0);
+        assert!(app.downloads[0].auto_install);
+    }
+
+    #[tokio::test]
+    async fn removing_a_stopped_download_deletes_its_resolved_partial_file() {
+        let dir = temp_dir("partial");
+        let partial = dir.join("com.example.app_appletv_42_1.0.ipa.partial");
+        std::fs::write(&partial, b"bytes").unwrap();
+        let mut app = test_app();
+        app.downloads.push(tv_download(DownloadStage::Failed));
+
+        crate::tui::process_action(
+            &mut app,
+            Action::DownloadResolved {
+                id: 7,
+                partial_path: partial.clone(),
+                external_version_id: Some("42".into()),
+            },
+        )
+        .await;
+        assert_eq!(app.downloads[0].external_version_id.as_deref(), Some("42"));
+
+        crate::tui::process_action(&mut app, Action::CancelDownload(7)).await;
+        assert!(app.downloads.is_empty());
+        assert!(!partial.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_packages_are_found_by_bundle_id_platform_and_version() {
+        let dir = temp_dir("saved");
+        for name in [
+            "com.example.app_ipad_42_1.0.ipa",
+            "com.example.app_42_1.0.ipa.partial",
+            "com.example.app_42_2.0.ipa",
+        ] {
+            std::fs::write(dir.join(name), b"").unwrap();
+        }
+        let find = |platform| crate::tui::find_saved_ipa(&dir, "com.example.app", "1.0", platform);
+
+        assert_eq!(find(Platform::IPhone), None);
+        assert_eq!(
+            find(Platform::IPad),
+            Some(dir.join("com.example.app_ipad_42_1.0.ipa"))
+        );
+
+        std::fs::write(dir.join("com.example.app_latest_1.0.ipa"), b"").unwrap();
+        assert_eq!(
+            find(Platform::IPhone),
+            Some(dir.join("com.example.app_latest_1.0.ipa"))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stale_search_results_and_errors_are_ignored_across_platform_switches() {
+        let (mut app, _rx) = test_app_with_rx();
+        app.search_seq = 2;
+        app.is_loading = true;
+        app.search_platform = Platform::MacOS;
+        app.status_message = "Searching macOS App Store for \"xcode\"...".into();
+
+        // Stale result from seq 1 must be ignored.
+        crate::tui::process_action(
+            &mut app,
+            Action::SearchResults {
+                seq: 1,
+                apps: vec![ipatool_core::model::App {
+                    id: 1,
+                    bundle_id: "com.stale.ios".into(),
+                    name: "Stale iOS App".into(),
+                    version: Some("1.0".into()),
+                    price: 0.0,
+                    extra: std::collections::HashMap::new(),
+                }],
+            },
+        )
+        .await;
+        assert!(app.is_loading);
+        assert!(app.search_results.is_empty());
+
+        // Stale error from seq 1 must also be ignored.
+        crate::tui::process_action(
+            &mut app,
+            Action::SearchError {
+                seq: 1,
+                error: "stale network error".into(),
+            },
+        )
+        .await;
+        assert!(app.is_loading);
+        assert_eq!(
+            app.status_message,
+            "Searching macOS App Store for \"xcode\"..."
+        );
+
+        // Current seq 2 result applies cleanly.
+        crate::tui::process_action(
+            &mut app,
+            Action::SearchResults {
+                seq: 2,
+                apps: vec![ipatool_core::model::App {
+                    id: 497799835,
+                    bundle_id: "com.apple.dt.Xcode".into(),
+                    name: "Xcode".into(),
+                    version: Some("16.2".into()),
+                    price: 0.0,
+                    extra: std::collections::HashMap::new(),
+                }],
+            },
+        )
+        .await;
+        assert!(!app.is_loading);
+        assert_eq!(app.search_results.len(), 1);
+        assert_eq!(app.search_results[0].bundle_id, "com.apple.dt.Xcode");
+
+        // Cycling platform when input is empty aborts any in-flight search and resets `is_loading`.
+        let dummy_handle = tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        });
+        let abort_check = dummy_handle.abort_handle();
+        app.search_task = Some(dummy_handle);
+        app.is_loading = true;
+        let prev_seq = app.search_seq;
+
+        crate::tui::process_action(&mut app, Action::CycleSearchPlatform).await;
+        tokio::task::yield_now().await;
+
+        assert_eq!(app.search_seq, prev_seq + 1);
+        assert!(!app.is_loading);
+        assert!(app.search_task.is_none());
+        assert!(abort_check.is_finished());
+    }
+
+    #[tokio::test]
+    async fn cancelling_queued_download_unblocks_immediately_while_semaphore_is_saturated() {
+        let (mut app, mut rx) = test_app_with_rx();
+        app.account = Some(ipatool_core::model::Account {
+            email: "user@example.com".into(),
+            password_token: "token".into(),
+            directory_services_id: "1".into(),
+            name: "User".into(),
+            store_front: "143441-1,29".into(),
+            pod: None,
+            password: None,
+        });
+
+        // Hold all 3 download permits so the newly enqueued task waits on `semaphore.acquire()`.
+        let _permits = Arc::clone(&app.download_semaphore)
+            .acquire_many_owned(3)
+            .await
+            .unwrap();
+
+        crate::tui::enqueue_download(
+            &mut app,
+            "com.example.queued".into(),
+            "Queued App".into(),
+            999,
+            Platform::IPhone,
+            false,
+        );
+        assert_eq!(app.downloads.len(), 1);
+        let task_id = app.downloads[0].id;
+        assert_eq!(app.downloads[0].stage, DownloadStage::Queued);
+
+        // Cancel the queued download while permits are still held.
+        crate::tui::process_action(&mut app, Action::CancelDownload(task_id)).await;
+
+        let action = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("queued download must cancel promptly without waiting for semaphore")
+            .expect("action channel open");
+        assert!(matches!(action, Action::DownloadCancelled(id) if id == task_id));
     }
 }

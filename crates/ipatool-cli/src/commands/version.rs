@@ -16,22 +16,26 @@ pub async fn list(
     client: &AppleClient,
     app_id: Option<i64>,
     bundle_identifier: Option<&str>,
+    platform: Platform,
     account: &Account,
     format: OutputFormat,
 ) -> Result<()> {
-    let resolved_app_id = resolve_app_id(client, app_id, bundle_identifier, account).await?;
+    let resolved_app_id =
+        resolve_app_id(client, app_id, bundle_identifier, platform, account).await?;
     let mut account = account.clone();
     let mut result = None;
     let mut last_error = None;
 
     for attempt in 0..MAX_VERSION_ATTEMPTS {
-        match api::versions::list_versions(client, resolved_app_id, &account).await {
+        match api::versions::list_versions_for_platform(client, resolved_app_id, &account, platform)
+            .await
+        {
             Ok(versions) => {
                 result = Some(versions);
                 break;
             }
             Err(e) if e.is_license_not_found() => {
-                return Err(license_not_found_error(bundle_identifier));
+                return Err(license_not_found_error(bundle_identifier, platform));
             }
             Err(e) if e.is_token_expired() && attempt + 1 < MAX_VERSION_ATTEMPTS => {
                 last_error = Some(e.to_string());
@@ -54,7 +58,11 @@ pub async fn list(
 
     match format {
         OutputFormat::Text => {
-            eprintln!("Versions for app {}:", result.app_id);
+            eprintln!(
+                "Versions for app {} ({}):",
+                result.app_id,
+                platform.display_name()
+            );
             for v in &result.versions {
                 let latest = result.latest_external_version_id.as_deref()
                     == Some(v.external_version_id.as_str());
@@ -84,25 +92,33 @@ pub async fn meta(
     app_id: Option<i64>,
     bundle_identifier: Option<&str>,
     version_id: &str,
+    platform: Platform,
     account: &Account,
     format: OutputFormat,
 ) -> Result<()> {
-    let resolved_app_id = resolve_app_id(client, app_id, bundle_identifier, account).await?;
+    let resolved_app_id =
+        resolve_app_id(client, app_id, bundle_identifier, platform, account).await?;
     let mut account = account.clone();
 
     let mut result = None;
     let mut last_error = None;
 
     for attempt in 0..MAX_VERSION_ATTEMPTS {
-        match api::versions::get_version_metadata(client, resolved_app_id, &account, version_id)
-            .await
+        match api::versions::get_version_metadata_for_platform(
+            client,
+            resolved_app_id,
+            &account,
+            version_id,
+            platform,
+        )
+        .await
         {
             Ok(metadata) => {
                 result = Some(metadata);
                 break;
             }
             Err(e) if e.is_license_not_found() => {
-                return Err(license_not_found_error(bundle_identifier));
+                return Err(license_not_found_error(bundle_identifier, platform));
             }
             Err(e) if is_empty_song_list_error(&e) => {
                 return Err(version_not_found_error(
@@ -152,6 +168,7 @@ async fn resolve_app_id(
     client: &AppleClient,
     app_id: Option<i64>,
     bundle_identifier: Option<&str>,
+    platform: Platform,
     account: &Account,
 ) -> Result<i64> {
     match app_id {
@@ -161,10 +178,13 @@ async fn resolve_app_id(
                 anyhow::anyhow!("either --app-id or --bundle-identifier is required")
             })?;
             let country = country_code_from_store_front(&account.store_front).unwrap_or("US");
-            let app = api::lookup::lookup(client, bid, country, Platform::IPhone)
+            let app = api::lookup::lookup(client, bid, country, platform)
                 .await
                 .with_context(|| {
-                    format!("lookup failed for bundle identifier {bid} in storefront {country}")
+                    format!(
+                        "lookup failed for bundle identifier {bid} ({}) in storefront {country}",
+                        platform.display_name()
+                    )
                 })?
                 .ok_or_else(|| app_not_found_error(bid, country))?;
             Ok(app.id)
@@ -172,13 +192,18 @@ async fn resolve_app_id(
     }
 }
 
-fn license_not_found_error(bundle_identifier: Option<&str>) -> anyhow::Error {
+fn license_not_found_error(bundle_identifier: Option<&str>, platform: Platform) -> anyhow::Error {
+    let plat_flag = if platform == Platform::IPhone {
+        String::new()
+    } else {
+        format!(" --platform {platform}")
+    };
     match bundle_identifier {
         Some(bid) => anyhow::anyhow!(
-            "license not found for {bid}; run `ipatool purchase -b {bid}` first, then retry"
+            "license not found for {bid}; run `ipatool purchase -b {bid}{plat_flag}` first, then retry"
         ),
         None => anyhow::anyhow!(
-            "license not found; run `ipatool purchase -b <bundle-id>` first, then retry"
+            "license not found; run `ipatool purchase -b <bundle-id>{plat_flag}` first, then retry"
         ),
     }
 }
