@@ -2,17 +2,26 @@
 # Reproducible iOS ARM64 static build script for Unicorn 2.1.4 with QEMU 5.0.1 TCI.
 # Produces a zero-JIT (W^X / App Sandbox compliant) libunicorn.a for ipatool-core's
 # `unicorn-tci` feature.
+#
+# `--host` builds the same TCI archive for the macOS host instead (default output
+# `.cache/unicorn-tci-host`), so `cargo test --features unicorn-tci` can exercise it:
+#   UNICORN_TCI_LIB_DIR=.cache/unicorn-tci-host \
+#     cargo test -p ipatool-core --no-default-features --features unicorn-tci
 
 set -euo pipefail
 
 PREPARE_ONLY=0
+HOST_BUILD=0
 for arg in "$@"; do
     case "$arg" in
         --prepare-only)
             PREPARE_ONLY=1
             ;;
+        --host)
+            HOST_BUILD=1
+            ;;
         *)
-            echo "error: unknown argument '$arg' (supported: --prepare-only)" >&2
+            echo "error: unknown argument '$arg' (supported: --prepare-only, --host)" >&2
             exit 1
             ;;
     esac
@@ -26,19 +35,31 @@ UNICORN_VERSION="2.1.4"
 UNICORN_COMMIT="8028ec436f2d9376525352dd38ed9ed6b9f6be10"
 UNICORN_REPO_URL="${UNICORN_REPO_URL:-https://github.com/unicorn-engine/unicorn.git}"
 
-IOS_SDK="${IOS_SDK:-iphoneos}"
-IOS_ARCH="${IOS_ARCH:-arm64}"
-IOS_DEPLOYMENT_TARGET="${IOS_DEPLOYMENT_TARGET:-15.0}"
 UNICORN_ARCH="${UNICORN_ARCH:-x86}"
+if [[ "$HOST_BUILD" -eq 1 ]]; then
+    SYSTEM_NAME="Darwin"
+    SDK="macosx"
+    ARCH="$(uname -m)"
+    # Matches rustc's default for aarch64-apple-darwin, so the test binary links cleanly.
+    DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}"
+    # Not `UNICORN_TCI_LIB_DIR`: that names the iOS archive, which this must not overwrite.
+    DEFAULT_OUT_DIR="$REPO_ROOT/.cache/unicorn-tci-host"
+else
+    SYSTEM_NAME="iOS"
+    SDK="${IOS_SDK:-iphoneos}"
+    ARCH="${IOS_ARCH:-arm64}"
+    DEPLOYMENT_TARGET="${IOS_DEPLOYMENT_TARGET:-15.0}"
+    DEFAULT_OUT_DIR="${UNICORN_TCI_LIB_DIR:-$REPO_ROOT/.cache/unicorn-tci-ios}"
+fi
 
 WORK_DIR="${WORK_DIR:-$REPO_ROOT/.cache/unicorn-tci-build}"
 if [[ "$WORK_DIR" != /* ]]; then
     WORK_DIR="$REPO_ROOT/$WORK_DIR"
 fi
 SRC_DIR="$WORK_DIR/unicorn-$UNICORN_VERSION"
-BUILD_DIR="$WORK_DIR/build-$IOS_SDK-$IOS_ARCH"
+BUILD_DIR="$WORK_DIR/build-$SDK-$ARCH"
 
-OUT_DIR="${OUT_DIR:-${UNICORN_TCI_LIB_DIR:-$REPO_ROOT/.cache/unicorn-tci-ios}}"
+OUT_DIR="${OUT_DIR:-$DEFAULT_OUT_DIR}"
 if [[ "$OUT_DIR" != /* ]]; then
     OUT_DIR="$REPO_ROOT/$OUT_DIR"
 fi
@@ -55,7 +76,7 @@ fi
 
 if [[ "$PREPARE_ONLY" -ne 1 ]]; then
     if [[ "$(uname -s)" != "Darwin" ]]; then
-        echo "error: iOS cross-compilation requires macOS with Xcode Command Line Tools / Xcode installed." >&2
+        echo "error: building libunicorn.a requires macOS with Xcode Command Line Tools / Xcode installed." >&2
         exit 1
     fi
 
@@ -66,14 +87,15 @@ if [[ "$PREPARE_ONLY" -ne 1 ]]; then
         fi
     done
 
-    SDK_PATH="$(xcrun --sdk "$IOS_SDK" --show-sdk-path)"
-    CC_BIN="$(xcrun --sdk "$IOS_SDK" --find clang)"
-    AR_BIN="$(xcrun --sdk "$IOS_SDK" --find ar)"
-    RANLIB_BIN="$(xcrun --sdk "$IOS_SDK" --find ranlib)"
+    # A full SDK path: Unicorn passes CMAKE_OSX_SYSROOT verbatim to QEMU as `-isysroot`.
+    SDK_PATH="$(xcrun --sdk "$SDK" --show-sdk-path)"
+    CC_BIN="$(xcrun --sdk "$SDK" --find clang)"
+    AR_BIN="$(xcrun --sdk "$SDK" --find ar)"
+    RANLIB_BIN="$(xcrun --sdk "$SDK" --find ranlib)"
     JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
 fi
 
-echo "==> Preparing Unicorn $UNICORN_VERSION ($UNICORN_COMMIT) for $IOS_SDK ($IOS_ARCH, min iOS $IOS_DEPLOYMENT_TARGET)"
+echo "==> Preparing Unicorn $UNICORN_VERSION ($UNICORN_COMMIT) for $SDK ($ARCH, min $SYSTEM_NAME $DEPLOYMENT_TARGET)"
 mkdir -p "$WORK_DIR"
 
 # Prevent git commands inside $SRC_DIR from ever traversing upward into $REPO_ROOT/.git
@@ -100,7 +122,7 @@ if [[ "$ACTUAL_COMMIT" != "$UNICORN_COMMIT" ]]; then
     exit 1
 fi
 
-echo "==> Applying TCI + iOS patch: $PATCH_FILE"
+echo "==> Applying TCI patch: $PATCH_FILE"
 git -C "$SRC_DIR" apply --check "$PATCH_FILE"
 git -C "$SRC_DIR" apply "$PATCH_FILE"
 
@@ -113,10 +135,10 @@ rm -rf "$BUILD_DIR"
 echo "==> Configuring CMake (UNICORN_TCI=ON, UNICORN_ARCH=$UNICORN_ARCH)"
 cmake -S "$SRC_DIR" -B "$BUILD_DIR" \
     -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_SYSTEM_NAME=iOS \
+    -DCMAKE_SYSTEM_NAME="$SYSTEM_NAME" \
     -DCMAKE_OSX_SYSROOT="$SDK_PATH" \
-    -DCMAKE_OSX_ARCHITECTURES="$IOS_ARCH" \
-    -DCMAKE_OSX_DEPLOYMENT_TARGET="$IOS_DEPLOYMENT_TARGET" \
+    -DCMAKE_OSX_ARCHITECTURES="$ARCH" \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET" \
     -DCMAKE_C_COMPILER="$CC_BIN" \
     -DCMAKE_AR="$AR_BIN" \
     -DCMAKE_RANLIB="$RANLIB_BIN" \
@@ -149,5 +171,5 @@ if command -v lipo >/dev/null 2>&1; then
 fi
 
 ls -lh "$OUT_DIR/libunicorn.a"
-echo "==> Built Unicorn-TCI iOS static archive successfully."
+echo "==> Built Unicorn-TCI static archive for $SYSTEM_NAME ($ARCH) successfully."
 echo "    export UNICORN_TCI_LIB_DIR=\"$OUT_DIR\""

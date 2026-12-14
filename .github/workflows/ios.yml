@@ -62,8 +62,26 @@ jobs:
           brew list cmake >/dev/null 2>&1 || brew install cmake
           brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
 
+      - name: Cache Unicorn-TCI macOS host static archive
+        uses: actions/cache@v4
+        with:
+          path: .cache/unicorn-tci-host
+          key: unicorn-tci-host-v1-2.1.4-${{ runner.arch }}-${{ hashFiles('patches/unicorn-2.1.4-tci.patch', 'scripts/build-unicorn-tci-ios.sh') }}
+
+      # The iOS app links the same patched TCI engine, which cannot run tests on an iOS device.
+      - name: Test ipatool-core against the host Unicorn-TCI engine
+        run: |
+          if [[ ! -s .cache/unicorn-tci-host/libunicorn.a ]]; then
+            ./scripts/build-unicorn-tci-ios.sh --host
+          fi
+          UNICORN_TCI_LIB_DIR="$GITHUB_WORKSPACE/.cache/unicorn-tci-host" \
+            cargo test -p ipatool-core --no-default-features --features unicorn-tci --locked
+
       - name: Build Unicorn-TCI, ipatool-ffi, Swift bindings, and ad-hoc signed IPA
         run: ./scripts/build-ios-ipa.sh
+
+      - name: Check committed Swift bindings match the FFI crate
+        run: git diff --exit-code -- ios/Generated
 
       - name: Verify packaged IPA structure
         run: |
