@@ -35,6 +35,7 @@ final class OtaInstallManager: ObservableObject {
     private var serverHandle: FfiOtaServerHandle?
     private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
     private var autoShutdownTask: Task<Void, Never>?
+    private var sessionGeneration: UInt64 = 0
     private var pendingModeIsTrollStore: Bool = false
     /// What the loopback session serves, to restart its server after iOS suspended the app
     /// while the user was trusting the CA in Settings.
@@ -69,10 +70,12 @@ final class OtaInstallManager: ObservableObject {
         pendingIpaPath = ipa.filePath
         pendingCore = core
         Task {
-            await prepareSession(ipaPath: ipa.filePath, core: core)
-            guard let info = activeSession else { return }
+            guard let gen = await prepareSession(ipaPath: ipa.filePath, core: core),
+                  let info = activeSession
+            else { return }
 
             let trusted = await checkHttpsCaTrusted(pingUrl: info.pingUrl)
+            guard gen == sessionGeneration else { return }
             if trusted {
                 showCaGuideSheet = false
                 triggerItmsInstall(info: info)
@@ -95,8 +98,9 @@ final class OtaInstallManager: ObservableObject {
         }
         pendingModeIsTrollStore = true
         Task {
-            await prepareSession(ipaPath: ipa.filePath, core: core)
-            guard let info = activeSession else { return }
+            guard await prepareSession(ipaPath: ipa.filePath, core: core) != nil,
+                  let info = activeSession
+            else { return }
             await openTrollStoreInstall(info: info)
         }
     }
@@ -128,8 +132,9 @@ final class OtaInstallManager: ObservableObject {
         guard showCaGuideSheet || phase == .awaitingCaTrust else { return }
         if serverHandle == nil {
             guard let ipaPath = pendingIpaPath, let core = pendingCore else { return }
-            await prepareSession(ipaPath: ipaPath, core: core)
-            guard activeSession != nil else { return }
+            guard await prepareSession(ipaPath: ipaPath, core: core) != nil,
+                  activeSession != nil
+            else { return }
             phase = .awaitingCaTrust
         }
         await verifyCaTrustAndProceed()
@@ -147,6 +152,7 @@ final class OtaInstallManager: ObservableObject {
     }
 
     func stopSession() {
+        sessionGeneration &+= 1
         autoShutdownTask?.cancel()
         autoShutdownTask = nil
         showCaGuideSheet = false
@@ -158,13 +164,16 @@ final class OtaInstallManager: ObservableObject {
 
     // MARK: - Private Helpers
 
-    private func prepareSession(ipaPath: String, core: IpatoolCore) async {
+    private func prepareSession(ipaPath: String, core: IpatoolCore) async -> UInt64? {
+        sessionGeneration &+= 1
+        let gen = sessionGeneration
         autoShutdownTask?.cancel()
         autoShutdownTask = nil
         if let prev = serverHandle {
             serverHandle = nil
             await prev.shutdown()
         }
+        guard gen == sessionGeneration else { return nil }
 
         phase = .startingServer
         beginKeepAliveBackgroundTask()
@@ -177,17 +186,20 @@ final class OtaInstallManager: ObservableObject {
 
         do {
             let handle = try await core.startLocalOta(ipaPath: ipaPath, port: nil, listener: bridge)
-            // Closed while the server was starting.
-            guard phase == .startingServer else {
+            // Closed or superseded by a newer start while the server was starting.
+            guard gen == sessionGeneration && phase == .startingServer else {
                 await handle.shutdown()
-                return
+                return nil
             }
             self.serverHandle = handle
             self.activeSession = handle.info()
+            return gen
         } catch {
+            guard gen == sessionGeneration else { return nil }
             self.activeSession = nil
             self.phase = .failed(Formatters.friendlyError(error))
             endKeepAliveBackgroundTask()
+            return nil
         }
     }
 

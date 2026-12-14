@@ -154,8 +154,9 @@ struct AppDetailView: View {
                 }
             }
 
-            // Only a known free price: an unknown one (negative) may be a paid app.
-            if app.price == 0 {
+            // Free or unknown price (negative): purchase always sends price "0", so Apple safely
+            // rejects paid apps without charging while still letting free apps be claimed.
+            if app.price <= 0 {
                 Button {
                     claimFreeLicense()
                 } label: {
@@ -349,7 +350,7 @@ struct AppDetailView: View {
                 let out = try await core.listVersions(
                     appId: app.id,
                     platform: app.platform,
-                    autoPurchase: app.price == 0
+                    autoPurchase: app.price <= 0
                 )
                 versionList = out
                 isLoadingVersions = false

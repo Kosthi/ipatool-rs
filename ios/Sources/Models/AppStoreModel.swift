@@ -71,6 +71,9 @@ final class AppStoreModel: ObservableObject {
 
     @Published var alertMessage: String?
 
+    private var runningTasks: [String: (seq: UInt64, task: Task<Void, Never>)] = [:]
+    private var downloadTaskSeq: UInt64 = 0
+
     static let popularCountryCodes: [String] = [
         "US", "CN", "HK", "TW", "JP", "KR", "SG", "GB", "DE", "FR", "CA", "AU",
     ]
@@ -157,6 +160,11 @@ final class AppStoreModel: ObservableObject {
         guard let core else { return }
         do {
             let freed = try core.clearCache()
+            // Idle `.partial` files of paused/failed tasks were removed; reset their displayed progress.
+            for idx in activeDownloads.indices where activeDownloads[idx].isResumable {
+                activeDownloads[idx].receivedBytes = 0
+                activeDownloads[idx].resolvedPartialPath = nil
+            }
             cacheBytes = core.cacheSizeBytes()
             alertMessage = L10n.fmt("account.cache.cleared_message", Formatters.bytes(freed))
         } catch {
@@ -200,7 +208,7 @@ final class AppStoreModel: ObservableObject {
             versionLabel: displayVer,
             artworkUrl: app.artworkUrl,
             platform: platform,
-            autoPurchase: app.price == 0,
+            autoPurchase: app.price <= 0,
             cancelToken: token,
             stageText: L10n.tr("download.stage.initializing"),
             receivedBytes: 0,
@@ -278,9 +286,11 @@ final class AppStoreModel: ObservableObject {
     }
 
     private func launchDownloadExecution(taskId: String, cancelToken: FfiCancelToken) {
-        guard let core,
-              let snapshot = activeDownloads.first(where: { $0.id == taskId })
-        else { return }
+        guard let core else { return }
+
+        let previousTask = runningTasks[taskId]?.task
+        downloadTaskSeq &+= 1
+        let seq = downloadTaskSeq
 
         let bridge = DownloadProgressBridge { [weak self] stage in
             Task { @MainActor [weak self] in
@@ -288,7 +298,19 @@ final class AppStoreModel: ObservableObject {
             }
         }
 
-        Task {
+        let task = Task {
+            defer {
+                if runningTasks[taskId]?.seq == seq {
+                    runningTasks.removeValue(forKey: taskId)
+                }
+            }
+            // Wait for any previous cancelled/paused worker for the same task key to exit
+            // `downloadIpa` and release its in-flight `.partial` claim before starting anew.
+            await previousTask?.value
+            guard let snapshot = activeDownloads.first(where: {
+                $0.id == taskId && $0.cancelToken === cancelToken && !$0.isResumable
+            }) else { return }
+
             do {
                 let record = try await core.downloadIpa(
                     appId: snapshot.appId,
@@ -302,6 +324,9 @@ final class AppStoreModel: ObservableObject {
                     progress: bridge,
                     cancelToken: cancelToken
                 )
+                for task in activeDownloads where task.id == taskId {
+                    task.cancelToken.cancel()
+                }
                 activeDownloads.removeAll { $0.id == taskId }
                 completedDownloads = (try? core.listDownloads()) ?? [record]
                 cacheBytes = core.cacheSizeBytes()
@@ -319,6 +344,7 @@ final class AppStoreModel: ObservableObject {
                 }
             }
         }
+        runningTasks[taskId] = (seq: seq, task: task)
     }
 
     private func applyDownloadStage(taskId: String, token: FfiCancelToken, stage: FfiDownloadStage) {

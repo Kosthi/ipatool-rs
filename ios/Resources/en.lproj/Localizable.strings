@@ -65,7 +65,7 @@
 "account.environment.trollstore_not_detected" = "Not Detected";
 "account.environment.purgeable_cache" = "Purgeable Signing & Temp Cache";
 "account.environment.clear_cache_button" = "Clear Cache (Keep Account & IPAs)";
-"account.environment.clear_cache_busy_hint" = "Pause running downloads or let them finish to clear the cache.";
+"account.environment.clear_cache_busy_hint" = "Wait for running downloads to finish before clearing cache (clearing also removes paused partial downloads).";
 "account.cache.cleared_message" = "Cache cleared, freed %@.";
 
 "account.about.section" = "About ipatool iOS";

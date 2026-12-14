@@ -65,7 +65,7 @@
 "account.environment.trollstore_not_detected" = "未检测到";
 "account.environment.purgeable_cache" = "可清理框架/临时缓存";
 "account.environment.clear_cache_button" = "清理缓存 (保留账号与已下载 IPA)";
-"account.environment.clear_cache_busy_hint" = "请先暂停正在进行的下载或等待其完成，再清理缓存。";
+"account.environment.clear_cache_busy_hint" = "请等待正在进行的下载完成后再清理缓存（清理缓存会一并清除已暂停的断点文件）。";
 "account.cache.cleared_message" = "已清理缓存，释放 %@ 空间。";
 
 "account.about.section" = "关于 ipatool iOS";

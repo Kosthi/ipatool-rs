@@ -621,7 +621,9 @@ fn read_manifest_sinf_paths(
 ) -> Result<Vec<String>, IpaError> {
     let mut entry = zip.by_name(path)?;
     let mut buf = Vec::new();
-    entry.read_to_end(&mut buf)?;
+    entry
+        .read_to_end(&mut buf)
+        .map_err(|e| IpaError::Other(format!("read {path}: {e}")))?;
     drop(entry);
 
     let dict: plist::Dictionary =
@@ -648,7 +650,9 @@ fn read_bundle_executable(
 ) -> Result<String, IpaError> {
     let mut entry = zip.by_name(info_plist_path)?;
     let mut buf = Vec::new();
-    entry.read_to_end(&mut buf)?;
+    entry
+        .read_to_end(&mut buf)
+        .map_err(|e| IpaError::Other(format!("read {info_plist_path}: {e}")))?;
     drop(entry);
 
     let dict: plist::Dictionary =

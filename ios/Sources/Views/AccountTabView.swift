@@ -196,7 +196,8 @@ struct AccountTabView: View {
     }
 
     private var appVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String).map { "v\($0)" } ?? "—"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
+            .flatMap { $0.isEmpty ? nil : "v\($0)" } ?? "—"
     }
 
     private var aboutSection: some View {

@@ -94,12 +94,21 @@ impl<'a> InflightDownload<'a> {
             path: path.to_path_buf(),
         })
     }
+
+    fn is_discarded(&self) -> bool {
+        self.inflight
+            .lock()
+            .unwrap()
+            .get(&self.path)
+            .copied()
+            .unwrap_or(false)
+    }
 }
 
 impl Drop for InflightDownload<'_> {
     fn drop(&mut self) {
-        let discarded = self.inflight.lock().unwrap().remove(&self.path);
-        if discarded == Some(true) {
+        let mut paths = self.inflight.lock().unwrap();
+        if paths.remove(&self.path) == Some(true) {
             let _ = std::fs::remove_file(&self.path);
         }
     }
@@ -644,6 +653,9 @@ impl IpatoolCore {
             std::fs::create_dir_all(&downloads_dir)?;
             let final_path = downloads_dir.join(&filename);
             let partial_path = downloads_dir.join(format!("{filename}.partial"));
+            if token.is_cancelled() {
+                return Err(FfiError::Cancelled);
+            }
             // Held until the package is finalized: one writer per `.partial` file.
             let _inflight = InflightDownload::claim(&self.inflight_downloads, &partial_path)
                 .ok_or_else(|| FfiError::Internal {
@@ -783,6 +795,11 @@ impl IpatoolCore {
                 message: format!("package finalizer panicked: {e}"),
             })??;
 
+            if _inflight.is_discarded() {
+                let _ = std::fs::remove_file(&final_path);
+                return Err(FfiError::Cancelled);
+            }
+
             let record = match finalized {
                 (Some(inspected), _) => {
                     let resolved_plat = inspected
@@ -865,7 +882,8 @@ impl IpatoolCore {
             return 0;
         };
         let path = downloads_dir.join(name);
-        if let Some(discarded) = self.inflight_downloads.lock().unwrap().get_mut(&path) {
+        let mut inflight = self.inflight_downloads.lock().unwrap();
+        if let Some(discarded) = inflight.get_mut(&path) {
             *discarded = true;
             return 0;
         }

@@ -1236,7 +1236,12 @@ where
             }
             url_refreshed_at = Some(existing_size);
 
-            match refresh_url().await {
+            let refreshed = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(DownloadTransferError::Cancelled),
+                res = refresh_url() => res,
+            };
+            match refreshed {
                 Ok(Some(fresh_url)) if !fresh_url.is_empty() => {
                     tracing::info!("refreshed expired CDN download URL");
                     current_url = fresh_url;
