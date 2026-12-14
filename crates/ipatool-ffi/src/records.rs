@@ -11,7 +11,7 @@ use crate::types::{FfiDownloadedIpa, FfiPackageFormat, FfiPlatform};
 const RECORDS_FILENAME: &str = "records.json";
 
 /// Manages persisted download history under `<data_dir>/downloads/` and reconciles
-/// records against actual `.ipa` and `.pkg` files on disk (including files imported via Files).
+/// records against actual `.ipa` and `.pkg` files on disk (including files without a record).
 pub(crate) struct DownloadRegistry {
     downloads_dir: PathBuf,
     records_path: PathBuf,
@@ -85,7 +85,7 @@ impl DownloadRegistry {
             }
         }
 
-        // Discover any `.ipa` or `.pkg` files placed directly into `downloads_dir` (e.g. via iOS Files app).
+        // Adopt `.ipa` or `.pkg` files in `downloads_dir` that have no record (e.g. `records.json` was lost).
         if let Ok(read_dir) = std::fs::read_dir(&self.downloads_dir) {
             for dir_entry in read_dir.flatten() {
                 let path = dir_entry.path();
@@ -209,44 +209,6 @@ impl DownloadRegistry {
         }
 
         self.save_raw(&records)
-    }
-
-    /// Removes `.partial` / `.part` staging files matching `(bundle_id, external_version_id, platform)`
-    /// when a user explicitly discards a paused/failed download task.
-    pub fn discard_partial(
-        &self,
-        bundle_id_prefix: &str,
-        version_id: Option<&str>,
-        platform: Platform,
-    ) -> u64 {
-        let Ok(entries) = std::fs::read_dir(&self.downloads_dir) else {
-            return 0;
-        };
-        let expected_prefix = if platform == Platform::IPhone {
-            format!("{bundle_id_prefix}_")
-        } else {
-            format!("{bundle_id_prefix}_{platform}_")
-        };
-
-        let mut freed = 0u64;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let is_partial = name.ends_with(".partial") || name.ends_with(".part");
-            if !is_partial || !name.starts_with(&expected_prefix) {
-                continue;
-            }
-            if let Some(vid) = version_id.filter(|v| !v.is_empty())
-                && !name.contains(&format!("_{vid}_"))
-            {
-                continue;
-            }
-            freed += entry.metadata().map(|m| m.len()).unwrap_or(0);
-            let _ = std::fs::remove_file(&path);
-        }
-        freed
     }
 
     fn load_raw(&self) -> Vec<FfiDownloadedIpa> {

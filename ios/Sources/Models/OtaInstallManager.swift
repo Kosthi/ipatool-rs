@@ -36,6 +36,10 @@ final class OtaInstallManager: ObservableObject {
     private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
     private var autoShutdownTask: Task<Void, Never>?
     private var pendingModeIsTrollStore: Bool = false
+    /// What the loopback session serves, to restart its server after iOS suspended the app
+    /// while the user was trusting the CA in Settings.
+    private var pendingIpaPath: String?
+    private weak var pendingCore: IpatoolCore?
 
     init() {
         refreshCapabilities()
@@ -62,6 +66,8 @@ final class OtaInstallManager: ObservableObject {
             return
         }
         pendingModeIsTrollStore = false
+        pendingIpaPath = ipa.filePath
+        pendingCore = core
         Task {
             await prepareSession(ipaPath: ipa.filePath, core: core)
             guard let info = activeSession else { return }
@@ -75,11 +81,6 @@ final class OtaInstallManager: ObservableObject {
                 showCaGuideSheet = true
             }
         }
-    }
-
-    /// Pre-starts a local loopback OTA server solely to install/verify the Root CA from Account tab.
-    func openCaSetupForDownload(_ ipa: FfiDownloadedIpa, core: IpatoolCore?) {
-        startLoopbackOtaInstall(ipa: ipa, core: core)
     }
 
     /// One-tap zero-CA direct installation via TrollStore (`apple-magnifier://install?url=http://127.0.0.1...`).
@@ -96,18 +97,7 @@ final class OtaInstallManager: ObservableObject {
         Task {
             await prepareSession(ipaPath: ipa.filePath, core: core)
             guard let info = activeSession else { return }
-
-            var allowed = CharacterSet.alphanumerics
-            allowed.insert(charactersIn: "-._~")
-            guard let encodedHttpUrl = info.httpIpaUrl.addingPercentEncoding(withAllowedCharacters: allowed),
-                  let magnifierUrl = URL(string: "apple-magnifier://install?url=\(encodedHttpUrl)")
-            else {
-                phase = .failed(L10n.tr("ota.error.trollstore_url_failed"))
-                return
-            }
-
-            phase = .promptingSystemInstall
-            _ = await UIApplication.shared.open(magnifierUrl)
+            await openTrollStoreInstall(info: info)
         }
     }
 
@@ -131,22 +121,25 @@ final class OtaInstallManager: ObservableObject {
         }
     }
 
-    /// Automatically re-checks CA trust when returning to foreground while the CA guide is open.
+    /// Re-checks CA trust when returning to the foreground during CA setup, first restarting
+    /// the server if iOS ended the background keep-alive while the user was in Settings.
     func handleAppDidBecomeActive() async {
-        if showCaGuideSheet || phase == .awaitingCaTrust {
-            await verifyCaTrustAndProceed()
+        refreshCapabilities()
+        guard showCaGuideSheet || phase == .awaitingCaTrust else { return }
+        if serverHandle == nil {
+            guard let ipaPath = pendingIpaPath, let core = pendingCore else { return }
+            await prepareSession(ipaPath: ipaPath, core: core)
+            guard activeSession != nil else { return }
+            phase = .awaitingCaTrust
         }
+        await verifyCaTrustAndProceed()
     }
 
     func retriggerSystemPrompt() {
         guard let info = activeSession else { return }
         if pendingModeIsTrollStore {
-            var allowed = CharacterSet.alphanumerics
-            allowed.insert(charactersIn: "-._~")
-            if let encoded = info.httpIpaUrl.addingPercentEncoding(withAllowedCharacters: allowed),
-               let url = URL(string: "apple-magnifier://install?url=\(encoded)")
-            {
-                UIApplication.shared.open(url)
+            Task {
+                await openTrollStoreInstall(info: info)
             }
         } else {
             triggerItmsInstall(info: info)
@@ -157,17 +150,10 @@ final class OtaInstallManager: ObservableObject {
         autoShutdownTask?.cancel()
         autoShutdownTask = nil
         showCaGuideSheet = false
-        let handle = serverHandle
-        serverHandle = nil
-        activeSession = nil
+        pendingIpaPath = nil
+        shutDownServer()
         phase = .idle
         endKeepAliveBackgroundTask()
-
-        if let handle {
-            Task {
-                await handle.shutdown()
-            }
-        }
     }
 
     // MARK: - Private Helpers
@@ -191,6 +177,11 @@ final class OtaInstallManager: ObservableObject {
 
         do {
             let handle = try await core.startLocalOta(ipaPath: ipaPath, port: nil, listener: bridge)
+            // Closed while the server was starting.
+            guard phase == .startingServer else {
+                await handle.shutdown()
+                return
+            }
             self.serverHandle = handle
             self.activeSession = handle.info()
         } catch {
@@ -208,6 +199,37 @@ final class OtaInstallManager: ObservableObject {
         beginKeepAliveBackgroundTask()
         phase = .promptingSystemInstall
         UIApplication.shared.open(itmsUrl)
+    }
+
+    /// Hands the session's HTTP package URL to TrollStore, ending the session if it cannot open.
+    private func openTrollStoreInstall(info: FfiOtaSessionInfo) async {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        guard let encoded = info.httpIpaUrl.addingPercentEncoding(withAllowedCharacters: allowed),
+              let url = URL(string: "apple-magnifier://install?url=\(encoded)")
+        else {
+            stopSession()
+            phase = .failed(L10n.tr("ota.error.trollstore_url_failed"))
+            return
+        }
+        phase = .promptingSystemInstall
+        let opened = await UIApplication.shared.open(url)
+        if !opened {
+            stopSession()
+            phase = .failed(L10n.tr("ota.error.trollstore_open_failed"))
+        }
+    }
+
+    /// Stops the local server, if any, leaving the install phase as it is.
+    private func shutDownServer() {
+        let handle = serverHandle
+        serverHandle = nil
+        activeSession = nil
+        if let handle {
+            Task {
+                await handle.shutdown()
+            }
+        }
     }
 
     /// Probes `https://localhost:{port}/{token}/ping` using an ephemeral `URLSession` backed by
@@ -271,9 +293,21 @@ final class OtaInstallManager: ObservableObject {
     private func beginKeepAliveBackgroundTask() {
         guard backgroundTaskId == .invalid else { return }
         backgroundTaskId = UIApplication.shared.beginBackgroundTask(withName: "ipatool-local-ota-install") { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.stopSession()
+            // UIKit calls this on the main thread, and the task must have ended when it returns.
+            MainActor.assumeIsolated {
+                self?.keepAliveExpired()
             }
+        }
+    }
+
+    /// iOS is about to suspend the app. A session waiting for CA trust keeps its phase and
+    /// guide, and its server restarts in `handleAppDidBecomeActive()`; any other session ends.
+    private func keepAliveExpired() {
+        endKeepAliveBackgroundTask()
+        if showCaGuideSheet || phase == .awaitingCaTrust {
+            shutDownServer()
+        } else {
+            stopSession()
         }
     }
 

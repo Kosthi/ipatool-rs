@@ -1,6 +1,6 @@
 #![allow(clippy::too_many_arguments)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
@@ -155,8 +155,8 @@ pub async fn download(
     } else {
         format!("{bid}_{platform}_{filename_version}_{version}.{ext}")
     };
+    let partial_path = staging_path(output.as_deref(), &filename, filename_version);
     let dest = output.unwrap_or_else(|| PathBuf::from(&filename));
-    let partial_path = PathBuf::from(format!("{}.partial", dest.display()));
 
     if partial_path.is_file()
         && let Ok(meta) = std::fs::metadata(&partial_path)
@@ -212,6 +212,15 @@ pub async fn download(
     Ok(())
 }
 
+/// The `.partial` file a download to `output` (or to `filename`) is staged in. A chosen `-o`
+/// path gains the version id, so resuming never splices another build into the file.
+fn staging_path(output: Option<&Path>, filename: &str, version_id: &str) -> PathBuf {
+    match output {
+        Some(dest) => PathBuf::from(format!("{}.{version_id}.partial", dest.display())),
+        None => PathBuf::from(format!("{filename}.partial")),
+    }
+}
+
 async fn purchase_for_download(
     client: &AppleClient,
     app_id: i64,
@@ -229,5 +238,26 @@ async fn purchase_for_download(
         }
         Err(e) if e.is_license_already_exists() => Ok(()),
         Err(e) => Err(e).context("purchase failed"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staging_path_keeps_builds_of_one_output_apart() {
+        assert_eq!(
+            staging_path(Some(Path::new("out/app.ipa")), "unused", "123"),
+            PathBuf::from("out/app.ipa.123.partial")
+        );
+        assert_ne!(
+            staging_path(Some(Path::new("out/app.ipa")), "unused", "123"),
+            staging_path(Some(Path::new("out/app.ipa")), "unused", "456")
+        );
+        assert_eq!(
+            staging_path(None, "com.example_123_1.0.ipa", "123"),
+            PathBuf::from("com.example_123_1.0.ipa.partial")
+        );
     }
 }

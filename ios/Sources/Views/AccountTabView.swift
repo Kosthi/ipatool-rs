@@ -179,17 +179,29 @@ struct AccountTabView: View {
                     .font(.subheadline.monospacedDigit())
             }
 
+            // Clearing the cache deletes `.partial` files, so it waits for running downloads.
             Button {
                 store.clearAssetCache()
             } label: {
                 Label(L10n.tr("account.environment.clear_cache_button"), systemImage: "trash.slash")
             }
+            .disabled(store.hasRunningDownloads)
+
+            if store.hasRunningDownloads {
+                Text(L10n.tr("account.environment.clear_cache_busy_hint"))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
         }
+    }
+
+    private var appVersion: String {
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String).map { "v\($0)" } ?? "—"
     }
 
     private var aboutSection: some View {
         Section(L10n.tr("account.about.section")) {
-            infoRow(title: L10n.tr("account.about.version"), value: "v0.3.1 (Unicorn-TCI Zero-JIT)")
+            infoRow(title: L10n.tr("account.about.version"), value: appVersion)
             infoRow(title: L10n.tr("account.about.engine"), value: "Unicorn 2.1.4 + QEMU TCI (32 MiB TB)")
         }
     }

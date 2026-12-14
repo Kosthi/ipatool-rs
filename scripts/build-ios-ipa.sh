@@ -3,7 +3,8 @@
 # 1. Builds Unicorn 2.1.4 + QEMU TCI static archive (`libunicorn.a`) for iOS arm64
 # 2. Builds `libipatool_ffi.a` (`aarch64-apple-ios`, `--release`)
 # 3. Generates fresh Swift UniFFI bindings (`ios/Generated/ipatool_ffi.swift` & `.h`)
-# 4. Generates `ios/IpatoolIOS.xcodeproj` with XcodeGen and builds `IpatoolIOS.app`
+# 4. Generates `ios/IpatoolIOS.xcodeproj` with XcodeGen and builds `IpatoolIOS.app`, versioned
+#    as the workspace version in `Cargo.toml` (`MARKETING_VERSION`)
 # 5. Applies ad-hoc signature (`codesign --sign -`) and packages `ipatool-ios.ipa`
 
 set -euo pipefail
@@ -23,6 +24,13 @@ for cmd in cargo rustup cmake xcodegen xcodebuild codesign ditto; do
         exit 1
     fi
 done
+
+# The app ships as the workspace version, so the IPA never drifts from the Rust crates.
+APP_VERSION="$(awk -F'"' '/^\[/ { section = $0 } section == "[workspace.package]" && /^version *=/ { print $2; exit }' Cargo.toml)"
+if [[ -z "$APP_VERSION" ]]; then
+    echo "error: could not read [workspace.package] version from Cargo.toml" >&2
+    exit 1
+fi
 
 export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-15.0}"
 UNICORN_OUT_DIR="${UNICORN_TCI_LIB_DIR:-$REPO_ROOT/.cache/unicorn-tci-ios}"
@@ -65,7 +73,7 @@ cargo run -p ipatool-ffi --features bindgen-cli --locked --bin uniffi-bindgen --
 # Remove modulemap so Xcode uses SWIFT_OBJC_BRIDGING_HEADER cleanly across Xcode 15/16
 rm -f "$REPO_ROOT/ios/Generated/"*.modulemap
 
-echo "==> [4/5] Generating Xcode project via XcodeGen & building unsigned Release app"
+echo "==> [4/5] Generating Xcode project via XcodeGen & building unsigned Release app (v$APP_VERSION)"
 xcodegen generate --spec "$REPO_ROOT/ios/project.yml" --project "$REPO_ROOT/ios"
 
 DERIVED_DATA="$REPO_ROOT/build/ios-derived"
@@ -78,6 +86,7 @@ xcodebuild \
     -sdk iphoneos \
     -arch arm64 \
     -derivedDataPath "$DERIVED_DATA" \
+    MARKETING_VERSION="$APP_VERSION" \
     UNICORN_TCI_LIB_DIR="$UNICORN_OUT_DIR" \
     CODE_SIGN_IDENTITY="" \
     CODE_SIGNING_REQUIRED=NO \
@@ -97,6 +106,12 @@ for lang in en zh-Hans; do
         exit 1
     fi
 done
+
+BUILT_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Info.plist")"
+if [[ "$BUILT_VERSION" != "$APP_VERSION" ]]; then
+    echo "error: built app version '$BUILT_VERSION' does not match Cargo.toml version '$APP_VERSION'" >&2
+    exit 1
+fi
 
 echo "==> [5/5] Applying ad-hoc signature & packaging ipatool-ios.ipa"
 codesign --force --deep --sign - "$APP_PATH"

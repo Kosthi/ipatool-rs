@@ -24,6 +24,9 @@ struct DownloadsTabView: View {
                                 ForEach(store.activeDownloads) { task in
                                     ActiveDownloadRow(
                                         task: task,
+                                        onPause: {
+                                            store.pauseActiveDownload(id: task.id)
+                                        },
                                         onResume: {
                                             store.resumeDownload(id: task.id)
                                         },
@@ -110,6 +113,7 @@ struct DownloadsTabView: View {
 
 private struct ActiveDownloadRow: View {
     let task: ActiveDownloadTask
+    let onPause: () -> Void
     let onResume: () -> Void
     let onCancelOrRemove: () -> Void
 
@@ -136,7 +140,17 @@ private struct ActiveDownloadRow: View {
 
                 Spacer()
 
-                if !task.isResumableFailure {
+                if !task.isResumable {
+                    Button {
+                        onPause()
+                    } label: {
+                        Image(systemName: "pause.circle.fill")
+                            .font(.title3)
+                            .foregroundColor(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel(L10n.tr("downloads.active.pause_accessibility"))
+
                     Button(role: .destructive) {
                         onCancelOrRemove()
                     } label: {
@@ -151,8 +165,8 @@ private struct ActiveDownloadRow: View {
 
             if let fraction = task.fractionCompleted {
                 ProgressView(value: fraction, total: 1.0)
-                    .tint(task.isResumableFailure ? .orange : (task.isRetrying ? .orange : .accentColor))
-            } else if !task.isResumableFailure {
+                    .tint(task.isResumable || task.isRetrying ? .orange : .accentColor)
+            } else if !task.isResumable {
                 ProgressView()
             }
 
@@ -168,7 +182,7 @@ private struct ActiveDownloadRow: View {
                     Text(Formatters.bytes(task.receivedBytes))
                         .font(.caption2.monospacedDigit())
                 }
-                if task.bytesPerSec > 0 && !task.isResumableFailure {
+                if task.bytesPerSec > 0 && !task.isResumable {
                     Text("· \(Formatters.speed(task.bytesPerSec))")
                         .font(.caption2.monospacedDigit())
                 }
@@ -181,28 +195,24 @@ private struct ActiveDownloadRow: View {
                     .font(.caption2)
                     .foregroundColor(.red)
                     .fixedSize(horizontal: false, vertical: true)
+            }
 
+            if task.isResumable {
                 HStack(spacing: 8) {
                     Button {
                         onResume()
                     } label: {
-                        Label(
-                            L10n.tr("downloads.active.resume_button"),
-                            systemImage: "arrow.clockwise.circle.fill"
-                        )
-                        .font(.caption.weight(.semibold))
-                        .frame(maxWidth: .infinity)
+                        Label(L10n.tr("common.resume"), systemImage: "arrow.clockwise.circle.fill")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
 
                     Button(role: .destructive) {
                         onCancelOrRemove()
                     } label: {
-                        Label(
-                            L10n.tr("downloads.active.remove_button"),
-                            systemImage: "trash"
-                        )
-                        .font(.caption)
+                        Label(L10n.tr("common.remove"), systemImage: "trash")
+                            .font(.caption)
                     }
                     .buttonStyle(.bordered)
                 }

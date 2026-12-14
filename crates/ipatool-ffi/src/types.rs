@@ -115,6 +115,7 @@ pub struct FfiStorefront {
 }
 
 /// App Store search / lookup result enriched with artwork & metadata for mobile UI.
+/// `price` is in `currency` (an ISO 4217 code such as `USD`) and negative when unknown.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiApp {
     pub id: i64,
@@ -122,6 +123,7 @@ pub struct FfiApp {
     pub name: String,
     pub version: Option<String>,
     pub price: f64,
+    pub currency: Option<String>,
     pub formatted_price: Option<String>,
     pub seller_name: Option<String>,
     pub artwork_url: Option<String>,
@@ -165,6 +167,7 @@ impl FfiApp {
             name: app.name,
             version: app.version,
             price: app.price,
+            currency: str_field(&["currency"]),
             formatted_price: str_field(&["formattedPrice"]),
             seller_name: str_field(&["artistName", "sellerName"]),
             artwork_url: str_field(&["artworkUrl512", "artworkUrl100", "artworkUrl60"]),
@@ -217,6 +220,12 @@ pub struct FfiVersionMetadata {
 pub enum FfiDownloadStage {
     Preparing,
     PurchasingLicense,
+    /// The package is resolved, before any byte is written: `partial_path` is the staging file
+    /// to pass to `discard_partial_path`, and `external_version_id` pins the build on resume.
+    Resolved {
+        external_version_id: Option<String>,
+        partial_path: String,
+    },
     Downloading {
         received_bytes: u64,
         total_bytes: Option<u64>,

@@ -32,14 +32,18 @@ pub enum StoreLocation {
     File(PathBuf),
 }
 
+/// Which store keeps the account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StoreMode {
+pub enum StoreMode {
+    /// The native store, or the credentials file while it fails.
     Auto,
+    /// Only the credentials file.
     File,
 }
 
 impl StoreMode {
-    fn from_env() -> Result<Self, IpaError> {
+    /// The mode `IPATOOL_CREDENTIAL_STORE` selects (`Auto` when unset).
+    pub fn from_env() -> Result<Self, IpaError> {
         Self::parse_env_value(std::env::var_os(STORE_MODE_ENV))
     }
 
@@ -81,20 +85,34 @@ impl NativeStore for PlatformStore {
 }
 
 pub fn store_account(account: &Account) -> Result<StoreLocation, IpaError> {
-    store_account_with(
-        &PlatformStore,
-        StoreMode::from_env()?,
-        &credentials_file(),
-        account,
-    )
+    store_account_in(&data_dir(), StoreMode::from_env()?, account)
 }
 
 pub fn load_account() -> Result<Option<Account>, IpaError> {
-    load_account_with(&PlatformStore, StoreMode::from_env()?, &credentials_file())
+    load_account_in(&data_dir(), StoreMode::from_env()?)
 }
 
 pub fn delete_account() -> Result<(), IpaError> {
-    delete_account_with(&PlatformStore, StoreMode::from_env()?, &credentials_file())
+    delete_account_in(&data_dir(), StoreMode::from_env()?)
+}
+
+/// [`store_account`] with the credentials file kept in `data_dir`.
+pub fn store_account_in(
+    data_dir: &Path,
+    mode: StoreMode,
+    account: &Account,
+) -> Result<StoreLocation, IpaError> {
+    store_account_with(&PlatformStore, mode, &credentials_file(data_dir), account)
+}
+
+/// [`load_account`] with the credentials file kept in `data_dir`.
+pub fn load_account_in(data_dir: &Path, mode: StoreMode) -> Result<Option<Account>, IpaError> {
+    load_account_with(&PlatformStore, mode, &credentials_file(data_dir))
+}
+
+/// [`delete_account`] with the credentials file kept in `data_dir`.
+pub fn delete_account_in(data_dir: &Path, mode: StoreMode) -> Result<(), IpaError> {
+    delete_account_with(&PlatformStore, mode, &credentials_file(data_dir))
 }
 
 fn store_account_with(
@@ -169,8 +187,8 @@ fn from_json(raw: &str) -> Result<Account, IpaError> {
         .map_err(|e| IpaError::Other(format!("failed to parse stored account: {e}")))
 }
 
-fn credentials_file() -> PathBuf {
-    data_dir().join(CREDENTIALS_FILE_NAME)
+fn credentials_file(data_dir: &Path) -> PathBuf {
+    data_dir.join(CREDENTIALS_FILE_NAME)
 }
 
 /// Writes the file, created with `0600` permissions on Unix.
@@ -791,6 +809,24 @@ mod tests {
         delete_account_with(&native, StoreMode::File, &path).unwrap();
         assert!(!path.exists());
         assert_eq!(native.value(), before);
+    }
+
+    #[test]
+    fn file_mode_in_a_data_dir_keeps_the_account_in_that_dir() {
+        let dir = TempDir::new();
+        let account = sample_account("Scoped");
+
+        let location = store_account_in(&dir.0, StoreMode::File, &account).unwrap();
+        assert_eq!(
+            location,
+            StoreLocation::File(dir.0.join(CREDENTIALS_FILE_NAME))
+        );
+        assert_eq!(
+            name_of(load_account_in(&dir.0, StoreMode::File).unwrap()),
+            Some("Scoped".to_string())
+        );
+        delete_account_in(&dir.0, StoreMode::File).unwrap();
+        assert!(load_account_in(&dir.0, StoreMode::File).unwrap().is_none());
     }
 
     #[test]

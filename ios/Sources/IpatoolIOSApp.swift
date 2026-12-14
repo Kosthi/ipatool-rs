@@ -20,7 +20,6 @@ struct IpatoolIOSApp: App {
                 .onChange(of: scenePhase) { newPhase in
                     if newPhase == .active {
                         store.refreshDownloadsAndCache()
-                        otaManager.refreshCapabilities()
                         Task {
                             await otaManager.handleAppDidBecomeActive()
                         }

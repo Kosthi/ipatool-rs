@@ -1350,14 +1350,15 @@ public func FfiConverterTypeFfiOtaServerHandle_lift(_ handle: UInt64) throws -> 
 public protocol IpatoolCoreProtocol: AnyObject, Sendable {
     
     /**
-     * Returns total disk bytes currently occupied by purgeable cached assets (`cache_dir`).
+     * Returns total disk bytes occupied by what `clear_cache` purges: cached assets
+     * (`cache_dir`) and `.partial` files of downloads that are not running.
      */
     func cacheSizeBytes()  -> UInt64
     
     /**
-     * Purges reproducible cached assets under `cache_dir` (and leftover `.partial`/`.part` downloads),
-     * returning the number of bytes freed while preserving credentials, ADI state, OTA Root CA,
-     * and completed downloads.
+     * Purges reproducible cached assets under `cache_dir` and `.partial` files of downloads that
+     * are not running, returning the number of bytes freed while preserving credentials,
+     * ADI state, OTA Root CA, and completed downloads.
      */
     func clearCache() throws  -> UInt64
     
@@ -1377,10 +1378,12 @@ public protocol IpatoolCoreProtocol: AnyObject, Sendable {
     func deviceGuid()  -> String
     
     /**
-     * Discards any `.partial` staging file for an aborted/failed download task when the user
-     * explicitly removes the task from the queue, returning the number of bytes freed.
+     * Discards the `.partial` staging file a download reported in `FfiDownloadStage::Resolved`
+     * when the user removes its task, returning the number of bytes freed. A file its
+     * (cancelled) download is still writing is deleted once that download stops instead.
+     * Only `.partial` files in the downloads folder are touched.
      */
-    func discardPartialDownload(bundleId: String, externalVersionId: String?, platform: FfiPlatform)  -> UInt64
+    func discardPartialPath(partialPath: String)  -> UInt64
     
     /**
      * Acquires download info for `platform` (optionally auto-purchasing a free license), streams
@@ -1421,7 +1424,8 @@ public protocol IpatoolCoreProtocol: AnyObject, Sendable {
     func login(email: String, password: String, authCode: String?) async throws  -> FfiAccountInfo
     
     /**
-     * Signs out of the current Apple ID, clearing Keychain credentials and session cookies.
+     * Signs out of the current Apple ID, clearing Keychain credentials, session cookies,
+     * and any half-finished 2FA sign-in.
      */
     func logout() throws 
     
@@ -1530,7 +1534,8 @@ public convenience init(dataDirOverride: String?, cacheDirOverride: String?)thro
 
     
     /**
-     * Returns total disk bytes currently occupied by purgeable cached assets (`cache_dir`).
+     * Returns total disk bytes occupied by what `clear_cache` purges: cached assets
+     * (`cache_dir`) and `.partial` files of downloads that are not running.
      */
 open func cacheSizeBytes() -> UInt64  {
     return try!  FfiConverterUInt64.lift(try! rustCall() {
@@ -1542,9 +1547,9 @@ open func cacheSizeBytes() -> UInt64  {
 }
     
     /**
-     * Purges reproducible cached assets under `cache_dir` (and leftover `.partial`/`.part` downloads),
-     * returning the number of bytes freed while preserving credentials, ADI state, OTA Root CA,
-     * and completed downloads.
+     * Purges reproducible cached assets under `cache_dir` and `.partial` files of downloads that
+     * are not running, returning the number of bytes freed while preserving credentials,
+     * ADI state, OTA Root CA, and completed downloads.
      */
 open func clearCache()throws  -> UInt64  {
     return try  FfiConverterUInt64.lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
@@ -1592,17 +1597,17 @@ open func deviceGuid() -> String  {
 }
     
     /**
-     * Discards any `.partial` staging file for an aborted/failed download task when the user
-     * explicitly removes the task from the queue, returning the number of bytes freed.
+     * Discards the `.partial` staging file a download reported in `FfiDownloadStage::Resolved`
+     * when the user removes its task, returning the number of bytes freed. A file its
+     * (cancelled) download is still writing is deleted once that download stops instead.
+     * Only `.partial` files in the downloads folder are touched.
      */
-open func discardPartialDownload(bundleId: String, externalVersionId: String?, platform: FfiPlatform) -> UInt64  {
+open func discardPartialPath(partialPath: String) -> UInt64  {
     return try!  FfiConverterUInt64.lift(try! rustCall() {
         uniffiCallStatus in
-    uniffi_ipatool_ffi_fn_method_ipatoolcore_discard_partial_download(
+    uniffi_ipatool_ffi_fn_method_ipatoolcore_discard_partial_path(
             self.uniffiCloneHandle(),
-        FfiConverterString.lower(bundleId),
-        FfiConverterOptionString.lower(externalVersionId),
-        FfiConverterTypeFfiPlatform_lower(platform),uniffiCallStatus
+        FfiConverterString.lower(partialPath),uniffiCallStatus
     )
 })
 }
@@ -1709,7 +1714,8 @@ open func login(email: String, password: String, authCode: String?)async throws 
 }
     
     /**
-     * Signs out of the current Apple ID, clearing Keychain credentials and session cookies.
+     * Signs out of the current Apple ID, clearing Keychain credentials, session cookies,
+     * and any half-finished 2FA sign-in.
      */
 open func logout()throws   {try rustCallWithError(FfiConverterTypeFfiError_lift) {
         uniffiCallStatus in
@@ -1944,6 +1950,7 @@ public func FfiConverterTypeFfiAccountInfo_lift(_ buf: RustBuffer) throws -> Ffi
 
 /**
  * App Store search / lookup result enriched with artwork & metadata for mobile UI.
+ * `price` is in `currency` (an ISO 4217 code such as `USD`) and negative when unknown.
  */
 public struct FfiApp: Equatable, Hashable {
     public var id: Int64
@@ -1951,6 +1958,7 @@ public struct FfiApp: Equatable, Hashable {
     public var name: String
     public var version: String?
     public var price: Double
+    public var currency: String?
     public var formattedPrice: String?
     public var sellerName: String?
     public var artworkUrl: String?
@@ -1965,12 +1973,13 @@ public struct FfiApp: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: Int64, bundleId: String, name: String, version: String?, price: Double, formattedPrice: String?, sellerName: String?, artworkUrl: String?, description: String?, releaseNotes: String?, fileSizeBytes: UInt64?, minimumOsVersion: String?, primaryGenre: String?, averageRating: Double?, currentVersionReleaseDate: String?, platform: FfiPlatform) {
+    public init(id: Int64, bundleId: String, name: String, version: String?, price: Double, currency: String?, formattedPrice: String?, sellerName: String?, artworkUrl: String?, description: String?, releaseNotes: String?, fileSizeBytes: UInt64?, minimumOsVersion: String?, primaryGenre: String?, averageRating: Double?, currentVersionReleaseDate: String?, platform: FfiPlatform) {
         self.id = id
         self.bundleId = bundleId
         self.name = name
         self.version = version
         self.price = price
+        self.currency = currency
         self.formattedPrice = formattedPrice
         self.sellerName = sellerName
         self.artworkUrl = artworkUrl
@@ -2005,6 +2014,7 @@ public struct FfiConverterTypeFfiApp: FfiConverterRustBuffer {
                 name: FfiConverterString.read(from: &buf), 
                 version: FfiConverterOptionString.read(from: &buf), 
                 price: FfiConverterDouble.read(from: &buf), 
+                currency: FfiConverterOptionString.read(from: &buf), 
                 formattedPrice: FfiConverterOptionString.read(from: &buf), 
                 sellerName: FfiConverterOptionString.read(from: &buf), 
                 artworkUrl: FfiConverterOptionString.read(from: &buf), 
@@ -2025,6 +2035,7 @@ public struct FfiConverterTypeFfiApp: FfiConverterRustBuffer {
         FfiConverterString.write(value.name, into: &buf)
         FfiConverterOptionString.write(value.version, into: &buf)
         FfiConverterDouble.write(value.price, into: &buf)
+        FfiConverterOptionString.write(value.currency, into: &buf)
         FfiConverterOptionString.write(value.formattedPrice, into: &buf)
         FfiConverterOptionString.write(value.sellerName, into: &buf)
         FfiConverterOptionString.write(value.artworkUrl, into: &buf)
@@ -2542,6 +2553,12 @@ public enum FfiDownloadStage: Equatable, Hashable {
     
     case preparing
     case purchasingLicense
+    /**
+     * The package is resolved, before any byte is written: `partial_path` is the staging file
+     * to pass to `discard_partial_path`, and `external_version_id` pins the build on resume.
+     */
+    case resolved(externalVersionId: String?, partialPath: String
+    )
     case downloading(receivedBytes: UInt64, totalBytes: UInt64?, bytesPerSec: UInt64
     )
     case retrying(attempt: UInt32, maxRetries: UInt32, receivedBytes: UInt64, totalBytes: UInt64?, reason: String
@@ -2573,15 +2590,18 @@ public struct FfiConverterTypeFfiDownloadStage: FfiConverterRustBuffer {
         
         case 2: return .purchasingLicense
         
-        case 3: return .downloading(receivedBytes: try FfiConverterUInt64.read(from: &buf), totalBytes: try FfiConverterOptionUInt64.read(from: &buf), bytesPerSec: try FfiConverterUInt64.read(from: &buf)
+        case 3: return .resolved(externalVersionId: try FfiConverterOptionString.read(from: &buf), partialPath: try FfiConverterString.read(from: &buf)
         )
         
-        case 4: return .retrying(attempt: try FfiConverterUInt32.read(from: &buf), maxRetries: try FfiConverterUInt32.read(from: &buf), receivedBytes: try FfiConverterUInt64.read(from: &buf), totalBytes: try FfiConverterOptionUInt64.read(from: &buf), reason: try FfiConverterString.read(from: &buf)
+        case 4: return .downloading(receivedBytes: try FfiConverterUInt64.read(from: &buf), totalBytes: try FfiConverterOptionUInt64.read(from: &buf), bytesPerSec: try FfiConverterUInt64.read(from: &buf)
         )
         
-        case 5: return .patching
+        case 5: return .retrying(attempt: try FfiConverterUInt32.read(from: &buf), maxRetries: try FfiConverterUInt32.read(from: &buf), receivedBytes: try FfiConverterUInt64.read(from: &buf), totalBytes: try FfiConverterOptionUInt64.read(from: &buf), reason: try FfiConverterString.read(from: &buf)
+        )
         
-        case 6: return .completed
+        case 6: return .patching
+        
+        case 7: return .completed
         
         default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -2599,15 +2619,21 @@ public struct FfiConverterTypeFfiDownloadStage: FfiConverterRustBuffer {
             writeInt(&buf, Int32(2))
         
         
-        case let .downloading(receivedBytes,totalBytes,bytesPerSec):
+        case let .resolved(externalVersionId,partialPath):
             writeInt(&buf, Int32(3))
+            FfiConverterOptionString.write(externalVersionId, into: &buf)
+            FfiConverterString.write(partialPath, into: &buf)
+            
+        
+        case let .downloading(receivedBytes,totalBytes,bytesPerSec):
+            writeInt(&buf, Int32(4))
             FfiConverterUInt64.write(receivedBytes, into: &buf)
             FfiConverterOptionUInt64.write(totalBytes, into: &buf)
             FfiConverterUInt64.write(bytesPerSec, into: &buf)
             
         
         case let .retrying(attempt,maxRetries,receivedBytes,totalBytes,reason):
-            writeInt(&buf, Int32(4))
+            writeInt(&buf, Int32(5))
             FfiConverterUInt32.write(attempt, into: &buf)
             FfiConverterUInt32.write(maxRetries, into: &buf)
             FfiConverterUInt64.write(receivedBytes, into: &buf)
@@ -2616,11 +2642,11 @@ public struct FfiConverterTypeFfiDownloadStage: FfiConverterRustBuffer {
             
         
         case .patching:
-            writeInt(&buf, Int32(5))
+            writeInt(&buf, Int32(6))
         
         
         case .completed:
-            writeInt(&buf, Int32(6))
+            writeInt(&buf, Int32(7))
         
         }
     }
@@ -3445,10 +3471,10 @@ private let initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
-    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_cache_size_bytes() != 13841) {
+    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_cache_size_bytes() != 49093) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_clear_cache() != 55329) {
+    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_clear_cache() != 5028) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_current_account() != 33863) {
@@ -3460,7 +3486,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_device_guid() != 45702) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_discard_partial_download() != 52803) {
+    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_discard_partial_path() != 18012) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_download_ipa() != 38423) {
@@ -3478,7 +3504,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_login() != 6194) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_logout() != 17904) {
+    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_logout() != 9296) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_lookup_app() != 52638) {

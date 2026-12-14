@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::client::AppleClient;
 use crate::error::ClientError;
-use crate::model::app::{App, SearchResponse};
+use crate::model::app::{App, SearchResponse, UNKNOWN_PRICE};
 use crate::model::platform::Platform;
 
 const SEARCH_URL: &str = "https://itunes.apple.com/search";
@@ -111,19 +111,15 @@ fn app_supports_appletv(app: &App) -> bool {
         return true;
     }
 
-    let Some(devices) = app
-        .extra
+    app.extra
         .get("supportedDevices")
         .and_then(serde_json::Value::as_array)
-    else {
-        // Synthetic / minimal test fixtures omit `supportedDevices`; retain them.
-        return true;
-    };
-
-    devices.iter().any(|v| {
-        v.as_str()
-            .is_some_and(|dev| dev.to_ascii_lowercase().starts_with("appletv"))
-    })
+        .is_some_and(|devices| {
+            devices.iter().any(|v| {
+                v.as_str()
+                    .is_some_and(|dev| dev.to_ascii_lowercase().starts_with("appletv"))
+            })
+        })
 }
 
 fn app_declares_native_vision_device(app: &App) -> bool {
@@ -230,6 +226,8 @@ fn parse_vision_storefront_search(body: &[u8], limit: usize) -> Option<Vec<App>>
                 }
                 seen.insert(app_id);
 
+                // A stub only stands in when the iTunes lookup cannot hydrate it, so its price
+                // is unknown (`-1.0`), never "free".
                 apps.push(App {
                     id: app_id,
                     bundle_id: lockup
@@ -243,7 +241,7 @@ fn parse_vision_storefront_search(body: &[u8], limit: usize) -> Option<Vec<App>>
                         .unwrap_or_default()
                         .to_string(),
                     version: None,
-                    price: 0.0,
+                    price: UNKNOWN_PRICE,
                     extra: HashMap::new(),
                 });
 
@@ -403,7 +401,20 @@ mod tests {
             )]),
         };
 
-        let filtered = filter_and_rank_results(vec![ios_only, tv_supported], Platform::AppleTV, 10);
+        let no_device_list = App {
+            id: 3,
+            bundle_id: "com.example.unknown".into(),
+            name: "No Device List".into(),
+            version: Some("1.0".into()),
+            price: 0.0,
+            extra: HashMap::new(),
+        };
+
+        let filtered = filter_and_rank_results(
+            vec![ios_only, tv_supported, no_device_list],
+            Platform::AppleTV,
+            10,
+        );
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].id, 2);
     }
@@ -421,6 +432,9 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].id, 6451026544);
         assert_eq!(parsed[0].bundle_id, "com.apple.encounterdinosaurs");
+        // An unhydrated stub must never read as a free app.
+        assert_eq!(parsed[0].price, UNKNOWN_PRICE);
+        assert_eq!(parsed[0].price_label(), "?");
 
         let json: serde_json::Value =
             serde_json::from_slice(extract_serialized_server_data(html).unwrap()).unwrap();

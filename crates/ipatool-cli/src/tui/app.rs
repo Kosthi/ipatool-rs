@@ -64,6 +64,16 @@ pub enum DownloadStage {
     Cancelled,
 }
 
+impl DownloadStage {
+    /// Whether a worker is (or is about to be) running for the download.
+    pub fn is_active(self) -> bool {
+        matches!(
+            self,
+            Self::Queued | Self::Purchasing | Self::Downloading | Self::Retrying | Self::Patching
+        )
+    }
+}
+
 impl std::fmt::Display for DownloadStage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -90,6 +100,8 @@ pub struct DownloadTask {
     pub total: u64,
     pub output_path: Option<PathBuf>,
     pub partial_path: Option<PathBuf>,
+    /// The build being downloaded, so a resume continues the same one.
+    pub external_version_id: Option<String>,
     pub auto_install: bool,
     pub retry_status: Option<String>,
     pub error: Option<String>,

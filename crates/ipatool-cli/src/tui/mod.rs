@@ -7,7 +7,7 @@ pub mod tabs;
 pub mod theme;
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -208,6 +208,16 @@ async fn process_action(app: &mut App_, action: Action) {
         Action::ResumeDownload(id) => {
             resume_download(app, id);
         }
+        Action::DownloadResolved {
+            id,
+            partial_path,
+            external_version_id,
+        } => {
+            if let Some(dl) = app.download_by_id_mut(id) {
+                dl.partial_path = Some(partial_path);
+                dl.external_version_id = external_version_id;
+            }
+        }
         Action::DownloadProgress {
             id,
             stage,
@@ -321,18 +331,11 @@ async fn process_action(app: &mut App_, action: Action) {
             }
 
             // 1. If an active download is already running for this app+platform, mark it for auto-install.
-            if let Some(active_dl) = app.downloads.iter_mut().find(|d| {
-                d.app_id == selected.id
-                    && d.platform == platform
-                    && matches!(
-                        d.stage,
-                        DownloadStage::Queued
-                            | DownloadStage::Purchasing
-                            | DownloadStage::Downloading
-                            | DownloadStage::Retrying
-                            | DownloadStage::Patching
-                    )
-            }) {
+            if let Some(active_dl) = app
+                .downloads
+                .iter_mut()
+                .find(|d| d.app_id == selected.id && d.platform == platform && d.stage.is_active())
+            {
                 active_dl.auto_install = true;
                 app.status_message = format!(
                     "OTA QR code will open automatically once {} finishes downloading",
@@ -358,19 +361,14 @@ async fn process_action(app: &mut App_, action: Action) {
                 return;
             }
 
-            // 3. Check if the default filename already exists on disk
-            if let Some(ref ver) = selected.version {
-                let candidate = default_download_dest(
-                    &selected.bundle_id,
-                    selected.id,
-                    ver,
-                    platform,
-                    PackageFormat::Ipa,
-                );
-                if candidate.is_file() {
-                    spawn_ota_install(app, candidate);
-                    return;
-                }
+            // 3. Reuse a package of this version saved earlier in the current directory
+            if let Some(saved) = selected
+                .version
+                .as_deref()
+                .and_then(|ver| find_saved_ipa(Path::new("."), &selected.bundle_id, ver, platform))
+            {
+                spawn_ota_install(app, saved);
+                return;
             }
 
             // 4. Otherwise download and auto-open OTA QR code upon completion
@@ -698,19 +696,49 @@ fn non_ios_ota_hint(platform: Platform, saved_path: Option<&std::path::Path>) ->
     }
 }
 
+/// Names a package like `ipatool download` does: bundle id, platform, version id, version.
 fn default_download_dest(
     bundle_id: &str,
-    app_id: i64,
+    version_id: &str,
     version: &str,
     platform: Platform,
     format: PackageFormat,
 ) -> PathBuf {
     let ext = format.extension();
     if platform == Platform::IPhone {
-        PathBuf::from(format!("{bundle_id}_{app_id}_{version}.{ext}"))
+        PathBuf::from(format!("{bundle_id}_{version_id}_{version}.{ext}"))
     } else {
-        PathBuf::from(format!("{bundle_id}_{platform}_{app_id}_{version}.{ext}"))
+        PathBuf::from(format!(
+            "{bundle_id}_{platform}_{version_id}_{version}.{ext}"
+        ))
     }
+}
+
+/// Finds an `.ipa` in `dir` named by [`default_download_dest`] for `bundle_id` at `version`.
+fn find_saved_ipa(
+    dir: &Path,
+    bundle_id: &str,
+    version: &str,
+    platform: Platform,
+) -> Option<PathBuf> {
+    let prefix = if platform == Platform::IPhone {
+        format!("{bundle_id}_")
+    } else {
+        format!("{bundle_id}_{platform}_")
+    };
+    let suffix = format!("_{version}.ipa");
+    let is_version_id =
+        |id: &str| id == "latest" || (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()));
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str()?.strip_prefix(&prefix)?.strip_suffix(&suffix))
+                .is_some_and(is_version_id)
+                && path.is_file()
+        })
 }
 
 fn ui(f: &mut ratatui::Frame, app: &mut App_) {
@@ -893,6 +921,7 @@ async fn run_download_task(
     bundle_id: String,
     app_name: String,
     platform: Platform,
+    external_version_id: Option<String>,
     account: ipatool_core::model::Account,
     tx: mpsc::UnboundedSender<Action>,
     id: usize,
@@ -900,7 +929,17 @@ async fn run_download_task(
 ) {
     let mut account = account;
 
-    let item = match acquire_download_item(&client, app_id, platform, &mut account, &tx, id).await {
+    let item = match acquire_download_item(
+        &client,
+        app_id,
+        platform,
+        external_version_id.as_deref(),
+        &mut account,
+        &tx,
+        id,
+    )
+    .await
+    {
         Ok(item) => item,
         Err(e) => {
             tx.send(Action::DownloadError { id, error: e }).ok();
@@ -926,8 +965,22 @@ async fn run_download_task(
         .and_then(|v| v.as_string())
         .unwrap_or("unknown");
 
-    let dest = default_download_dest(&bundle_id, app_id, version, platform, package_format);
+    // Pin the build, so URL refreshes and resumes never splice another build into the file.
+    let version_id = external_version_id.or_else(|| item.latest_external_version_id());
+    let dest = default_download_dest(
+        &bundle_id,
+        version_id.as_deref().unwrap_or("latest"),
+        version,
+        platform,
+        package_format,
+    );
     let partial_path = PathBuf::from(format!("{}.partial", dest.display()));
+    tx.send(Action::DownloadResolved {
+        id,
+        partial_path: partial_path.clone(),
+        external_version_id: version_id.clone(),
+    })
+    .ok();
 
     tx.send(Action::StatusMessage(format!(
         "Downloading {app_name} ({}) — see Downloads tab",
@@ -941,7 +994,7 @@ async fn run_download_task(
     };
     let refresh_client = Arc::clone(&client);
     let refresh_account = account.clone();
-    let refresh_ver = item.latest_external_version_id();
+    let refresh_ver = version_id;
     let policy = DownloadRetryPolicy::default();
 
     let stream_res = download_file_resumable(
@@ -1094,6 +1147,17 @@ fn enqueue_download(
         return;
     }
 
+    // One worker per app + platform: a second one would write the same `.partial` file.
+    if let Some(active) = app
+        .downloads
+        .iter_mut()
+        .find(|d| d.app_id == app_id && d.platform == platform && d.stage.is_active())
+    {
+        active.auto_install |= auto_install;
+        app.status_message = format!("{app_name} is already downloading — see Downloads tab");
+        return;
+    }
+
     // If a Failed/Cancelled task already exists for the same app + platform, resume it in place!
     if let Some(existing_id) = app
         .downloads
@@ -1115,17 +1179,6 @@ fn enqueue_download(
     let cancel_token = CancellationToken::new();
     let id = app.next_download_id;
     app.next_download_id += 1;
-    let partial_hint = PathBuf::from(format!(
-        "{}.partial",
-        default_download_dest(
-            &bundle_id,
-            app_id,
-            "unknown",
-            platform,
-            platform.package_format()
-        )
-        .display()
-    ));
 
     app.downloads.push(app::DownloadTask {
         id,
@@ -1137,7 +1190,8 @@ fn enqueue_download(
         progress: 0,
         total: 0,
         output_path: None,
-        partial_path: Some(partial_hint),
+        partial_path: None,
+        external_version_id: None,
         auto_install,
         retry_status: None,
         error: None,
@@ -1154,7 +1208,16 @@ fn enqueue_download(
         )
     };
 
-    spawn_download_worker(app, id, app_id, bundle_id, app_name, platform, cancel_token);
+    spawn_download_worker(
+        app,
+        id,
+        app_id,
+        bundle_id,
+        app_name,
+        platform,
+        None,
+        cancel_token,
+    );
 }
 
 fn resume_download(app: &mut App_, id: usize) {
@@ -1180,11 +1243,22 @@ fn resume_download(app: &mut App_, id: usize) {
     let bundle_id = dl.bundle_id.clone();
     let app_name = dl.app_name.clone();
     let platform = dl.platform;
+    let external_version_id = dl.external_version_id.clone();
 
     app.status_message = format!("Resuming {app_name} ({})...", platform.display_name());
-    spawn_download_worker(app, id, app_id, bundle_id, app_name, platform, cancel_token);
+    spawn_download_worker(
+        app,
+        id,
+        app_id,
+        bundle_id,
+        app_name,
+        platform,
+        external_version_id,
+        cancel_token,
+    );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_download_worker(
     app: &App_,
     id: usize,
@@ -1192,6 +1266,7 @@ fn spawn_download_worker(
     bundle_id: String,
     app_name: String,
     platform: Platform,
+    external_version_id: Option<String>,
     cancel_token: CancellationToken,
 ) {
     let client = Arc::clone(&app.client);
@@ -1214,6 +1289,7 @@ fn spawn_download_worker(
             bundle_id,
             app_name,
             platform,
+            external_version_id,
             account,
             tx,
             id,
@@ -1267,6 +1343,7 @@ async fn acquire_download_item(
     client: &Arc<Mutex<AppleClient>>,
     app_id: i64,
     platform: Platform,
+    external_version_id: Option<&str>,
     account: &mut ipatool_core::model::Account,
     tx: &mpsc::UnboundedSender<Action>,
     id: usize,
@@ -1279,7 +1356,11 @@ async fn acquire_download_item(
         let result = {
             let c = client.lock().await;
             ipatool_core::api::download::get_download_info_for_platform(
-                &c, app_id, account, None, platform,
+                &c,
+                app_id,
+                account,
+                external_version_id,
+                platform,
             )
             .await
         };

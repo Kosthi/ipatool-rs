@@ -31,7 +31,8 @@ targets:
           - en
           - zh-Hans
         CFBundleDisplayName: ipatool
-        CFBundleShortVersionString: "0.3.1"
+        # The workspace version from Cargo.toml, passed in by scripts/build-ios-ipa.sh.
+        CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: "1"
         LSRequiresIPhoneOS: true
         UILaunchScreen: {}
@@ -46,8 +47,6 @@ targets:
           - UIInterfaceOrientationLandscapeRight
         LSApplicationQueriesSchemes:
           - apple-magnifier
-        UIFileSharingEnabled: true
-        LSSupportsOpeningDocumentsInPlace: true
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
     settings:

@@ -29,6 +29,12 @@ pub enum Action {
         auto_install: bool,
     },
     ResumeDownload(usize),
+    /// The worker knows which build it downloads and where it stages it.
+    DownloadResolved {
+        id: usize,
+        partial_path: PathBuf,
+        external_version_id: Option<String>,
+    },
     DownloadProgress {
         id: usize,
         stage: DownloadStage,

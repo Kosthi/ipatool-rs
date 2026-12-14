@@ -39,8 +39,9 @@ impl DownloadItem {
     /// Determines the actual deliverable archive format (`ipa` vs `pkg`) for this download item.
     ///
     /// Native macOS App Store packages arrive as `.pkg` (XAR) installers (often carrying `dpInfo`
-    /// instead of mobile `sinf` blobs), whereas iOS apps offered on Apple Silicon Macs arrive as
-    /// mobile `.ipa` archives with `SC_Info/*.sinf`.
+    /// instead of mobile `sinf` blobs). iPhone/iPad apps offered on Apple silicon Macs arrive as
+    /// mobile `.ipa` archives instead; those are rejected for macOS before any byte is downloaded,
+    /// since they are fetched through the iPhone/iPad platforms.
     pub fn resolved_package_format(
         &self,
         requested_platform: Platform,
@@ -77,32 +78,10 @@ impl DownloadItem {
                 } else {
                     product_type.eq_ignore_ascii_case("ios-app")
                 };
-                let mac_meta = if !software_platform.is_empty() {
-                    software_platform.eq_ignore_ascii_case("macos")
-                } else {
-                    product_type.eq_ignore_ascii_case("mac-os-app")
-                };
-
-                let has_mobile_sinf_evidence = self
+                let has_mobile_sinfs = self
                     .sinfs
                     .iter()
                     .any(|s| !s.sinf.is_empty() && s.dp_info.is_empty());
-                let all_mobile_sinfs = !self.sinfs.is_empty()
-                    && self
-                        .sinfs
-                        .iter()
-                        .all(|s| !s.sinf.is_empty() && s.dp_info.is_empty());
-                let has_mac_dp_info = self.sinfs.iter().any(|s| !s.dp_info.is_empty());
-
-                if (mobile_meta && has_mac_dp_info)
-                    || (mac_meta && has_mobile_sinf_evidence)
-                    || (has_mobile_sinf_evidence && has_mac_dp_info)
-                {
-                    return Err(ClientError::UnexpectedResponse(
-                        "download response contains conflicting macOS/iOS package metadata".into(),
-                    ));
-                }
-
                 let url_looks_pkg = self
                     .url
                     .split('?')
@@ -111,16 +90,14 @@ impl DownloadItem {
                     .to_ascii_lowercase()
                     .ends_with(".pkg");
 
-                if !url_looks_pkg && (mobile_meta || has_mobile_sinf_evidence) {
-                    if !all_mobile_sinfs {
-                        return Err(ClientError::UnexpectedResponse(
-                            "download response missing mobile sinf data for iOS-on-Mac package"
-                                .into(),
-                        ));
-                    }
-                    return Ok(PackageFormat::Ipa);
+                if mobile_meta || (!url_looks_pkg && has_mobile_sinfs) {
+                    return Err(ClientError::UnexpectedResponse(
+                        "App Store returned an iPhone/iPad package for the requested macOS platform; \
+                         iOS apps offered on Apple silicon Macs must be downloaded with \
+                         --platform iphone or --platform ipad"
+                            .into(),
+                    ));
                 }
-
                 Ok(PackageFormat::Pkg)
             }
         }
@@ -204,7 +181,7 @@ async fn try_get_download_info(
     external_version_id: Option<&str>,
     platform: Platform,
 ) -> Result<DownloadItem, ClientError> {
-    let dict = fetch_download_product_dict_for_platform(
+    let (dict, pinned_version) = fetch_download_product_dict_for_platform(
         client,
         app_id,
         account,
@@ -214,7 +191,31 @@ async fn try_get_download_info(
     .await?;
     let item = download_item_from_response_dict(&dict)?;
     let _ = item.resolved_package_format(platform)?;
+    if platform == Platform::AppleTV && pinned_version.is_none() {
+        preflight_tvos_slice(client.http(), &item.url).await?;
+    }
     Ok(item)
+}
+
+/// An unpinned tvOS request (a delisted app with no catalog version to pin) can be served the
+/// iOS slice of a universal app. Reads the remote `Info.plist` over HTTP `Range` so a wrong
+/// slice is rejected before the whole package is downloaded. If the preflight itself fails,
+/// the slice is still verified after the download.
+async fn preflight_tvos_slice(http: &reqwest::Client, url: &str) -> Result<(), ClientError> {
+    match crate::ipa::partial_zip::read_remote_info_plist(http, url).await {
+        Ok(info) if !Platform::AppleTV.matches_info_plist_slice(&info.plist) => {
+            let detected = Platform::detect_from_info_plist(&info.plist)
+                .map_or("unknown", Platform::display_name);
+            Err(ClientError::UnexpectedResponse(format!(
+                "App Store offered the {detected} slice of this app instead of tvOS"
+            )))
+        }
+        Ok(_) => Ok(()),
+        Err(err) => {
+            tracing::debug!("tvOS slice preflight failed ({err}); verifying after download");
+            Ok(())
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -242,15 +243,18 @@ pub(crate) async fn fetch_download_product_dict(
         Platform::IPhone,
     )
     .await
+    .map(|(dict, _)| dict)
 }
 
+/// Returns the commerce response along with the `externalVersionId` the request was pinned to
+/// (`None` when no platform-specific version could be resolved).
 pub(crate) async fn fetch_download_product_dict_for_platform(
     client: &AppleClient,
     app_id: i64,
     account: &Account,
     external_version_id: Option<&str>,
     platform: Platform,
-) -> Result<HashMap<String, plist::Value>, ClientError> {
+) -> Result<(HashMap<String, plist::Value>, Option<String>), ClientError> {
     // Universal App Store listings share a single `app_id` across iOS, tvOS, macOS, and visionOS;
     // unpinned `volumeStoreDownloadProduct` calls default to the iOS slice. Pre-resolve the
     // platform-specific `externalVersionId` for non-iOS platforms when unpinned.
@@ -287,7 +291,7 @@ pub(crate) async fn fetch_download_product_dict_for_platform(
     };
 
     if !is_empty_download_response(&dict) && !is_unavailable_download_response(&dict) {
-        return Ok(dict);
+        return Ok((dict, pre_pinned_version));
     }
 
     tracing::debug!(
@@ -298,7 +302,7 @@ pub(crate) async fn fetch_download_product_dict_for_platform(
 
     let bag = crate::api::bag::fetch_bag(client).await?;
     let Some(redownload_base) = bag.redownload_url else {
-        return Ok(dict);
+        return Ok((dict, pre_pinned_version));
     };
 
     let resolved_version = match pre_pinned_version {
@@ -340,14 +344,14 @@ pub(crate) async fn fetch_download_product_dict_for_platform(
         .await?
         {
             normalize_download_failure(&mut update_dict);
-            return Ok(update_dict);
+            return Ok((update_dict, resolved_version));
         }
     }
 
     match outcome {
         CommerceOutcome::Dict(mut redownload_dict) => {
             normalize_download_failure(&mut redownload_dict);
-            Ok(redownload_dict)
+            Ok((redownload_dict, resolved_version))
         }
         CommerceOutcome::EmptyHttp403 => {
             normalize_download_failure(&mut dict);
@@ -707,9 +711,7 @@ async fn lookup_latest_platform_external_version_id(
             {
                 return Ok(Some(ext_id));
             }
-            Err(ClientError::UnexpectedResponse(format!(
-                "could not resolve latest macOS externalVersionId for app {app_id} in storefront {cc}"
-            )))
+            Err(unresolved_platform_version_error(app_id, &cc, platform))
         }
         Platform::VisionOS => {
             // Prefer the native `platform=vision` storefront `purchaseConfiguration` so universal
@@ -724,11 +726,19 @@ async fn lookup_latest_platform_external_version_id(
             {
                 return Ok(Some(ext_id));
             }
-            Err(ClientError::UnexpectedResponse(format!(
-                "could not resolve latest visionOS externalVersionId for app {app_id} in storefront {cc}"
-            )))
+            Err(unresolved_platform_version_error(app_id, &cc, platform))
         }
     }
+}
+
+/// A delisted macOS/visionOS app has no public catalog entry to pin its slice from. Downloading
+/// it unpinned would silently fetch the iOS slice of a universal app, so ask for the version.
+fn unresolved_platform_version_error(app_id: i64, cc: &str, platform: Platform) -> ClientError {
+    ClientError::UnexpectedResponse(format!(
+        "could not resolve the latest {} version of app {app_id} in storefront {cc}; \
+         if the app is no longer listed publicly, pass its version id explicitly with --version-id",
+        platform.display_name()
+    ))
 }
 
 async fn query_uclient_mdm_version(
@@ -1074,6 +1084,12 @@ where
     let mut known_total: Option<u64> = None;
     let mut attempt = 0u32;
     let mut range_416_reset_done = false;
+    // Largest `.partial` size reached so far. An interruption that grew the file past it earns
+    // a fresh retry budget, so steady progress over a flaky network is never cut short, while a
+    // server that keeps rewriting the same bytes still runs out of retries.
+    let mut high_water_mark = file_len_or_zero(partial_path).await;
+    // Offset of the last signed-URL refresh: the first refresh at an offset is free.
+    let mut url_refreshed_at: Option<u64> = None;
 
     loop {
         if cancel.is_cancelled() {
@@ -1141,24 +1157,22 @@ where
 
         let status = resp.status();
 
-        // 1. Handle HTTP 416 Range Not Satisfiable (already fully downloaded, or oversized `.partial`).
+        // 1. Handle HTTP 416 Range Not Satisfiable. Only a `Content-Range: bytes */<total>` equal
+        //    to the local size proves the `.partial` is complete; anything else must not be
+        //    finalized as a (possibly truncated) package.
         if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && existing_size > 0 {
             match parse_content_range_unsatisfied_total(resp.headers()) {
-                Some(remote_total) if remote_total > 0 && existing_size > remote_total => {
-                    if !range_416_reset_done {
-                        range_416_reset_done = true;
-                        tracing::warn!(
-                            existing_size,
-                            remote_total,
-                            "local partial file exceeds remote resource length; resetting from byte 0"
-                        );
-                        truncate_file_to_zero(partial_path).await?;
-                        known_total = Some(remote_total);
-                        continue;
-                    }
+                Some(remote_total) if remote_total > 0 && existing_size == remote_total => {
+                    on_event(DownloadStreamEvent::Progress {
+                        received_bytes: existing_size,
+                        total_bytes: Some(remote_total),
+                        bytes_per_sec: 0,
+                        resumed_from_bytes: existing_size,
+                    });
+                    return Ok(existing_size);
                 }
-                Some(remote_total) if existing_size < remote_total => {
-                    // Broken server rejected valid range; fall through to retry.
+                Some(remote_total) if remote_total > 0 && existing_size < remote_total => {
+                    // Broken server rejected a valid range; retry.
                     wait_or_fail_retry(
                         &mut attempt,
                         policy,
@@ -1171,37 +1185,56 @@ where
                     .await?;
                     continue;
                 }
-                maybe_total => {
-                    let final_total = maybe_total.or(Some(existing_size));
-                    on_event(DownloadStreamEvent::Progress {
-                        received_bytes: existing_size,
-                        total_bytes: final_total,
-                        bytes_per_sec: 0,
-                        resumed_from_bytes: existing_size,
-                    });
-                    return Ok(existing_size);
+                // Oversized `.partial`, or no usable total: restart from byte 0 once.
+                remote_total if !range_416_reset_done => {
+                    range_416_reset_done = true;
+                    tracing::warn!(
+                        existing_size,
+                        ?remote_total,
+                        "CDN rejected Range without confirming completion; resetting from byte 0"
+                    );
+                    truncate_file_to_zero(partial_path).await?;
+                    known_total = remote_total.filter(|&total| total > 0);
+                    continue;
+                }
+                _ => {
+                    wait_or_fail_retry(
+                        &mut attempt,
+                        policy,
+                        partial_path,
+                        known_total,
+                        format!("CDN rejected Range at {existing_size} (HTTP 416)"),
+                        cancel,
+                        &mut on_event,
+                    )
+                    .await?;
+                    continue;
                 }
             }
         }
 
-        // 2. Handle expired or IP-bound signed CDN URLs (`401`, `403`, `410`) by refreshing URL.
+        // 2. Handle expired or IP-bound signed CDN URLs (`401`, `403`, `410`) by refreshing the
+        //    URL. The first refresh at an offset is free, so a single network handoff does not
+        //    burn a retry; a refreshed URL rejected again at the same offset spends the budget.
         if matches!(
             status,
             reqwest::StatusCode::UNAUTHORIZED
                 | reqwest::StatusCode::FORBIDDEN
                 | reqwest::StatusCode::GONE
         ) {
-            let reason = format!("signed CDN URL expired or rejected (HTTP {status})");
-            wait_or_fail_retry(
-                &mut attempt,
-                policy,
-                partial_path,
-                known_total,
-                reason.clone(),
-                cancel,
-                &mut on_event,
-            )
-            .await?;
+            if url_refreshed_at == Some(existing_size) {
+                wait_or_fail_retry(
+                    &mut attempt,
+                    policy,
+                    partial_path,
+                    known_total,
+                    format!("signed CDN URL expired or rejected (HTTP {status})"),
+                    cancel,
+                    &mut on_event,
+                )
+                .await?;
+            }
+            url_refreshed_at = Some(existing_size);
 
             match refresh_url().await {
                 Ok(Some(fresh_url)) if !fresh_url.is_empty() => {
@@ -1209,6 +1242,10 @@ where
                     current_url = fresh_url;
                 }
                 Ok(_) => {}
+                // The session or license is gone: retrying the dead URL cannot succeed.
+                Err(err) if err.is_token_expired() || err.is_license_not_found() => {
+                    return Err(DownloadTransferError::Fatal(err));
+                }
                 Err(refresh_err) => {
                     tracing::warn!("failed to refresh CDN URL during retry: {refresh_err}");
                 }
@@ -1402,6 +1439,10 @@ where
         drop(file);
 
         if let Some(reason) = stream_interruption {
+            if received_bytes > high_water_mark {
+                high_water_mark = received_bytes;
+                attempt = 0;
+            }
             wait_or_fail_retry(
                 &mut attempt,
                 policy,
@@ -1860,6 +1901,32 @@ mod tests {
     }
 
     #[test]
+    fn macos_rejects_ios_on_mac_package_before_download() {
+        let mut metadata = plist::Dictionary::new();
+        metadata.insert(
+            "software-platform".into(),
+            plist::Value::String("ios".into()),
+        );
+        let mut item = sample_download_item();
+        if let plist::Value::Dictionary(dict) = &mut item {
+            dict.insert("metadata".into(), plist::Value::Dictionary(metadata));
+        }
+        let with_meta: DownloadItem = plist::from_value(&item).unwrap();
+        let err = with_meta
+            .resolved_package_format(Platform::MacOS)
+            .unwrap_err();
+        assert!(err.to_string().contains("--platform iphone"), "{err}");
+
+        // Mobile `sinf` blobs on a non-`.pkg` URL give it away even without metadata.
+        let bare: DownloadItem = plist::from_value(&sample_download_item()).unwrap();
+        assert!(bare.resolved_package_format(Platform::MacOS).is_err());
+        assert_eq!(
+            bare.resolved_package_format(Platform::IPad).unwrap(),
+            PackageFormat::Ipa
+        );
+    }
+
+    #[test]
     fn extracts_catalog_external_version_ids_for_ios_tvos_and_macos() {
         let tv_json = serde_json::json!({
             "data": [{
@@ -2258,5 +2325,354 @@ mod tests {
         assert_eq!(written, payload.len() as u64);
         assert_eq!(tokio::fs::read(&part_path).await.unwrap(), *payload);
         let _ = tokio::fs::remove_file(&part_path).await;
+    }
+
+    /// Answers each connection with `respond(call_index, path, range_start)`, the raw bytes
+    /// written before the socket is closed. Returns the address and a request counter.
+    async fn spawn_scripted_server<F>(respond: F) -> (std::net::SocketAddr, Arc<AtomicUsize>)
+    where
+        F: Fn(usize, &str, Option<u64>) -> Vec<u8> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let srv_hits = Arc::clone(&hits);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let head = read_http_head(&mut sock).await;
+                let (path, range_start) = parse_request_head(&head);
+                let call = srv_hits.fetch_add(1, Ordering::SeqCst);
+                let _ = sock.write_all(&respond(call, &path, range_start)).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (addr, hits)
+    }
+
+    /// `200 OK` advertising the whole payload, cut off after `body_end` bytes.
+    fn full_response(payload: &[u8], body_end: usize) -> Vec<u8> {
+        let mut out = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        )
+        .into_bytes();
+        out.extend_from_slice(&payload[..body_end]);
+        out
+    }
+
+    /// `206 Partial Content` advertising `start..`, cut off after `body_end` bytes.
+    fn partial_response(payload: &[u8], start: usize, body_end: usize) -> Vec<u8> {
+        let mut out = format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{}/{}\r\nConnection: close\r\n\r\n",
+            payload.len() - start,
+            payload.len() - 1,
+            payload.len()
+        )
+        .into_bytes();
+        out.extend_from_slice(&payload[start..body_end]);
+        out
+    }
+
+    fn status_response(status_line: &str, extra_headers: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 {status_line}\r\n{extra_headers}Content-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes()
+    }
+
+    #[tokio::test]
+    async fn steady_progress_across_many_drops_resets_the_retry_budget() {
+        let payload: Arc<Vec<u8>> = Arc::new((0..32_768u32).map(|i| (i % 241) as u8).collect());
+        let srv_payload = Arc::clone(&payload);
+        // Every response delivers only 4 KiB of the requested range before dropping.
+        let (addr, hits) = spawn_scripted_server(move |_, _, range_start| {
+            let start = range_start.unwrap_or(0) as usize;
+            let end = (start + 4_096).min(srv_payload.len());
+            partial_response(&srv_payload, start, end)
+        })
+        .await;
+
+        let part_path = temp_download_path("steady-progress");
+        let written = download_file_resumable(
+            &reqwest::Client::new(),
+            &format!("http://{addr}/app.ipa"),
+            &part_path,
+            &fast_test_policy(1),
+            &CancellationToken::new(),
+            || async { Ok(None) },
+            |_| {},
+        )
+        .await
+        .expect("7 drops with a budget of 1 retry still complete while bytes keep arriving");
+
+        assert_eq!(written, payload.len() as u64);
+        assert_eq!(hits.load(Ordering::SeqCst), 8);
+        assert_eq!(tokio::fs::read(&part_path).await.unwrap(), *payload);
+        let _ = tokio::fs::remove_file(&part_path).await;
+    }
+
+    #[tokio::test]
+    async fn server_ignoring_range_and_dropping_at_the_same_offset_exhausts_retries() {
+        let payload: Arc<Vec<u8>> = Arc::new((0..32_768u32).map(|i| (i % 239) as u8).collect());
+        let srv_payload = Arc::clone(&payload);
+        // Ignores `Range`: restarts at byte 0 with `200 OK` and drops after 10,000 bytes.
+        let (addr, hits) =
+            spawn_scripted_server(move |_, _, _| full_response(&srv_payload, 10_000)).await;
+
+        let part_path = temp_download_path("ignore-range-loop");
+        let err = download_file_resumable(
+            &reqwest::Client::new(),
+            &format!("http://{addr}/app.ipa"),
+            &part_path,
+            &fast_test_policy(2),
+            &CancellationToken::new(),
+            || async { Ok(None) },
+            |_| {},
+        )
+        .await
+        .expect_err("rewriting the same 10,000 bytes is no progress");
+
+        match err {
+            DownloadTransferError::Exhausted {
+                attempts,
+                persisted_bytes,
+                ..
+            } => {
+                assert_eq!(attempts, 3);
+                assert_eq!(persisted_bytes, 10_000);
+            }
+            other => panic!("expected Exhausted, got {other:?}"),
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        let _ = tokio::fs::remove_file(&part_path).await;
+    }
+
+    #[tokio::test]
+    async fn range_416_completes_only_when_content_range_confirms_the_local_size() {
+        let payload: Arc<Vec<u8>> = Arc::new((0..16_384u32).map(|i| (i % 233) as u8).collect());
+
+        // 1. `416` without `Content-Range` must not finalize the 5,000 stale bytes: restart.
+        let srv_payload = Arc::clone(&payload);
+        let (addr, hits) = spawn_scripted_server(move |_, _, range_start| match range_start {
+            Some(_) => status_response("416 Range Not Satisfiable", ""),
+            None => full_response(&srv_payload, srv_payload.len()),
+        })
+        .await;
+        let part_path = temp_download_path("416-no-content-range");
+        tokio::fs::write(&part_path, vec![0xEE; 5_000])
+            .await
+            .unwrap();
+
+        let written = download_file_resumable(
+            &reqwest::Client::new(),
+            &format!("http://{addr}/app.ipa"),
+            &part_path,
+            &fast_test_policy(2),
+            &CancellationToken::new(),
+            || async { Ok(None) },
+            |_| {},
+        )
+        .await
+        .expect("restart from byte 0 should succeed");
+        assert_eq!(written, payload.len() as u64);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(tokio::fs::read(&part_path).await.unwrap(), *payload);
+
+        // 2. `Content-Range: bytes */<local size>` proves the `.partial` is already complete.
+        let total = payload.len();
+        let (addr, hits) = spawn_scripted_server(move |_, _, _| {
+            status_response(
+                "416 Range Not Satisfiable",
+                &format!("Content-Range: bytes */{total}\r\n"),
+            )
+        })
+        .await;
+        let written = download_file_resumable(
+            &reqwest::Client::new(),
+            &format!("http://{addr}/app.ipa"),
+            &part_path,
+            &fast_test_policy(2),
+            &CancellationToken::new(),
+            || async { Ok(None) },
+            |_| {},
+        )
+        .await
+        .expect("a confirmed complete partial finishes without a body");
+        assert_eq!(written, total as u64);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let _ = tokio::fs::remove_file(&part_path).await;
+    }
+
+    #[tokio::test]
+    async fn first_url_refresh_at_an_offset_is_free_and_repeated_rejections_stay_bounded() {
+        let payload: Arc<Vec<u8>> = Arc::new((0..8_192u32).map(|i| (i % 229) as u8).collect());
+
+        // 1. No retry budget at all: one expired URL still recovers through the free refresh.
+        let srv_payload = Arc::clone(&payload);
+        let (addr, hits) = spawn_scripted_server(move |_, path, _| {
+            if path == "/fresh.ipa" {
+                full_response(&srv_payload, srv_payload.len())
+            } else {
+                status_response("403 Forbidden", "")
+            }
+        })
+        .await;
+        let part_path = temp_download_path("free-refresh");
+        let fresh_url = format!("http://{addr}/fresh.ipa");
+        let written = download_file_resumable(
+            &reqwest::Client::new(),
+            &format!("http://{addr}/stale.ipa"),
+            &part_path,
+            &fast_test_policy(0),
+            &CancellationToken::new(),
+            || {
+                let url = fresh_url.clone();
+                async move { Ok(Some(url)) }
+            },
+            |_| {},
+        )
+        .await
+        .expect("the first refresh must not consume the retry budget");
+        assert_eq!(written, payload.len() as u64);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        let _ = tokio::fs::remove_file(&part_path).await;
+
+        // 2. Every URL is rejected: refreshes at the same offset spend the budget and stop.
+        let (addr, hits) =
+            spawn_scripted_server(|_, _, _| status_response("403 Forbidden", "")).await;
+        let refreshes = AtomicUsize::new(0);
+        let err = download_file_resumable(
+            &reqwest::Client::new(),
+            &format!("http://{addr}/stale.ipa"),
+            &part_path,
+            &fast_test_policy(1),
+            &CancellationToken::new(),
+            || {
+                refreshes.fetch_add(1, Ordering::SeqCst);
+                let url = format!("http://{addr}/also-rejected.ipa");
+                async move { Ok(Some(url)) }
+            },
+            |_| {},
+        )
+        .await
+        .expect_err("a URL rejected at the same offset must exhaust the budget");
+        assert!(matches!(
+            err,
+            DownloadTransferError::Exhausted { attempts: 2, .. }
+        ));
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        assert_eq!(refreshes.load(Ordering::SeqCst), 2);
+        let _ = tokio::fs::remove_file(&part_path).await;
+    }
+
+    #[tokio::test]
+    async fn expired_session_during_url_refresh_fails_fast() {
+        let (addr, hits) =
+            spawn_scripted_server(|_, _, _| status_response("403 Forbidden", "")).await;
+        let part_path = temp_download_path("refresh-expired-session");
+
+        let err = download_file_resumable(
+            &reqwest::Client::new(),
+            &format!("http://{addr}/app.ipa"),
+            &part_path,
+            &fast_test_policy(4),
+            &CancellationToken::new(),
+            || async { Err(ClientError::Store(StoreError::PasswordTokenExpired)) },
+            |_| {},
+        )
+        .await
+        .expect_err("an expired session cannot refresh the URL");
+
+        assert!(matches!(&err, DownloadTransferError::Fatal(e) if e.is_token_expired()));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let _ = tokio::fs::remove_file(&part_path).await;
+    }
+
+    /// An `.ipa` whose `Info.plist` declares `platforms` in `CFBundleSupportedPlatforms`.
+    fn ipa_for_platforms(platforms: &[&str]) -> Vec<u8> {
+        use std::io::Write;
+
+        let mut info = plist::Dictionary::new();
+        info.insert(
+            "CFBundleSupportedPlatforms".into(),
+            plist::Value::Array(
+                platforms
+                    .iter()
+                    .map(|p| plist::Value::String((*p).into()))
+                    .collect(),
+            ),
+        );
+        let mut info_bytes = Vec::new();
+        plist::to_writer_xml(&mut info_bytes, &info).unwrap();
+
+        let mut archive = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut archive);
+            zip.start_file(
+                "Payload/Demo.app/Info.plist",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zip.write_all(&info_bytes).unwrap();
+            zip.finish().unwrap();
+        }
+        archive.into_inner()
+    }
+
+    /// Answers `Range: bytes=<start>-<end>` requests for `body` like a CDN.
+    async fn spawn_range_server(body: Vec<u8>) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let head = read_http_head(&mut sock).await;
+                let (start, end) = head
+                    .lines()
+                    .find_map(|line| {
+                        let (key, value) = line.split_once(':')?;
+                        let (start, end) = value.trim().strip_prefix("bytes=")?.split_once('-')?;
+                        key.trim().eq_ignore_ascii_case("range").then(|| {
+                            (
+                                start.parse::<usize>().unwrap(),
+                                end.parse::<usize>().unwrap(),
+                            )
+                        })
+                    })
+                    .expect("a Range request");
+                let mut out = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nConnection: close\r\n\r\n",
+                    end + 1 - start,
+                    body.len()
+                )
+                .into_bytes();
+                out.extend_from_slice(&body[start..=end]);
+                let _ = sock.write_all(&out).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn tvos_preflight_rejects_another_slice_before_the_download() {
+        let http = reqwest::Client::new();
+
+        let ios = spawn_range_server(ipa_for_platforms(&["iPhoneOS"])).await;
+        let err = preflight_tvos_slice(&http, &format!("http://{ios}/app.ipa"))
+            .await
+            .expect_err("an iOS slice is not a tvOS package");
+        assert!(err.to_string().contains("instead of tvOS"), "{err}");
+
+        let tv = spawn_range_server(ipa_for_platforms(&["AppleTVOS"])).await;
+        preflight_tvos_slice(&http, &format!("http://{tv}/app.ipa"))
+            .await
+            .expect("a tvOS slice passes");
+
+        // A CDN without `Range` support cannot be checked early: the download proceeds and
+        // the slice is verified once it has finished.
+        let (no_range, _) = spawn_scripted_server(|_, _, _| status_response("200 OK", "")).await;
+        preflight_tvos_slice(&http, &format!("http://{no_range}/app.ipa"))
+            .await
+            .expect("an unreadable preflight does not block the download");
     }
 }

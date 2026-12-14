@@ -2,6 +2,7 @@ pub mod error;
 mod records;
 pub mod types;
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -13,7 +14,7 @@ use ipatool_core::api::download::{
     DownloadRetryPolicy, DownloadStreamEvent, DownloadTransferError, download_file_resumable,
 };
 use ipatool_core::client::AppleClient;
-use ipatool_core::credential;
+use ipatool_core::credential::{self, StoreMode};
 use ipatool_core::error::{ClientError, StoreError};
 use ipatool_core::fs_util;
 use ipatool_core::guid::{MachineIdentity, generate_machine_identity_in};
@@ -71,6 +72,39 @@ struct PendingSapSession {
     created_at: Instant,
 }
 
+/// `.partial` files written by running downloads, each flagged once its task was discarded.
+type InflightDownloads = Mutex<HashMap<PathBuf, bool>>;
+
+/// Marks a `.partial` file as being written by a running download until dropped.
+struct InflightDownload<'a> {
+    inflight: &'a InflightDownloads,
+    path: PathBuf,
+}
+
+impl<'a> InflightDownload<'a> {
+    /// Claims `path`, or returns `None` while another download is writing it.
+    fn claim(inflight: &'a InflightDownloads, path: &Path) -> Option<Self> {
+        let mut paths = inflight.lock().unwrap();
+        if paths.contains_key(path) {
+            return None;
+        }
+        paths.insert(path.to_path_buf(), false);
+        Some(Self {
+            inflight,
+            path: path.to_path_buf(),
+        })
+    }
+}
+
+impl Drop for InflightDownload<'_> {
+    fn drop(&mut self) {
+        let discarded = self.inflight.lock().unwrap().remove(&self.path);
+        if discarded == Some(true) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Primary thread-safe facade exported to Swift via UniFFI.
 #[derive(uniffi::Object)]
 pub struct IpatoolCore {
@@ -78,11 +112,15 @@ pub struct IpatoolCore {
     cache_dir: PathBuf,
     cookie_path: PathBuf,
     ota_ca_dir: PathBuf,
+    credential_mode: StoreMode,
     machine: MachineIdentity,
     client: RwLock<Arc<AppleClient>>,
     account: RwLock<Option<Account>>,
-    pending_sap: tokio::sync::Mutex<Option<PendingSapSession>>,
+    pending_sap: Mutex<Option<PendingSapSession>>,
+    /// Held while re-authenticating, so concurrent requests renew the session only once.
+    reauth_lock: tokio::sync::Mutex<()>,
     registry: Mutex<DownloadRegistry>,
+    inflight_downloads: InflightDownloads,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -95,10 +133,16 @@ impl IpatoolCore {
         data_dir_override: Option<String>,
         cache_dir_override: Option<String>,
     ) -> Result<Arc<Self>, FfiError> {
-        let data_dir = data_dir_override
+        let data_dir_override = data_dir_override
             .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(fs_util::data_dir);
+            .map(PathBuf::from);
+        // An overridden data dir (tests, previews) keeps its account there, out of the Keychain.
+        let credential_mode = if data_dir_override.is_some() {
+            StoreMode::File
+        } else {
+            StoreMode::from_env()?
+        };
+        let data_dir = data_dir_override.unwrap_or_else(fs_util::data_dir);
         let cache_dir = cache_dir_override
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
@@ -113,7 +157,7 @@ impl IpatoolCore {
 
         let machine = generate_machine_identity_in(&data_dir)?;
         let client = build_apple_client(&machine, &cookie_path, &cache_dir, &data_dir)?;
-        let stored_account = match credential::load_account() {
+        let stored_account = match credential::load_account_in(&data_dir, credential_mode) {
             Ok(acc) => acc,
             Err(err) => {
                 tracing::warn!("failed to load stored account on startup: {err}");
@@ -127,11 +171,14 @@ impl IpatoolCore {
             cache_dir,
             cookie_path,
             ota_ca_dir,
+            credential_mode,
             machine,
             client: RwLock::new(Arc::new(client)),
             account: RwLock::new(stored_account),
-            pending_sap: tokio::sync::Mutex::new(None),
+            pending_sap: Mutex::new(None),
+            reauth_lock: tokio::sync::Mutex::new(()),
             registry: Mutex::new(registry),
+            inflight_downloads: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -188,17 +235,14 @@ impl IpatoolCore {
             let client = self.client_arc();
 
             // Reuse a cached SAP session from Step 1 if the user is submitting their 2FA code.
-            let cached = {
-                let mut guard = self.pending_sap.lock().await;
-                match guard.take() {
+            let cached = match self.pending_sap.lock().unwrap().take() {
+                Some(session)
+                    if session.email.eq_ignore_ascii_case(&clean_email)
+                        && session.created_at.elapsed() < PENDING_SAP_TTL =>
+                {
                     Some(session)
-                        if session.email.eq_ignore_ascii_case(&clean_email)
-                            && session.created_at.elapsed() < PENDING_SAP_TTL =>
-                    {
-                        Some(session)
-                    }
-                    _ => None,
                 }
+                _ => None,
             };
 
             let (bag, signer) = match cached {
@@ -225,14 +269,14 @@ impl IpatoolCore {
             match auth_res {
                 Ok(mut account) => {
                     account.password = Some(password);
-                    credential::store_account(&account)?;
+                    credential::store_account_in(&self.data_dir, self.credential_mode, &account)?;
                     let _ = client.save_cookies(&self.cookie_path);
                     let info = FfiAccountInfo::from(&account);
                     *self.account.write().unwrap() = Some(account);
                     Ok(info)
                 }
                 Err(ClientError::Store(StoreError::AuthCodeRequired)) if clean_code.is_none() => {
-                    *self.pending_sap.lock().await = Some(PendingSapSession {
+                    *self.pending_sap.lock().unwrap() = Some(PendingSapSession {
                         email: clean_email,
                         bag,
                         signer,
@@ -251,9 +295,11 @@ impl IpatoolCore {
         .await
     }
 
-    /// Signs out of the current Apple ID, clearing Keychain credentials and session cookies.
+    /// Signs out of the current Apple ID, clearing Keychain credentials, session cookies,
+    /// and any half-finished 2FA sign-in.
     pub fn logout(&self) -> Result<(), FfiError> {
-        credential::delete_account()?;
+        credential::delete_account_in(&self.data_dir, self.credential_mode)?;
+        *self.pending_sap.lock().unwrap() = None;
         match std::fs::remove_file(&self.cookie_path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -355,8 +401,9 @@ impl IpatoolCore {
             let client = self.client_arc();
             let mut account = self.require_account()?;
             let mut purchased = false;
+            let mut listed = None;
 
-            let output = loop {
+            for attempt in 0..MAX_COMMERCE_RETRIES {
                 match api::versions::list_versions_for_platform(
                     &client,
                     app_id,
@@ -365,18 +412,24 @@ impl IpatoolCore {
                 )
                 .await
                 {
-                    Ok(out) => break out,
+                    Ok(out) => {
+                        listed = Some(out);
+                        break;
+                    }
                     Err(e) if e.is_license_not_found() && auto_purchase && !purchased => {
                         self.purchase_with_reauth(&client, app_id, core_platform, &mut account)
                             .await?;
                         purchased = true;
                     }
-                    Err(e) if e.is_token_expired() => {
+                    Err(e) if e.is_token_expired() && attempt + 1 < MAX_COMMERCE_RETRIES => {
                         account = self.refresh_session(&client, &account).await?;
                     }
                     Err(e) => return Err(FfiError::from(e)),
                 }
-            };
+            }
+            let output = listed.ok_or_else(|| FfiError::Store {
+                message: "Failed to list versions after retries".into(),
+            })?;
 
             let _ = client.save_cookies(&self.cookie_path);
             let latest_id = output.latest_external_version_id.clone();
@@ -573,13 +626,13 @@ impl IpatoolCore {
                 .or(meta_bid)
                 .unwrap_or("app")
                 .to_string();
-            let resolved_ver_id = clean_ver
+            // The version this download is pinned to, so URL refreshes and resumes fetch the same build.
+            let pinned_ver = clean_ver
                 .clone()
-                .or_else(|| item.latest_external_version_id())
-                .unwrap_or_else(|| "latest".into());
+                .or_else(|| item.latest_external_version_id());
 
             let safe_bid = sanitize_filename_component(&resolved_bid);
-            let safe_ver_id = sanitize_filename_component(&resolved_ver_id);
+            let safe_ver_id = sanitize_filename_component(pinned_ver.as_deref().unwrap_or("latest"));
             let safe_ver = sanitize_filename_component(meta_ver);
             let filename = if core_platform == Platform::IPhone {
                 format!("{safe_bid}_{safe_ver_id}_{safe_ver}.{ext}")
@@ -591,9 +644,16 @@ impl IpatoolCore {
             std::fs::create_dir_all(&downloads_dir)?;
             let final_path = downloads_dir.join(&filename);
             let partial_path = downloads_dir.join(format!("{filename}.partial"));
-            let legacy_part_path = downloads_dir.join(format!("{filename}.part"));
-            if !partial_path.exists() && legacy_part_path.is_file() {
-                let _ = std::fs::rename(&legacy_part_path, &partial_path);
+            // Held until the package is finalized: one writer per `.partial` file.
+            let _inflight = InflightDownload::claim(&self.inflight_downloads, &partial_path)
+                .ok_or_else(|| FfiError::Internal {
+                    message: format!("{filename} is already being downloaded"),
+                })?;
+            if let Some(cb) = &progress {
+                cb.on_progress(FfiDownloadStage::Resolved {
+                    external_version_id: pinned_ver.clone(),
+                    partial_path: partial_path.to_string_lossy().into_owned(),
+                });
             }
 
             let policy = DownloadRetryPolicy {
@@ -602,7 +662,7 @@ impl IpatoolCore {
             };
             let refresh_client = Arc::clone(&client);
             let refresh_account = account.clone();
-            let refresh_ver = Some(resolved_ver_id.clone());
+            let refresh_ver = pinned_ver.clone();
 
             let stream_res = download_file_resumable(
                 client.http(),
@@ -767,7 +827,7 @@ impl IpatoolCore {
                         bundle_id: resolved_bid,
                         version: meta_ver_owned,
                         build_version: meta_build,
-                        external_version_id: Some(resolved_ver_id),
+                        external_version_id: pinned_ver,
                         artwork_url,
                         apple_id: Some(account.email),
                         file_path: final_path.to_string_lossy().into_owned(),
@@ -792,24 +852,29 @@ impl IpatoolCore {
         .await
     }
 
-    /// Discards any `.partial` staging file for an aborted/failed download task when the user
-    /// explicitly removes the task from the queue, returning the number of bytes freed.
-    pub fn discard_partial_download(
-        &self,
-        bundle_id: String,
-        external_version_id: Option<String>,
-        platform: FfiPlatform,
-    ) -> u64 {
-        let safe_bid = sanitize_filename_component(bundle_id.trim());
-        let safe_ver = external_version_id
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .map(|v| sanitize_filename_component(&v));
-        self.registry.lock().unwrap().discard_partial(
-            &safe_bid,
-            safe_ver.as_deref(),
-            Platform::from(platform),
-        )
+    /// Discards the `.partial` staging file a download reported in `FfiDownloadStage::Resolved`
+    /// when the user removes its task, returning the number of bytes freed. A file its
+    /// (cancelled) download is still writing is deleted once that download stops instead.
+    /// Only `.partial` files in the downloads folder are touched.
+    pub fn discard_partial_path(&self, partial_path: String) -> u64 {
+        let downloads_dir = self.registry.lock().unwrap().downloads_dir().to_path_buf();
+        let Some(name) = Path::new(&partial_path)
+            .file_name()
+            .filter(|name| name.to_string_lossy().ends_with(".partial"))
+        else {
+            return 0;
+        };
+        let path = downloads_dir.join(name);
+        if let Some(discarded) = self.inflight_downloads.lock().unwrap().get_mut(&path) {
+            *discarded = true;
+            return 0;
+        }
+        let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if std::fs::remove_file(&path).is_ok() {
+            len
+        } else {
+            0
+        }
     }
 
     /// Returns all locally downloaded `.ipa` and `.pkg` packages, reconciled with the filesystem.
@@ -875,14 +940,21 @@ impl IpatoolCore {
         Ok(ca.fingerprint_sha256().to_string())
     }
 
-    /// Returns total disk bytes currently occupied by purgeable cached assets (`cache_dir`).
+    /// Returns total disk bytes occupied by what `clear_cache` purges: cached assets
+    /// (`cache_dir`) and `.partial` files of downloads that are not running.
     pub fn cache_size_bytes(&self) -> u64 {
-        directory_size(&self.cache_dir)
+        let partials: u64 = self
+            .idle_partial_files()
+            .iter()
+            .filter_map(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len())
+            .sum();
+        directory_size(&self.cache_dir).saturating_add(partials)
     }
 
-    /// Purges reproducible cached assets under `cache_dir` (and leftover `.partial`/`.part` downloads),
-    /// returning the number of bytes freed while preserving credentials, ADI state, OTA Root CA,
-    /// and completed downloads.
+    /// Purges reproducible cached assets under `cache_dir` and `.partial` files of downloads that
+    /// are not running, returning the number of bytes freed while preserving credentials,
+    /// ADI state, OTA Root CA, and completed downloads.
     pub fn clear_cache(&self) -> Result<u64, FfiError> {
         let before = directory_size(&self.cache_dir);
         if self.cache_dir.exists() {
@@ -891,17 +963,10 @@ impl IpatoolCore {
         std::fs::create_dir_all(&self.cache_dir)?;
 
         let mut freed_parts = 0u64;
-        let downloads_dir = self.registry.lock().unwrap().downloads_dir().to_path_buf();
-        if let Ok(entries) = std::fs::read_dir(&downloads_dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if matches!(
-                    p.extension().and_then(|e| e.to_str()),
-                    Some("part" | "partial")
-                ) {
-                    freed_parts += entry.metadata().map(|m| m.len()).unwrap_or(0);
-                    let _ = std::fs::remove_file(&p);
-                }
+        for path in self.idle_partial_files() {
+            let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            if std::fs::remove_file(&path).is_ok() {
+                freed_parts += len;
             }
         }
 
@@ -911,6 +976,20 @@ impl IpatoolCore {
 }
 
 impl IpatoolCore {
+    /// `.partial` files in the downloads folder that no running download is writing.
+    fn idle_partial_files(&self) -> Vec<PathBuf> {
+        let downloads_dir = self.registry.lock().unwrap().downloads_dir().to_path_buf();
+        let Ok(entries) = std::fs::read_dir(&downloads_dir) else {
+            return Vec::new();
+        };
+        let inflight = self.inflight_downloads.lock().unwrap();
+        entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "partial") && !inflight.contains_key(p))
+            .collect()
+    }
+
     fn client_arc(&self) -> Arc<AppleClient> {
         Arc::clone(&self.client.read().unwrap())
     }
@@ -919,7 +998,7 @@ impl IpatoolCore {
         if let Some(acc) = self.account.read().unwrap().clone() {
             return Ok(acc);
         }
-        if let Some(acc) = credential::load_account()? {
+        if let Some(acc) = credential::load_account_in(&self.data_dir, self.credential_mode)? {
             *self.account.write().unwrap() = Some(acc.clone());
             return Ok(acc);
         }
@@ -935,16 +1014,31 @@ impl IpatoolCore {
             .map(String::from)
     }
 
+    /// Renews the session `account` used, once for all requests that found it expired.
     async fn refresh_session(
         &self,
         client: &AppleClient,
         account: &Account,
     ) -> Result<Account, FfiError> {
-        if account.password.is_none() {
+        let _reauth = self.reauth_lock.lock().await;
+        // While this request waited, the user may have signed out or another request renewed it.
+        let current = self
+            .account
+            .read()
+            .unwrap()
+            .clone()
+            .ok_or(FfiError::NotAuthenticated)?;
+        if !current.password_token.is_empty() && current.password_token != account.password_token {
+            return Ok(current);
+        }
+        if current.password.is_none() {
             return Err(FfiError::NotAuthenticated);
         }
-        let renewed = api::reauth::reauthenticate(client, account).await?;
-        credential::store_account(&renewed)?;
+        let renewed = api::reauth::reauthenticate(client, &current).await?;
+        if self.account.read().unwrap().is_none() {
+            return Err(FfiError::NotAuthenticated);
+        }
+        credential::store_account_in(&self.data_dir, self.credential_mode, &renewed)?;
         let _ = client.save_cookies(&self.cookie_path);
         *self.account.write().unwrap() = Some(renewed.clone());
         Ok(renewed)
@@ -1122,7 +1216,7 @@ mod tests {
             .join("com.apple.dt.Xcode_macos_893468794_16.2.pkg");
         std::fs::write(&pkg_path, b"xar!\x00\x1c\x00\x01macos-pkg").unwrap();
 
-        // Also seed a `.partial` staging file and verify `list_downloads` ignores it while `discard_partial_download` cleans it.
+        // Also seed a `.partial` staging file and verify `list_downloads` ignores it while `discard_partial_path` cleans it.
         let partial_path = data_dir
             .join("downloads")
             .join("com.example.tv_appletv_100_2.0.ipa.partial");
@@ -1160,11 +1254,7 @@ mod tests {
             .expect("start_local_ota must reject .pkg");
         assert!(pkg_ota_err.to_string().contains(".pkg"));
 
-        let freed_partial = core.discard_partial_download(
-            "com.example.tv".into(),
-            Some("100".into()),
-            FfiPlatform::Appletv,
-        );
+        let freed_partial = core.discard_partial_path(partial_path.to_string_lossy().into_owned());
         assert_eq!(freed_partial, 2048);
         assert!(!partial_path.exists());
 
@@ -1221,6 +1311,131 @@ mod tests {
             core.delete_download(rec.id).expect("delete download");
         }
         assert!(core.list_downloads().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn sample_account(token: &str) -> Account {
+        Account {
+            email: "user@example.com".into(),
+            password_token: token.into(),
+            directory_services_id: "1".into(),
+            name: "User".into(),
+            store_front: "143441-1,29".into(),
+            pod: None,
+            password: Some("secret".into()),
+        }
+    }
+
+    fn core_in(root: &Path) -> Arc<IpatoolCore> {
+        IpatoolCore::new(
+            Some(root.join("data").to_string_lossy().into_owned()),
+            Some(root.join("cache").to_string_lossy().into_owned()),
+        )
+        .expect("init IpatoolCore")
+    }
+
+    #[test]
+    fn running_downloads_keep_their_partial_files() {
+        let root = temp_test_root("inflight");
+        let core = core_in(&root);
+        let downloads = root.join("data").join("downloads");
+        let running = downloads.join("com.example.app_1_1.0.ipa.partial");
+        let idle = downloads.join("com.example.app_ipad_2_1.0.ipa.partial");
+        std::fs::write(&running, vec![0u8; 100]).unwrap();
+        std::fs::write(&idle, vec![0u8; 10]).unwrap();
+
+        let guard = InflightDownload::claim(&core.inflight_downloads, &running).unwrap();
+        assert!(
+            InflightDownload::claim(&core.inflight_downloads, &running).is_none(),
+            "a second download of the same package must not write the same file"
+        );
+
+        assert_eq!(core.cache_size_bytes(), 10);
+        assert_eq!(core.clear_cache().unwrap(), 10);
+        assert!(running.exists());
+        assert!(!idle.exists());
+
+        // Removing the running task deletes its file only once the download lets go of it.
+        assert_eq!(
+            core.discard_partial_path(running.to_string_lossy().into_owned()),
+            0
+        );
+        assert!(running.exists());
+        drop(guard);
+        assert!(!running.exists());
+        assert!(InflightDownload::claim(&core.inflight_downloads, &running).is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discard_partial_path_only_deletes_partial_files_in_the_downloads_folder() {
+        let root = temp_test_root("discard");
+        let core = core_in(&root);
+        let downloads = root.join("data").join("downloads");
+        let package = downloads.join("com.example.app_1_1.0.ipa");
+        std::fs::write(&package, b"ipa").unwrap();
+        let outside = root.join("com.example.app_1_1.0.ipa.partial");
+        std::fs::write(&outside, b"elsewhere").unwrap();
+        let partial = downloads.join("com.example.app_1_1.0.ipa.partial");
+        std::fs::write(&partial, b"partial").unwrap();
+
+        assert_eq!(
+            core.discard_partial_path(package.to_string_lossy().into_owned()),
+            0
+        );
+        assert!(package.exists());
+
+        // Only the file name counts: this resolves to the downloads folder's copy.
+        assert_eq!(
+            core.discard_partial_path(outside.to_string_lossy().into_owned()),
+            7
+        );
+        assert!(outside.exists());
+        assert!(!partial.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_overridden_data_dir_keeps_the_account_out_of_the_keychain() {
+        let root = temp_test_root("credentials");
+        let data_dir = root.join("data");
+        credential::store_account_in(&data_dir, StoreMode::File, &sample_account("token")).unwrap();
+
+        let core = core_in(&root);
+        assert_eq!(core.credential_mode, StoreMode::File);
+        assert!(core.current_account().is_some());
+
+        core.logout().unwrap();
+        assert!(core.current_account().is_none());
+        assert!(
+            credential::load_account_in(&data_dir, StoreMode::File)
+                .unwrap()
+                .is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn refresh_session_reuses_a_renewed_session_and_stops_after_sign_out() {
+        let root = temp_test_root("reauth");
+        let core = core_in(&root);
+        let client = core.client_arc();
+        let expired = sample_account("expired");
+
+        // Another request renewed the session while this one waited for the lock.
+        *core.account.write().unwrap() = Some(sample_account("renewed"));
+        let account = core.refresh_session(&client, &expired).await.unwrap();
+        assert_eq!(account.password_token, "renewed");
+
+        *core.account.write().unwrap() = None;
+        assert!(matches!(
+            core.refresh_session(&client, &expired).await,
+            Err(FfiError::NotAuthenticated)
+        ));
 
         let _ = std::fs::remove_dir_all(&root);
     }

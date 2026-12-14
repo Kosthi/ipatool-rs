@@ -259,11 +259,38 @@ struct ServerState {
 
 #[derive(Default)]
 struct TransferTracker {
-    max_offset: u64,
+    /// Byte ranges `[start, end)` of the IPA sent so far, sorted and merged. Completion means
+    /// they cover the whole file, so a suffix `Range` read of the ZIP tail does not count as
+    /// a finished transfer.
+    covered: Vec<(u64, u64)>,
     completed: bool,
     started_at: Option<Instant>,
     bytes_transferred_in_session: u64,
     last_emit: Option<Instant>,
+}
+
+impl TransferTracker {
+    fn cover(&mut self, start: u64, end: u64) {
+        let (mut start, mut end) = (start, end);
+        self.covered.retain(|&(s, e)| {
+            let joins = s <= end && start <= e;
+            if joins {
+                start = start.min(s);
+                end = end.max(e);
+            }
+            !joins
+        });
+        let at = self.covered.partition_point(|&(s, _)| s < start);
+        self.covered.insert(at, (start, end));
+    }
+
+    fn covered_bytes(&self) -> u64 {
+        self.covered.iter().map(|(s, e)| e - s).sum()
+    }
+
+    fn covers_all(&self, file_size: u64) -> bool {
+        self.covered.first() == Some(&(0, file_size))
+    }
 }
 
 async fn bind_listener(bind_ip: IpAddr, port: Option<u16>) -> Result<TcpListener, IpaError> {
@@ -585,9 +612,7 @@ fn record_chunk_progress(
     tracker.bytes_transferred_in_session = tracker
         .bytes_transferred_in_session
         .saturating_add(chunk_len);
-    if new_offset > tracker.max_offset {
-        tracker.max_offset = new_offset;
-    }
+    tracker.cover(new_offset - chunk_len, new_offset);
 
     let now = Instant::now();
     let elapsed = tracker
@@ -608,13 +633,13 @@ fn record_chunk_progress(
     if should_emit_progress {
         tracker.last_emit = Some(now);
         let _ = state.event_tx.send(OtaEvent::TransferProgress {
-            sent: tracker.max_offset.min(state.file_size),
+            sent: tracker.covered_bytes().min(state.file_size),
             total: state.file_size,
             bytes_per_sec,
         });
     }
 
-    if !tracker.completed && tracker.max_offset >= state.file_size {
+    if !tracker.completed && tracker.covers_all(state.file_size) {
         tracker.completed = true;
         let _ = state.event_tx.send(OtaEvent::TransferComplete {
             total: state.file_size,
@@ -1032,6 +1057,29 @@ mod tests {
             Some("bytes")
         );
 
+        // HTTPS suffix Range GET /app.ipa (ZIP tail preflight): reaching EOF is not completion.
+        let tail_resp = tls_client
+            .get(&info.ipa_url)
+            .header("Range", "bytes=-64")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tail_resp.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+        let tail_bytes = tail_resp.bytes().await.unwrap();
+        assert_eq!(
+            &tail_bytes[..],
+            &expected_ipa_bytes[expected_ipa_bytes.len() - 64..]
+        );
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, OtaEvent::TransferComplete { .. }))
+        );
+
         // HTTPS Partial Range GET /app.ipa (first 100 bytes)
         let part_resp = tls_client
             .get(&info.ipa_url)
@@ -1055,7 +1103,6 @@ mod tests {
         assert_eq!(&rest_bytes[..], &expected_ipa_bytes[100..]);
 
         // Verify all lifecycle events arrived
-        let mut events = Vec::new();
         while let Ok(ev) = rx.try_recv() {
             events.push(ev);
         }
@@ -1078,6 +1125,24 @@ mod tests {
             .await
             .expect("idle keep-alive connections should not delay the stop");
         let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn transfer_tracker_merges_ranges_and_completes_only_on_full_coverage() {
+        let mut tracker = TransferTracker::default();
+        tracker.cover(900, 1000); // ZIP tail preflight
+        assert_eq!(tracker.covered_bytes(), 100);
+        assert!(!tracker.covers_all(1000));
+
+        tracker.cover(0, 400);
+        tracker.cover(300, 600); // overlapping re-read
+        assert_eq!(tracker.covered, vec![(0, 600), (900, 1000)]);
+        assert!(!tracker.covers_all(1000));
+
+        tracker.cover(600, 900); // fills the gap exactly
+        assert_eq!(tracker.covered, vec![(0, 1000)]);
+        assert_eq!(tracker.covered_bytes(), 1000);
+        assert!(tracker.covers_all(1000));
     }
 
     #[test]

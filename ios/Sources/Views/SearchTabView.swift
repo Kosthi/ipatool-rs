@@ -9,6 +9,7 @@ struct SearchTabView: View {
     @State private var errorMessage: String?
     @State private var hasSearched: Bool = false
     @State private var showStorefrontPicker: Bool = false
+    @State private var searchTask: Task<Void, Never>?
 
     var body: some View {
         NavigationView {
@@ -173,15 +174,17 @@ struct SearchTabView: View {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let core = store.core else { return }
 
+        searchTask?.cancel()
         isSearching = true
         errorMessage = nil
         hasSearched = true
         let country = store.selectedCountry
         let platform = store.selectedPlatform
 
-        Task {
+        searchTask = Task {
+            var items: [FfiApp] = []
+            var failure: Error?
             do {
-                var items: [FfiApp] = []
                 let looksLikeBundleId = trimmed.contains(".") && !trimmed.contains(" ")
                 if looksLikeBundleId,
                    let exact = try await core.lookupApp(
@@ -202,12 +205,19 @@ struct SearchTabView: View {
                 for app in searched where !items.contains(where: { $0.id == app.id }) {
                     items.append(app)
                 }
-
-                results = items
-                isSearching = false
             } catch {
-                errorMessage = Formatters.friendlyError(error)
-                isSearching = false
+                failure = error
+            }
+
+            // A newer search cancelled this one and owns the state now.
+            guard !Task.isCancelled else { return }
+            isSearching = false
+            // Results for a platform or storefront the user has switched away from are stale.
+            guard platform == store.selectedPlatform, country == store.selectedCountry else { return }
+            if let failure {
+                errorMessage = Formatters.friendlyError(failure)
+            } else {
+                results = items
             }
         }
     }
@@ -248,8 +258,8 @@ private struct SearchAppRow: View {
                     if let size = app.fileSizeBytes {
                         Text(Formatters.bytes(size))
                     }
-                    Text(priceLabel)
-                        .foregroundColor(app.price <= 0 ? .green : .orange)
+                    Text(Formatters.price(of: app))
+                        .foregroundColor(priceColor)
                 }
                 .font(.caption2)
                 .foregroundColor(.secondary)
@@ -270,11 +280,12 @@ private struct SearchAppRow: View {
         .padding(.vertical, 4)
     }
 
-    private var priceLabel: String {
-        if let formatted = app.formattedPrice, !formatted.isEmpty {
-            return formatted
+    /// Green for free, orange for paid, plain for an unknown (negative) price.
+    private var priceColor: Color {
+        if app.price == 0 {
+            return .green
         }
-        return app.price <= 0 ? L10n.tr("common.free") : String(format: "$%.2f", app.price)
+        return app.price > 0 ? .orange : .secondary
     }
 }
 

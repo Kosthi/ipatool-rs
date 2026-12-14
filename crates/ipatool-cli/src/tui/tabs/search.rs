@@ -140,16 +140,11 @@ fn render_table(f: &mut Frame, app: &mut App_, area: Rect) {
         .search_results
         .iter()
         .map(|a| {
-            let price = if a.price == 0.0 {
-                "Free".to_string()
-            } else {
-                format!("${:.2}", a.price)
-            };
             Row::new(vec![
                 Cell::from(format!("  {}", a.name)),
                 Cell::from(a.bundle_id.clone()),
                 Cell::from(a.version.clone().unwrap_or_default()),
-                Cell::from(price),
+                Cell::from(a.price_label()),
             ])
         })
         .collect();
@@ -185,11 +180,7 @@ fn render_detail(f: &mut Frame, app: &App_, area: Rect) {
         return;
     };
 
-    let price = if selected.price == 0.0 {
-        "Free".to_string()
-    } else {
-        format!("${:.2}", selected.price)
-    };
+    let price = selected.price_label();
 
     let artist = selected
         .extra

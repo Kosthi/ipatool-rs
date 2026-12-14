@@ -1,7 +1,6 @@
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::IpaError;
 use crate::fs_util::data_dir;
@@ -95,17 +94,8 @@ pub(crate) fn load_or_create_persisted_mac(path: &Path) -> Result<[u8; 6], IpaEr
     }
 
     let generated = generate_random_local_unicast_mac()?;
-    if let Err(err) = write_persisted_mac(path, &generated) {
-        // If a concurrent caller won the atomic write race, prefer its persisted identity.
-        if let Some(existing) = read_persisted_mac(path) {
-            return Ok(existing);
-        }
-        return Err(err);
-    }
-
-    // Re-read in case a concurrent caller replaced the file simultaneously, or
-    // stick with our written bytes.
-    Ok(read_persisted_mac(path).unwrap_or(generated))
+    write_persisted_mac(path, &generated)?;
+    Ok(generated)
 }
 
 /// Generates a cryptographically random 6-byte IEEE 802 locally-administered
@@ -143,16 +133,15 @@ fn parse_mac_hex(raw: &str) -> Option<[u8; 6]> {
     Some(out)
 }
 
+/// Writes `mac` to a `0600` temp file and renames it onto `path`, so `path` never holds a
+/// half-written identity.
 fn write_persisted_mac(path: &Path, mac: &[u8; 6]) -> Result<(), IpaError> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
 
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let mut tmp_os = path.as_os_str().to_os_string();
-    tmp_os.push(format!(".{}.{seq}.tmp", std::process::id()));
+    tmp_os.push(format!(".{}.tmp", std::process::id()));
     let tmp_path = std::path::PathBuf::from(tmp_os);
 
     let hex = format_mac_hex(mac);
@@ -208,6 +197,14 @@ mod tests {
         // Locally administered bit (0x02) must be set, multicast bit (0x01) must be clear.
         assert_eq!(first[0] & 0x03, 0x02);
         assert!(is_usable_mac(&first));
+        // Written as a private file, through a temp file renamed onto it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&mac_file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
 
         let second = load_or_create_persisted_mac(&mac_file).expect("reload persisted MAC");
         assert_eq!(first, second);

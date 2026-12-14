@@ -84,20 +84,6 @@ impl Platform {
         }
     }
 
-    /// `entity` query value for `https://itunes.apple.com/search`.
-    ///
-    /// Note: Apple's iTunes Search endpoint requires `"software,tvSoftware"` to surface
-    /// universal iOS+tvOS apps for Apple TV, and `"xrosSoftware"` for visionOS.
-    pub const fn search_entity(self) -> &'static str {
-        match self {
-            Self::IPhone => "software",
-            Self::IPad => "iPadSoftware",
-            Self::AppleTV => "software,tvSoftware",
-            Self::MacOS => "macSoftware",
-            Self::VisionOS => "xrosSoftware",
-        }
-    }
-
     /// `entity` query value for `https://itunes.apple.com/lookup`.
     pub const fn lookup_entity(self) -> &'static str {
         match self {
@@ -233,11 +219,11 @@ impl Platform {
     /// Validates that an IPA's `Info.plist` matches the requested platform slice.
     ///
     /// Specifically guards `Platform::AppleTV` against mistakenly accepting an `iPhoneOS`
-    /// slice when downloading a universal iOS + tvOS app. Synthetic test `Info.plist` files
-    /// without platform keys are permitted.
+    /// slice when downloading a universal iOS + tvOS app. An `Info.plist` without any platform
+    /// key only passes for iPhone/iPad, whose earliest (2008–2010) builds predate those keys.
     pub fn matches_info_plist_slice(self, info: &plist::Dictionary) -> bool {
         let Some(detected) = Self::detect_from_info_plist(info) else {
-            return true;
+            return matches!(self, Self::IPhone | Self::IPad);
         };
 
         match self {
@@ -345,7 +331,6 @@ mod tests {
         assert_eq!(Platform::MacOS.lookup_entity(), "macSoftware");
         assert_eq!(Platform::VisionOS.lookup_entity(), "xrosSoftware");
 
-        assert_eq!(Platform::AppleTV.search_entity(), "software,tvSoftware");
         assert_eq!(Platform::MacOS.package_format(), PackageFormat::Pkg);
         assert_eq!(Platform::MacOS.package_extension(), "pkg");
         assert_eq!(Platform::VisionOS.package_format(), PackageFormat::Ipa);
@@ -396,5 +381,17 @@ mod tests {
             Some(Platform::VisionOS)
         );
         assert!(Platform::VisionOS.matches_info_plist_slice(&vision_info));
+
+        // No platform key at all: only a legacy iPhone/iPad build can be that old.
+        let mut legacy_info = plist::Dictionary::new();
+        legacy_info.insert(
+            "CFBundleIdentifier".into(),
+            plist::Value::String("com.example.legacy".into()),
+        );
+        assert_eq!(Platform::detect_from_info_plist(&legacy_info), None);
+        assert!(Platform::IPhone.matches_info_plist_slice(&legacy_info));
+        assert!(Platform::IPad.matches_info_plist_slice(&legacy_info));
+        assert!(!Platform::AppleTV.matches_info_plist_slice(&legacy_info));
+        assert!(!Platform::MacOS.matches_info_plist_slice(&legacy_info));
     }
 }

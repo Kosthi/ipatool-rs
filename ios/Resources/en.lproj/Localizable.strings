@@ -55,7 +55,7 @@
 "account.signin.loading" = "Establishing SAP/ADI signature via Unicorn-TCI…";
 "account.signin.loading_first_time" = "First sign-in: downloading ~35 MB of Apple signing assets…";
 "account.signin.first_time_notice" = "First sign-in downloads ~35 MB of Apple signing assets and caches them locally. This may take a moment on slow networks — please wait.";
-"account.signin.footer" = "Credentials are stored locally in the iOS Keychain via Security.framework (AfterFirstUnlockThisDeviceOnly) and are only used to connect directly to Apple's official authentication and App Store endpoints. First sign-in automatically downloads and caches ~35 MB of Apple signing assets.";
+"account.signin.footer" = "Credentials are stored in the iOS Keychain via Security.framework (AfterFirstUnlockThisDeviceOnly). If this build cannot use the Keychain, they are kept in a private file inside this app's sandbox instead, protected by iOS Data Protection. They are only used to connect directly to Apple's official authentication and App Store endpoints. First sign-in automatically downloads and caches ~35 MB of Apple signing assets.";
 
 "account.environment.section" = "Storage & Local Environment";
 "account.environment.device_guid" = "Persistent Device GUID";
@@ -65,6 +65,7 @@
 "account.environment.trollstore_not_detected" = "Not Detected";
 "account.environment.purgeable_cache" = "Purgeable Signing & Temp Cache";
 "account.environment.clear_cache_button" = "Clear Cache (Keep Account & IPAs)";
+"account.environment.clear_cache_busy_hint" = "Pause running downloads or let them finish to clear the cache.";
 "account.cache.cleared_message" = "Cache cleared, freed %@.";
 
 "account.about.section" = "About ipatool iOS";
@@ -80,7 +81,6 @@
 /* Search Tab & Storefront Picker */
 "search.nav_title" = "App Store Search";
 "search.prompt" = "App name or Bundle ID (com.example.app)";
-"search.loading" = "Searching %@ App Store…";
 "search.loading_platform" = "Searching %@ (%@) App Store…";
 "search.platform_selector_accessibility" = "Target Platform";
 "search.failed_title" = "Search Failed";
@@ -127,12 +127,12 @@
 /* Downloads & OTA Install */
 "download.auth_required_message" = "Please sign in to your Apple ID before downloading packages.";
 "download.version_latest_fallback" = "Latest";
-"download.failed_message" = "Failed to download \"%@\": %@";
 "download.stage.initializing" = "Preparing download request…";
 "download.stage.preparing" = "Requesting signed download URL from App Store…";
 "download.stage.purchasing_license" = "Claiming free App Store license…";
 "download.stage.downloading" = "Streaming package download…";
 "download.stage.retrying" = "Network interrupted — auto-resuming (%@/%@)…";
+"download.stage.paused" = "Paused — partial data saved";
 "download.stage.paused_failed" = "Download interrupted — partial data saved";
 "download.stage.patching" = "Finalizing package in place…";
 "download.stage.completed" = "Completed";
@@ -142,9 +142,6 @@
 "downloads.active.section" = "Downloads Queue (%@)";
 "downloads.active.cancel_accessibility" = "Cancel Download";
 "downloads.active.pause_accessibility" = "Pause Download";
-"downloads.active.resume_button" = "Resume";
-"downloads.active.remove_button" = "Remove";
-"downloads.completed.section" = "Ready IPAs (%@)";
 "downloads.completed.section_packages" = "Ready Packages (%@)";
 "downloads.completed.empty_row" = "No downloaded packages yet";
 "downloads.empty.title" = "No Downloads Yet";
@@ -168,6 +165,7 @@
 
 "ota.error.core_uninitialized" = "Core service is not initialized.";
 "ota.error.trollstore_url_failed" = "Failed to construct TrollStore install URL.";
+"ota.error.trollstore_open_failed" = "Could not open TrollStore. Make sure it is installed, then try again.";
 "ota.error.invalid_itms_url" = "Invalid itms-services install URL.";
 "ota.error.unsupported_platform" = "Local iPhone installation only supports iPhone and iPad .ipa packages. Use Export / Share for macOS, tvOS, or visionOS packages.";
 

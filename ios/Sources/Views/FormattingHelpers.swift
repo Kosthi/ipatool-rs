@@ -93,6 +93,28 @@ enum Formatters {
         return "\(bytes(bytesPerSec))/s"
     }
 
+    /// Apple's `formattedPrice` when given, else `price` in the app's `currency`.
+    /// A negative price is unknown (a search result Apple could not hydrate).
+    static func price(of app: FfiApp) -> String {
+        if let formatted = app.formattedPrice, !formatted.isEmpty {
+            return formatted
+        }
+        if app.price < 0 {
+            return "—"
+        }
+        if app.price == 0 {
+            return L10n.tr("common.free")
+        }
+        let plain = String(format: "%.2f", app.price)
+        guard let currency = app.currency, !currency.isEmpty else {
+            return plain
+        }
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .currency
+        formatter.currencyCode = currency
+        return formatter.string(from: NSNumber(value: app.price)) ?? plain
+    }
+
     static func unixTimestamp(_ unix: Int64) -> String {
         let date = Date(timeIntervalSince1970: TimeInterval(unix))
         let formatter = DateFormatter()

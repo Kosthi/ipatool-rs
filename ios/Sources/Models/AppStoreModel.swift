@@ -23,10 +23,15 @@ struct ActiveDownloadTask: Identifiable {
     var totalBytes: UInt64?
     var bytesPerSec: UInt64
     var isRetrying: Bool
+    var isPaused: Bool
     var failureMessage: String?
+    /// The staging file and build reported by `FfiDownloadStage.resolved`.
+    var resolvedPartialPath: String?
+    var resolvedExternalVersionId: String?
 
-    var isResumableFailure: Bool {
-        failureMessage != nil
+    /// Stopped (paused or failed) with its partial data kept for Resume.
+    var isResumable: Bool {
+        isPaused || failureMessage != nil
     }
 
     var fractionCompleted: Double? {
@@ -90,10 +95,26 @@ final class AppStoreModel: ObservableObject {
             self.completedDownloads = (try? initialized.listDownloads()) ?? []
             self.cacheBytes = initialized.cacheSizeBytes()
             self.otaCaFingerprint = (try? initialized.otaCaFingerprint()) ?? ""
+            Self.excludeDownloadsFromBackup()
         } catch {
             self.core = nil
             self.startupError = Formatters.friendlyError(error)
         }
+    }
+
+    var hasRunningDownloads: Bool {
+        activeDownloads.contains { !$0.isResumable }
+    }
+
+    /// Keeps downloaded packages (large, and downloadable again) out of iCloud and Finder backups.
+    private static func excludeDownloadsFromBackup() {
+        guard var downloads = FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("ipatool/downloads", isDirectory: true)
+        else { return }
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? downloads.setResourceValues(values)
     }
 
     func refreshDownloadsAndCache() {
@@ -123,6 +144,10 @@ final class AppStoreModel: ObservableObject {
         do {
             try core.logout()
             account = nil
+            // Running downloads use the ended session: stop them, keeping their data for Resume.
+            for task in activeDownloads where !task.isResumable {
+                pauseActiveDownload(id: task.id)
+            }
         } catch {
             alertMessage = Formatters.friendlyError(error)
         }
@@ -158,7 +183,7 @@ final class AppStoreModel: ObservableObject {
         let taskKey = "\(app.id)-\(platform)-\(externalVersionId ?? "latest")"
         if let existingIdx = activeDownloads.firstIndex(where: { $0.id == taskKey }) {
             selectedTab = .downloads
-            if activeDownloads[existingIdx].isResumableFailure {
+            if activeDownloads[existingIdx].isResumable {
                 resumeDownload(id: taskKey)
             }
             return
@@ -175,13 +200,14 @@ final class AppStoreModel: ObservableObject {
             versionLabel: displayVer,
             artworkUrl: app.artworkUrl,
             platform: platform,
-            autoPurchase: app.price <= 0.0,
+            autoPurchase: app.price == 0,
             cancelToken: token,
             stageText: L10n.tr("download.stage.initializing"),
             receivedBytes: 0,
             totalBytes: app.fileSizeBytes,
             bytesPerSec: 0,
             isRetrying: false,
+            isPaused: false,
             failureMessage: nil
         )
         activeDownloads.insert(taskItem, at: 0)
@@ -190,7 +216,7 @@ final class AppStoreModel: ObservableObject {
         launchDownloadExecution(taskId: taskKey, cancelToken: token)
     }
 
-    /// Resumes an interrupted / failed download task in place, reusing the persisted `.partial`
+    /// Resumes a paused or failed download task in place, reusing the persisted `.partial`
     /// file on disk via HTTP `Range` without losing already-downloaded bytes.
     func resumeDownload(id: String) {
         guard core != nil else {
@@ -203,10 +229,11 @@ final class AppStoreModel: ObservableObject {
             return
         }
         guard let idx = activeDownloads.firstIndex(where: { $0.id == id }) else { return }
-        guard activeDownloads[idx].isResumableFailure else { return }
+        guard activeDownloads[idx].isResumable else { return }
 
         let freshToken = FfiCancelToken()
         activeDownloads[idx].cancelToken = freshToken
+        activeDownloads[idx].isPaused = false
         activeDownloads[idx].failureMessage = nil
         activeDownloads[idx].isRetrying = false
         activeDownloads[idx].bytesPerSec = 0
@@ -215,19 +242,29 @@ final class AppStoreModel: ObservableObject {
         launchDownloadExecution(taskId: id, cancelToken: freshToken)
     }
 
-    /// Cancels an active download or removes a failed/paused task and deletes its `.partial` staging file.
+    /// Stops a running download but keeps its `.partial` file, so Resume continues from there.
+    func pauseActiveDownload(id: String) {
+        guard let idx = activeDownloads.firstIndex(where: { $0.id == id }),
+              !activeDownloads[idx].isResumable
+        else { return }
+        activeDownloads[idx].isPaused = true
+        activeDownloads[idx].isRetrying = false
+        activeDownloads[idx].bytesPerSec = 0
+        activeDownloads[idx].stageText = L10n.tr("download.stage.paused")
+        activeDownloads[idx].cancelToken.cancel()
+    }
+
+    /// Cancels an active download or removes a paused/failed task, and deletes its `.partial` file.
     func cancelAndRemoveActiveDownload(id: String) {
         guard let item = activeDownloads.first(where: { $0.id == id }) else { return }
         item.cancelToken.cancel()
         activeDownloads.removeAll { $0.id == id }
-        if let core {
-            _ = core.discardPartialDownload(
-                bundleId: item.bundleId,
-                externalVersionId: item.externalVersionId,
-                platform: item.platform
-            )
-            cacheBytes = core.cacheSizeBytes()
+        guard let core else { return }
+        if let partialPath = item.resolvedPartialPath {
+            // A download still writing the file deletes it once it has stopped.
+            _ = core.discardPartialPath(partialPath: partialPath)
         }
+        cacheBytes = core.cacheSizeBytes()
     }
 
     func deleteCompletedDownload(_ item: FfiDownloadedIpa) {
@@ -258,7 +295,8 @@ final class AppStoreModel: ObservableObject {
                     bundleId: snapshot.bundleId,
                     appName: snapshot.appName,
                     artworkUrl: snapshot.artworkUrl,
-                    externalVersionId: snapshot.externalVersionId,
+                    // A resumed task continues the build it started with.
+                    externalVersionId: snapshot.resolvedExternalVersionId ?? snapshot.externalVersionId,
                     platform: snapshot.platform,
                     autoPurchase: snapshot.autoPurchase,
                     progress: bridge,
@@ -268,8 +306,8 @@ final class AppStoreModel: ObservableObject {
                 completedDownloads = (try? core.listDownloads()) ?? [record]
                 cacheBytes = core.cacheSizeBytes()
             } catch FfiError.Cancelled {
-                // Removed via explicit `cancelAndRemoveActiveDownload`.
-                activeDownloads.removeAll { $0.id == taskId && $0.cancelToken === cancelToken }
+                // Paused (the task stays for Resume) or removed (the task is gone already).
+                cacheBytes = core.cacheSizeBytes()
             } catch {
                 // Keep the task in `activeDownloads` with its persisted progress so the user can tap
                 // "Resume" after switching Wi-Fi / Cellular / VPN without losing downloaded bytes!
@@ -287,7 +325,16 @@ final class AppStoreModel: ObservableObject {
         guard let idx = activeDownloads.firstIndex(where: { $0.id == taskId && $0.cancelToken === token }) else {
             return
         }
+        if case let .resolved(externalVersionId, partialPath) = stage {
+            activeDownloads[idx].resolvedExternalVersionId = externalVersionId
+            activeDownloads[idx].resolvedPartialPath = partialPath
+            return
+        }
+        // Progress delivered after a pause or failure must not overwrite it.
+        guard !activeDownloads[idx].isResumable else { return }
         switch stage {
+        case .resolved:
+            break
         case .preparing:
             activeDownloads[idx].isRetrying = false
             activeDownloads[idx].stageText = L10n.tr("download.stage.preparing")

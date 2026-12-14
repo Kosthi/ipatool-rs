@@ -43,7 +43,7 @@ pub async fn list_versions_for_platform(
     account: &Account,
     platform: Platform,
 ) -> Result<ListVersionsOutput, ClientError> {
-    let dict = crate::api::download::fetch_download_product_dict_for_platform(
+    let (dict, _) = crate::api::download::fetch_download_product_dict_for_platform(
         client, app_id, account, None, platform,
     )
     .await?;

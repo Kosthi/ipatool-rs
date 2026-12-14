@@ -87,10 +87,7 @@ struct AppDetailView: View {
                     value: app.minimumOsVersion.map { "\(app.platform.osVersionPrefix) \($0)+" } ?? "—"
                 )
                 Spacer()
-                statPill(
-                    title: L10n.tr("detail.stat.price"),
-                    value: app.formattedPrice ?? (app.price <= 0 ? L10n.tr("common.free") : String(format: "$%.2f", app.price))
-                )
+                statPill(title: L10n.tr("detail.stat.price"), value: Formatters.price(of: app))
             }
         }
         .padding(14)
@@ -157,7 +154,8 @@ struct AppDetailView: View {
                 }
             }
 
-            if app.price <= 0.0 {
+            // Only a known free price: an unknown one (negative) may be a paid app.
+            if app.price == 0 {
                 Button {
                     claimFreeLicense()
                 } label: {
@@ -290,7 +288,8 @@ struct AppDetailView: View {
                 let label = resolvedVerString.map { "v\($0)" } ?? entry.externalVersionId
                 store.startDownload(
                     app: app,
-                    externalVersionId: entry.externalVersionId,
+                    // The latest build is the same task as the main "Download Latest" button.
+                    externalVersionId: entry.isLatest ? nil : entry.externalVersionId,
                     versionLabel: label
                 )
             } label: {
@@ -350,7 +349,7 @@ struct AppDetailView: View {
                 let out = try await core.listVersions(
                     appId: app.id,
                     platform: app.platform,
-                    autoPurchase: app.price <= 0.0
+                    autoPurchase: app.price == 0
                 )
                 versionList = out
                 isLoadingVersions = false

@@ -484,6 +484,7 @@ mod tests {
             total: 8192,
             output_path: None,
             partial_path: None,
+            external_version_id: None,
             auto_install: false,
             retry_status: None,
             error: Some("connection reset".into()),
@@ -496,5 +497,113 @@ mod tests {
             action_rx.try_recv(),
             Ok(Action::ResumeDownload(7))
         ));
+    }
+
+    fn tv_download(stage: DownloadStage) -> DownloadTask {
+        DownloadTask {
+            id: 7,
+            app_id: 100,
+            bundle_id: "com.example.app".into(),
+            app_name: "Demo".into(),
+            platform: Platform::AppleTV,
+            stage,
+            progress: 0,
+            total: 0,
+            output_path: None,
+            partial_path: None,
+            external_version_id: None,
+            auto_install: false,
+            retry_status: None,
+            error: None,
+            cancel_token: CancellationToken::new(),
+        }
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("ipatool-tui-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn downloading_an_app_again_joins_its_running_download() {
+        let mut app = test_app();
+        app.account = Some(ipatool_core::model::Account {
+            email: "user@example.com".into(),
+            password_token: "token".into(),
+            directory_services_id: "1".into(),
+            name: "User".into(),
+            store_front: "143441-1,29".into(),
+            pod: None,
+            password: None,
+        });
+        app.downloads.push(tv_download(DownloadStage::Downloading));
+
+        crate::tui::enqueue_download(
+            &mut app,
+            "com.example.app".into(),
+            "Demo".into(),
+            100,
+            Platform::AppleTV,
+            true,
+        );
+
+        assert_eq!(app.downloads.len(), 1);
+        assert_eq!(app.next_download_id, 0);
+        assert!(app.downloads[0].auto_install);
+    }
+
+    #[tokio::test]
+    async fn removing_a_stopped_download_deletes_its_resolved_partial_file() {
+        let dir = temp_dir("partial");
+        let partial = dir.join("com.example.app_appletv_42_1.0.ipa.partial");
+        std::fs::write(&partial, b"bytes").unwrap();
+        let mut app = test_app();
+        app.downloads.push(tv_download(DownloadStage::Failed));
+
+        crate::tui::process_action(
+            &mut app,
+            Action::DownloadResolved {
+                id: 7,
+                partial_path: partial.clone(),
+                external_version_id: Some("42".into()),
+            },
+        )
+        .await;
+        assert_eq!(app.downloads[0].external_version_id.as_deref(), Some("42"));
+
+        crate::tui::process_action(&mut app, Action::CancelDownload(7)).await;
+        assert!(app.downloads.is_empty());
+        assert!(!partial.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_packages_are_found_by_bundle_id_platform_and_version() {
+        let dir = temp_dir("saved");
+        for name in [
+            "com.example.app_ipad_42_1.0.ipa",
+            "com.example.app_42_1.0.ipa.partial",
+            "com.example.app_42_2.0.ipa",
+        ] {
+            std::fs::write(dir.join(name), b"").unwrap();
+        }
+        let find = |platform| crate::tui::find_saved_ipa(&dir, "com.example.app", "1.0", platform);
+
+        assert_eq!(find(Platform::IPhone), None);
+        assert_eq!(
+            find(Platform::IPad),
+            Some(dir.join("com.example.app_ipad_42_1.0.ipa"))
+        );
+
+        std::fs::write(dir.join("com.example.app_latest_1.0.ipa"), b"").unwrap();
+        assert_eq!(
+            find(Platform::IPhone),
+            Some(dir.join("com.example.app_latest_1.0.ipa"))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
