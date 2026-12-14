@@ -59,13 +59,28 @@ impl DownloadItem {
             .and_then(plist::Value::as_string)
             .map(str::trim)
             .unwrap_or("");
+        let has_mobile_sinfs = self
+            .sinfs
+            .iter()
+            .any(|s| !s.sinf.is_empty() && s.dp_info.is_empty());
+        let has_mac_dp_info = self.sinfs.iter().any(|s| !s.dp_info.is_empty());
+        let url_looks_pkg = self
+            .url
+            .split('?')
+            .next()
+            .unwrap_or(&self.url)
+            .to_ascii_lowercase()
+            .ends_with(".pkg");
+        let mac_meta = software_platform.eq_ignore_ascii_case("macos")
+            || (software_platform.is_empty() && product_type.eq_ignore_ascii_case("mac-os-app"));
 
         match requested_platform {
             Platform::IPhone | Platform::IPad | Platform::AppleTV | Platform::VisionOS => {
-                if software_platform.eq_ignore_ascii_case("macos")
-                    || (software_platform.is_empty()
-                        && product_type.eq_ignore_ascii_case("mac-os-app"))
-                {
+                // Universal Purchase apps (macOS + iOS/tvOS/visionOS sharing one Adam ID) can
+                // carry `mac-os-app` / `macos` metadata even when Apple delivers a mobile `.ipa`
+                // with mobile `sinf` blobs. Only reject an actual `.pkg` / `dpInfo` package, or
+                // macOS metadata that has no mobile `sinf` blobs.
+                if url_looks_pkg || has_mac_dp_info || (mac_meta && !has_mobile_sinfs) {
                     return Err(ClientError::UnexpectedResponse(format!(
                         "App Store returned a macOS package for requested {} platform",
                         requested_platform.display_name()
@@ -79,17 +94,6 @@ impl DownloadItem {
                 } else {
                     product_type.eq_ignore_ascii_case("ios-app")
                 };
-                let has_mobile_sinfs = self
-                    .sinfs
-                    .iter()
-                    .any(|s| !s.sinf.is_empty() && s.dp_info.is_empty());
-                let url_looks_pkg = self
-                    .url
-                    .split('?')
-                    .next()
-                    .unwrap_or(&self.url)
-                    .to_ascii_lowercase()
-                    .ends_with(".pkg");
 
                 if mobile_meta || (!url_looks_pkg && has_mobile_sinfs) {
                     return Err(ClientError::UnexpectedResponse(
@@ -2012,6 +2016,52 @@ mod tests {
         assert_eq!(
             bare.resolved_package_format(Platform::IPad).unwrap(),
             PackageFormat::Ipa
+        );
+    }
+
+    #[test]
+    fn universal_app_mobile_ipa_with_macos_listing_metadata_is_accepted_on_tvos() {
+        // Real-world case (e.g., Universal Purchase Mac+iOS+tvOS apps): Apple stamps
+        // `software-platform: macos` / `product-type: mac-os-app` in commerce metadata while
+        // serving an `.ipa` URL with mobile `sinf` blobs for the tvOS externalVersionId.
+        let mut metadata = plist::Dictionary::new();
+        metadata.insert(
+            "software-platform".into(),
+            plist::Value::String("macos".into()),
+        );
+        metadata.insert(
+            "product-type".into(),
+            plist::Value::String("mac-os-app".into()),
+        );
+        let mut item = sample_download_item();
+        if let plist::Value::Dictionary(dict) = &mut item {
+            dict.insert("metadata".into(), plist::Value::Dictionary(metadata));
+        }
+        let parsed: DownloadItem = plist::from_value(&item).unwrap();
+
+        assert_eq!(
+            parsed.resolved_package_format(Platform::AppleTV).unwrap(),
+            PackageFormat::Ipa
+        );
+        assert_eq!(
+            parsed.resolved_package_format(Platform::IPhone).unwrap(),
+            PackageFormat::Ipa
+        );
+        assert!(parsed.resolved_package_format(Platform::MacOS).is_err());
+
+        // An actual `.pkg` URL or `dpInfo` entry must still be rejected for tvOS.
+        let mut pkg_item = sample_download_item();
+        if let plist::Value::Dictionary(dict) = &mut pkg_item {
+            dict.insert(
+                "URL".into(),
+                plist::Value::String("https://osxapps.itunes.apple.com/App.pkg?sig=1".into()),
+            );
+        }
+        let pkg_parsed: DownloadItem = plist::from_value(&pkg_item).unwrap();
+        assert!(
+            pkg_parsed
+                .resolved_package_format(Platform::AppleTV)
+                .is_err()
         );
     }
 
