@@ -27,7 +27,6 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  IPHONEOS_DEPLOYMENT_TARGET: "15.0"
 
 jobs:
   build-ios:
@@ -78,6 +77,8 @@ jobs:
             cargo test -p ipatool-core --no-default-features --features unicorn-tci --locked
 
       - name: Build Unicorn-TCI, ipatool-ffi, Swift bindings, and ad-hoc signed IPA
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: "15.0"
         run: ./scripts/build-ios-ipa.sh
 
       - name: Check committed Swift bindings match the FFI crate

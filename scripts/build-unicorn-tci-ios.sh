@@ -42,6 +42,10 @@ if [[ "$HOST_BUILD" -eq 1 ]]; then
     ARCH="$(uname -m)"
     # Matches rustc's default for aarch64-apple-darwin, so the test binary links cleanly.
     DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}"
+    # Prevent caller/CI iOS env vars (e.g. IPHONEOS_DEPLOYMENT_TARGET) from making clang
+    # target iOS against MacOSX.sdk during `qemu/configure`.
+    unset IPHONEOS_DEPLOYMENT_TARGET TVOS_DEPLOYMENT_TARGET XROS_DEPLOYMENT_TARGET SDKROOT
+    export MACOSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET"
     # Not `UNICORN_TCI_LIB_DIR`: that names the iOS archive, which this must not overwrite.
     DEFAULT_OUT_DIR="$REPO_ROOT/.cache/unicorn-tci-host"
 else
@@ -49,6 +53,8 @@ else
     SDK="${IOS_SDK:-iphoneos}"
     ARCH="${IOS_ARCH:-arm64}"
     DEPLOYMENT_TARGET="${IOS_DEPLOYMENT_TARGET:-15.0}"
+    unset MACOSX_DEPLOYMENT_TARGET SDKROOT
+    export IPHONEOS_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET"
     DEFAULT_OUT_DIR="${UNICORN_TCI_LIB_DIR:-$REPO_ROOT/.cache/unicorn-tci-ios}"
 fi
 
