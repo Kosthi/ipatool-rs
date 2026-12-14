@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# End-to-end iOS unsigned IPA build script (macOS + Xcode + Rust + XcodeGen):
+# End-to-end iOS ad-hoc signed IPA build script (macOS + Xcode + Rust + XcodeGen):
 # 1. Builds Unicorn 2.1.4 + QEMU TCI static archive (`libunicorn.a`) for iOS arm64
 # 2. Builds `libipatool_ffi.a` (`aarch64-apple-ios`, `--release`)
 # 3. Generates fresh Swift UniFFI bindings (`ios/Generated/ipatool_ffi.swift` & `.h`)
-# 4. Generates `ios/IpatoolIOS.xcodeproj` with XcodeGen and archives unsigned `ipatool-ios.ipa`
+# 4. Generates `ios/IpatoolIOS.xcodeproj` with XcodeGen and builds `IpatoolIOS.app`
+# 5. Applies ad-hoc signature (`codesign --sign -`) and packages `ipatool-ios.ipa`
 
 set -euo pipefail
 
@@ -16,7 +17,7 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
     exit 1
 fi
 
-for cmd in cargo rustup cmake xcodegen xcodebuild ditto; do
+for cmd in cargo rustup cmake xcodegen xcodebuild codesign ditto; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
         echo "error: required tool '$cmd' is missing from PATH" >&2
         exit 1
@@ -90,7 +91,17 @@ if [[ ! -d "$APP_PATH" ]]; then
     exit 1
 fi
 
-echo "==> [5/5] Packaging unsigned ipatool-ios.ipa"
+for lang in en zh-Hans; do
+    if [[ ! -f "$APP_PATH/$lang.lproj/Localizable.strings" ]]; then
+        echo "error: missing bundled localization $lang.lproj/Localizable.strings in $APP_PATH" >&2
+        exit 1
+    fi
+done
+
+echo "==> [5/5] Applying ad-hoc signature & packaging ipatool-ios.ipa"
+codesign --force --deep --sign - "$APP_PATH"
+codesign --verify --deep --strict "$APP_PATH"
+
 STAGE_DIR="$REPO_ROOT/build/ipa-stage"
 OUT_IPA="${OUT_IPA:-$REPO_ROOT/build/ipatool-ios.ipa}"
 rm -rf "$STAGE_DIR" "$OUT_IPA"
@@ -109,4 +120,4 @@ if otool -L "$APP_PATH/IpatoolIOS" | grep -E "libipatool_ffi|libunicorn"; then
     exit 1
 fi
 ls -lh "$OUT_IPA"
-echo "==> Successfully packaged unsigned iOS archive: $OUT_IPA"
+echo "==> Successfully packaged ad-hoc signed iOS archive: $OUT_IPA"

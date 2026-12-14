@@ -20,12 +20,12 @@ struct AppDetailView: View {
                 actionButtons
                 versionHistorySection
                 if let notes = app.releaseNotes, !notes.isEmpty {
-                    textSection(title: "版本更新说明", content: notes, alwaysExpanded: true)
+                    textSection(title: L10n.tr("detail.release_notes"), content: notes, alwaysExpanded: true)
                 }
                 if let desc = app.description, !desc.isEmpty {
-                    textSection(title: "应用简介", content: desc, alwaysExpanded: showFullDescription)
+                    textSection(title: L10n.tr("detail.description"), content: desc, alwaysExpanded: showFullDescription)
                     if !showFullDescription && desc.count > 220 {
-                        Button("展开全部简介") {
+                        Button(L10n.tr("detail.expand_description")) {
                             showFullDescription = true
                         }
                         .font(.footnote)
@@ -56,7 +56,7 @@ struct AppDetailView: View {
 
                     Button {
                         UIPasteboard.general.string = app.bundleId
-                        store.alertMessage = "已复制 Bundle ID：\(app.bundleId)"
+                        store.alertMessage = L10n.fmt("detail.copied_bundle_id", app.bundleId)
                     } label: {
                         HStack(spacing: 4) {
                             Text(app.bundleId)
@@ -73,13 +73,16 @@ struct AppDetailView: View {
             Divider()
 
             HStack {
-                statPill(title: "当前版本", value: app.version.map { "v\($0)" } ?? "—")
+                statPill(title: L10n.tr("detail.stat.version"), value: app.version.map { "v\($0)" } ?? "—")
                 Spacer()
-                statPill(title: "大小", value: app.fileSizeBytes.map(Formatters.bytes) ?? "—")
+                statPill(title: L10n.tr("detail.stat.size"), value: app.fileSizeBytes.map(Formatters.bytes) ?? "—")
                 Spacer()
-                statPill(title: "最低系统", value: app.minimumOsVersion.map { "iOS \($0)+" } ?? "—")
+                statPill(title: L10n.tr("detail.stat.min_os"), value: app.minimumOsVersion.map { "iOS \($0)+" } ?? "—")
                 Spacer()
-                statPill(title: "价格", value: app.formattedPrice ?? (app.price <= 0 ? "免费" : String(format: "$%.2f", app.price)))
+                statPill(
+                    title: L10n.tr("detail.stat.price"),
+                    value: app.formattedPrice ?? (app.price <= 0 ? L10n.tr("common.free") : String(format: "$%.2f", app.price))
+                )
             }
         }
         .padding(14)
@@ -105,8 +108,11 @@ struct AppDetailView: View {
             } label: {
                 HStack {
                     Image(systemName: "arrow.down.circle.fill")
-                    Text("一键下载最新版本 IPA\(app.version.map { " (v\($0))" } ?? "")")
-                        .fontWeight(.semibold)
+                    Text(
+                        app.version.map { L10n.fmt("detail.action.download_latest_version", $0) }
+                            ?? L10n.tr("detail.action.download_latest")
+                    )
+                    .fontWeight(.semibold)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 6)
@@ -124,7 +130,7 @@ struct AppDetailView: View {
                         } else {
                             Image(systemName: "checkmark.seal")
                         }
-                        Text("仅领取免费 App 许可")
+                        Text(L10n.tr("detail.action.claim_free_license"))
                     }
                     .frame(maxWidth: .infinity)
                 }
@@ -137,7 +143,7 @@ struct AppDetailView: View {
     private var versionHistorySection: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("历史版本与降级", systemImage: "clock.arrow.circlepath")
+                Label(L10n.tr("detail.versions.title"), systemImage: "clock.arrow.circlepath")
                     .font(.headline)
                 Spacer()
                 Button {
@@ -146,7 +152,7 @@ struct AppDetailView: View {
                     if isLoadingVersions {
                         ProgressView()
                     } else {
-                        Text(versionList == nil ? "查询历史版本" : "刷新")
+                        Text(versionList == nil ? L10n.tr("detail.versions.load_button") : L10n.tr("common.refresh"))
                             .font(.subheadline)
                     }
                 }
@@ -161,11 +167,11 @@ struct AppDetailView: View {
 
             if let list = versionList {
                 if list.versions.isEmpty {
-                    Text("该应用未返回历史版本列表。")
+                    Text(L10n.tr("detail.versions.empty"))
                         .font(.subheadline)
                         .foregroundColor(.secondary)
                 } else {
-                    Text("共 \(list.versions.count) 个版本记录（点击「解析版本号」可通过 HTTP Range 读取版本号与发布日期）：")
+                    Text(L10n.fmt("detail.versions.count_hint", list.versions.count))
                         .font(.caption)
                         .foregroundColor(.secondary)
 
@@ -176,7 +182,7 @@ struct AppDetailView: View {
                     }
                 }
             } else if !isLoadingVersions {
-                Text("需要已登录 Apple ID。点击「查询历史版本」获取该应用在 App Store 归档的全部历史版本 ID，支持任意旧版一键下载降级。")
+                Text(L10n.tr("detail.versions.login_hint"))
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
@@ -198,12 +204,12 @@ struct AppDetailView: View {
                         Text("v\(ver)")
                             .font(.subheadline.weight(.semibold))
                     } else {
-                        Text("Build ID \(entry.externalVersionId)")
+                        Text(L10n.fmt("detail.versions.build_id", entry.externalVersionId))
                             .font(.system(.subheadline, design: .monospaced))
                     }
 
                     if entry.isLatest {
-                        Text("最新")
+                        Text(L10n.tr("detail.versions.latest_badge"))
                             .font(.caption2.weight(.bold))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
@@ -234,7 +240,7 @@ struct AppDetailView: View {
                         ProgressView()
                             .scaleEffect(0.75)
                     } else {
-                        Text("解析版本号")
+                        Text(L10n.tr("detail.versions.resolve_button"))
                             .font(.caption)
                     }
                 }
@@ -250,7 +256,7 @@ struct AppDetailView: View {
                     versionLabel: label
                 )
             } label: {
-                Label("下载", systemImage: "arrow.down.to.line")
+                Label(L10n.tr("detail.versions.download_button"), systemImage: "arrow.down.to.line")
                     .font(.caption.weight(.semibold))
             }
             .buttonStyle(.borderedProminent)
@@ -275,7 +281,7 @@ struct AppDetailView: View {
         guard let core = store.core else { return }
         guard store.account != nil else {
             store.selectedTab = .account
-            store.alertMessage = "请先登录 Apple ID。"
+            store.alertMessage = L10n.tr("detail.auth_required_for_license")
             return
         }
         isClaimingLicense = true
@@ -283,7 +289,7 @@ struct AppDetailView: View {
             do {
                 try await core.purchaseLicense(appId: app.id)
                 isClaimingLicense = false
-                store.alertMessage = "已成功领取「\(app.name)」的免费 App Store 许可。"
+                store.alertMessage = L10n.fmt("detail.license_claimed_message", app.name)
             } catch {
                 isClaimingLicense = false
                 store.alertMessage = Formatters.friendlyError(error)
@@ -295,7 +301,7 @@ struct AppDetailView: View {
         guard let core = store.core else { return }
         guard store.account != nil else {
             store.selectedTab = .account
-            store.alertMessage = "请先登录 Apple ID 后再查询历史版本。"
+            store.alertMessage = L10n.tr("detail.auth_required_for_versions")
             return
         }
         isLoadingVersions = true
@@ -327,7 +333,7 @@ struct AppDetailView: View {
                 inspectingIds.remove(externalId)
             } catch {
                 inspectingIds.remove(externalId)
-                store.alertMessage = "解析版本 \(externalId) 失败：\(Formatters.friendlyError(error))"
+                store.alertMessage = L10n.fmt("detail.versions.resolve_failed", externalId, Formatters.friendlyError(error))
             }
         }
     }

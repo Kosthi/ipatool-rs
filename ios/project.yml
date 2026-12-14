@@ -2,6 +2,11 @@ name: IpatoolIOS
 
 options:
   bundleIdPrefix: rs.ipatool
+  developmentLanguage: en
+  knownRegions:
+    - en
+    - zh-Hans
+  useBaseInternationalization: false
   deploymentTarget:
     iOS: "15.0"
   generateEmptyDirectories: true
@@ -15,18 +20,21 @@ targets:
       - path: Sources
         excludes:
           - "Info.plist"
+      - path: Resources
       - path: Generated/ipatool_ffi.swift
       - path: Assets.xcassets
     info:
       path: Sources/Info.plist
       properties:
+        CFBundleDevelopmentRegion: $(DEVELOPMENT_LANGUAGE)
+        CFBundleLocalizations:
+          - en
+          - zh-Hans
         CFBundleDisplayName: ipatool
         CFBundleShortVersionString: "0.3.1"
         CFBundleVersion: "1"
         LSRequiresIPhoneOS: true
         UILaunchScreen: {}
-        UIApplicationSceneManifest:
-          UIApplicationSupportsMultipleScenes: false
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft
@@ -44,6 +52,7 @@ targets:
           NSAllowsLocalNetworking: true
     settings:
       base:
+        DEVELOPMENT_LANGUAGE: en
         PRODUCT_BUNDLE_IDENTIFIER: rs.ipatool.ios
         PRODUCT_NAME: IpatoolIOS
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

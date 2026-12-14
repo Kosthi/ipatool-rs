@@ -31,7 +31,7 @@ env:
 
 jobs:
   build-ios:
-    name: Build Unsigned iOS IPA (arm64 / Unicorn-TCI)
+    name: Build Ad-Hoc Signed iOS IPA (arm64 / Unicorn-TCI)
     runs-on: macos-latest
     permissions:
       contents: read
@@ -62,15 +62,18 @@ jobs:
           brew list cmake >/dev/null 2>&1 || brew install cmake
           brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
 
-      - name: Build Unicorn-TCI, ipatool-ffi, Swift bindings, and unsigned IPA
+      - name: Build Unicorn-TCI, ipatool-ffi, Swift bindings, and ad-hoc signed IPA
         run: ./scripts/build-ios-ipa.sh
 
       - name: Verify packaged IPA structure
         run: |
           unzip -l build/ipatool-ios.ipa | grep "Payload/IpatoolIOS.app/IpatoolIOS"
+          unzip -l build/ipatool-ios.ipa | grep "Payload/IpatoolIOS.app/_CodeSignature/CodeResources"
+          unzip -l build/ipatool-ios.ipa | grep "Payload/IpatoolIOS.app/en.lproj/Localizable.strings"
+          unzip -l build/ipatool-ios.ipa | grep "Payload/IpatoolIOS.app/zh-Hans.lproj/Localizable.strings"
           shasum -a 256 build/ipatool-ios.ipa
 
-      - name: Upload unsigned ipatool-ios.ipa artifact
+      - name: Upload ad-hoc signed ipatool-ios.ipa artifact
         uses: actions/upload-artifact@v4
         with:
           name: ipatool-ios.ipa

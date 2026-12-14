@@ -8,6 +8,7 @@ struct AccountTabView: View {
     @State private var email: String = ""
     @State private var password: String = ""
     @State private var isSigningIn: Bool = false
+    @State private var isFirstTimeCacheDownload: Bool = false
     @State private var loginError: String?
 
     @State private var showTwoFactorSheet: Bool = false
@@ -27,7 +28,7 @@ struct AccountTabView: View {
                 aboutSection
             }
             .listStyle(.insetGrouped)
-            .navigationTitle("Apple ID 账号")
+            .navigationTitle(L10n.tr("account.nav_title"))
             .sheet(isPresented: $showTwoFactorSheet) {
                 TwoFactorSheetView(
                     email: email,
@@ -49,7 +50,7 @@ struct AccountTabView: View {
     }
 
     private func signedInSection(_ account: FfiAccountInfo) -> some View {
-        Section("当前已登录账号") {
+        Section(L10n.tr("account.signed_in.section")) {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Image(systemName: "person.crop.circle.badge.checkmark")
@@ -66,9 +67,15 @@ struct AccountTabView: View {
             }
             .padding(.vertical, 4)
 
-            infoRow(title: "商店国家 / 地区", value: Formatters.countryDisplayName(account.countryCode))
-            infoRow(title: "StoreFront ID", value: account.storeFront.isEmpty ? "—" : account.storeFront)
-            infoRow(title: "DSID", value: account.directoryServicesId)
+            infoRow(
+                title: L10n.tr("account.signed_in.storefront_region"),
+                value: Formatters.countryDisplayName(account.countryCode)
+            )
+            infoRow(
+                title: L10n.tr("account.signed_in.storefront_id"),
+                value: account.storeFront.isEmpty ? "—" : account.storeFront
+            )
+            infoRow(title: L10n.tr("account.signed_in.dsid"), value: account.directoryServicesId)
 
             Button(role: .destructive) {
                 store.signOut()
@@ -76,7 +83,7 @@ struct AccountTabView: View {
             } label: {
                 HStack {
                     Image(systemName: "rectangle.portrait.and.arrow.right")
-                    Text("退出登录并清除 Keychain 凭据")
+                    Text(L10n.tr("account.signed_in.sign_out"))
                 }
             }
         }
@@ -84,14 +91,14 @@ struct AccountTabView: View {
 
     private var signInFormSection: some View {
         Section {
-            TextField("Apple ID 邮箱", text: $email)
+            TextField(L10n.tr("account.signin.email_placeholder"), text: $email)
                 .keyboardType(.emailAddress)
                 .textContentType(.username)
                 .autocapitalization(.none)
                 .disableAutocorrection(true)
                 .disabled(isSigningIn)
 
-            SecureField("密码", text: $password)
+            SecureField(L10n.tr("account.signin.password_placeholder"), text: $password)
                 .textContentType(.password)
                 .disabled(isSigningIn)
 
@@ -108,38 +115,64 @@ struct AccountTabView: View {
                     if isSigningIn {
                         ProgressView()
                             .padding(.trailing, 6)
-                        Text("正在通过 Unicorn-TCI 建立 SAP/ADI 签名…")
+                        Text(
+                            isFirstTimeCacheDownload
+                                ? L10n.tr("account.signin.loading_first_time")
+                                : L10n.tr("account.signin.loading")
+                        )
+                        .multilineTextAlignment(.leading)
                     } else {
                         Image(systemName: "key.fill")
-                        Text("登录 Apple ID")
+                        Text(L10n.tr("account.signin.button"))
                             .fontWeight(.semibold)
                     }
                 }
                 .frame(maxWidth: .infinity)
             }
             .disabled(isSigningIn || email.trimmingCharacters(in: .whitespaces).isEmpty || password.isEmpty)
+
+            if isSigningIn && isFirstTimeCacheDownload {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "arrow.down.circle")
+                        .foregroundColor(.accentColor)
+                    Text(L10n.tr("account.signin.first_time_notice"))
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                .padding(.vertical, 2)
+            }
         } header: {
-            Text("登录 App Store")
+            Text(L10n.tr("account.signin.section"))
         } footer: {
-            Text("凭据通过 iOS Security.framework 保存在本机 Keychain（AfterFirstUnlockThisDeviceOnly），仅用于直连 Apple 官方认证与购买下载接口。首次登录会自动下载并缓存 Apple 签名框架资产。")
+            Text(L10n.tr("account.signin.footer"))
         }
     }
 
     private var storageAndSecuritySection: some View {
-        Section("存储与本机环境") {
-            infoRow(title: "持久化设备 GUID", value: store.deviceGuid, monospaced: true)
+        Section(L10n.tr("account.environment.section")) {
+            infoRow(
+                title: L10n.tr("account.environment.device_guid"),
+                value: store.deviceGuid,
+                monospaced: true
+            )
 
             if !store.otaCaFingerprint.isEmpty {
-                infoRow(title: "本机 OTA CA 指纹", value: store.otaCaFingerprint, monospaced: true)
+                infoRow(
+                    title: L10n.tr("account.environment.ota_ca_fingerprint"),
+                    value: store.otaCaFingerprint,
+                    monospaced: true
+                )
             }
 
             infoRow(
-                title: "TrollStore 直装检测",
-                value: otaManager.isTrollStoreAvailable ? "已就绪 (apple-magnifier://)" : "未检测到"
+                title: L10n.tr("account.environment.trollstore_status"),
+                value: otaManager.isTrollStoreAvailable
+                    ? L10n.tr("account.environment.trollstore_ready")
+                    : L10n.tr("account.environment.trollstore_not_detected")
             )
 
             HStack {
-                Text("可清理框架/临时缓存")
+                Text(L10n.tr("account.environment.purgeable_cache"))
                 Spacer()
                 Text(Formatters.bytes(store.cacheBytes))
                     .foregroundColor(.secondary)
@@ -149,15 +182,15 @@ struct AccountTabView: View {
             Button {
                 store.clearAssetCache()
             } label: {
-                Label("清理缓存 (保留账号与已下载 IPA)", systemImage: "trash.slash")
+                Label(L10n.tr("account.environment.clear_cache_button"), systemImage: "trash.slash")
             }
         }
     }
 
     private var aboutSection: some View {
-        Section("关于 ipatool iOS") {
-            infoRow(title: "版本", value: "v0.3.1 (Unicorn-TCI Zero-JIT)")
-            infoRow(title: "执行引擎", value: "Unicorn 2.1.4 + QEMU TCI (32 MiB TB)")
+        Section(L10n.tr("account.about.section")) {
+            infoRow(title: L10n.tr("account.about.version"), value: "v0.3.1 (Unicorn-TCI Zero-JIT)")
+            infoRow(title: L10n.tr("account.about.engine"), value: "Unicorn 2.1.4 + QEMU TCI (32 MiB TB)")
         }
     }
 
@@ -176,6 +209,7 @@ struct AccountTabView: View {
         let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedEmail.isEmpty, !password.isEmpty else { return }
 
+        isFirstTimeCacheDownload = (store.cacheBytes == 0)
         isSigningIn = true
         loginError = nil
         twoFactorError = nil
@@ -184,13 +218,16 @@ struct AccountTabView: View {
             do {
                 try await store.signIn(email: trimmedEmail, password: password, authCode: nil)
                 isSigningIn = false
+                isFirstTimeCacheDownload = false
                 password = ""
             } catch FfiError.AuthCodeRequired {
                 isSigningIn = false
+                isFirstTimeCacheDownload = false
                 twoFactorCode = ""
                 showTwoFactorSheet = true
             } catch {
                 isSigningIn = false
+                isFirstTimeCacheDownload = false
                 loginError = Formatters.friendlyError(error)
             }
         }
@@ -200,6 +237,7 @@ struct AccountTabView: View {
         let code = twoFactorCode.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !code.isEmpty else { return }
 
+        isFirstTimeCacheDownload = (store.cacheBytes == 0)
         isSigningIn = true
         twoFactorError = nil
 
@@ -211,11 +249,13 @@ struct AccountTabView: View {
                     authCode: code
                 )
                 isSigningIn = false
+                isFirstTimeCacheDownload = false
                 showTwoFactorSheet = false
                 twoFactorCode = ""
                 password = ""
             } catch {
                 isSigningIn = false
+                isFirstTimeCacheDownload = false
                 twoFactorError = Formatters.friendlyError(error)
             }
         }
@@ -234,11 +274,11 @@ private struct TwoFactorSheetView: View {
         NavigationView {
             Form {
                 Section {
-                    Text("请输入受信任苹果设备或短信收到的 6 位双重认证（2FA）验证码，以完成 `\(email)` 的登录。")
+                    Text(L10n.fmt("account.2fa.prompt", email))
                         .font(.subheadline)
                         .foregroundColor(.secondary)
 
-                    TextField("6 位验证码", text: $code)
+                    TextField(L10n.tr("account.2fa.code_placeholder"), text: $code)
                         .keyboardType(.numberPad)
                         .textContentType(.oneTimeCode)
                         .font(.system(.title3, design: .monospaced))
@@ -258,21 +298,21 @@ private struct TwoFactorSheetView: View {
                                 ProgressView()
                                     .padding(.trailing, 6)
                             }
-                            Text("验证并登录")
+                            Text(L10n.tr("account.2fa.submit_button"))
                                 .fontWeight(.semibold)
                         }
                         .frame(maxWidth: .infinity)
                     }
                     .disabled(isSubmitting || code.trimmingCharacters(in: .whitespaces).count < 6)
                 } header: {
-                    Text("Apple ID 双重认证")
+                    Text(L10n.tr("account.2fa.section"))
                 }
             }
-            .navigationTitle("双重认证 (2FA)")
+            .navigationTitle(L10n.tr("account.2fa.nav_title"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") {
+                    Button(L10n.tr("common.cancel")) {
                         onCancel()
                     }
                     .disabled(isSubmitting)

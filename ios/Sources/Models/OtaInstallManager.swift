@@ -54,7 +54,7 @@ final class OtaInstallManager: ObservableObject {
     /// one-time CA trust if untrusted, and launches `itms-services://` with background keep-alive.
     func startLoopbackOtaInstall(ipa: FfiDownloadedIpa, core: IpatoolCore?) {
         guard let core else {
-            phase = .failed("核心服务未初始化")
+            phase = .failed(L10n.tr("ota.error.core_uninitialized"))
             return
         }
         pendingModeIsTrollStore = false
@@ -81,7 +81,7 @@ final class OtaInstallManager: ObservableObject {
     /// One-tap zero-CA direct installation via TrollStore (`apple-magnifier://install?url=http://127.0.0.1...`).
     func installViaTrollStore(ipa: FfiDownloadedIpa, core: IpatoolCore?) {
         guard let core else {
-            phase = .failed("核心服务未初始化")
+            phase = .failed(L10n.tr("ota.error.core_uninitialized"))
             return
         }
         pendingModeIsTrollStore = true
@@ -94,7 +94,7 @@ final class OtaInstallManager: ObservableObject {
             guard let encodedHttpUrl = info.httpIpaUrl.addingPercentEncoding(withAllowedCharacters: allowed),
                   let magnifierUrl = URL(string: "apple-magnifier://install?url=\(encodedHttpUrl)")
             else {
-                phase = .failed("构造 TrollStore URL 失败")
+                phase = .failed(L10n.tr("ota.error.trollstore_url_failed"))
                 return
             }
 
@@ -194,7 +194,7 @@ final class OtaInstallManager: ObservableObject {
 
     private func triggerItmsInstall(info: FfiOtaSessionInfo) {
         guard let itmsUrl = URL(string: info.itmsUrl) else {
-            phase = .failed("无效的 itms-services 地址")
+            phase = .failed(L10n.tr("ota.error.invalid_itms_url"))
             return
         }
         beginKeepAliveBackgroundTask()

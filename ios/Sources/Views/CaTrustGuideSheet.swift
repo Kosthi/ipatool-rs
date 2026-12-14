@@ -10,18 +10,18 @@ struct CaTrustGuideSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     VStack(alignment: .leading, spacing: 8) {
-                        Label("一次性本机 OTA 证书信任引导", systemImage: "lock.shield.fill")
+                        Label(L10n.tr("ca_guide.header_title"), systemImage: "lock.shield.fill")
                             .font(.title3.weight(.bold))
                             .foregroundColor(.accentColor)
 
-                        Text("iOS 规定 `itms-services://` 本地回环安装必须通过受信任的 HTTPS 连接。ipatool 已在您的设备本地生成专属自签名根证书（私钥仅保存在本机沙盒，永不上传），只需完成以下一次性设置即可永久免电脑直装：")
+                        Text(L10n.tr("ca_guide.header_subtitle"))
                             .font(.subheadline)
                             .foregroundColor(.secondary)
                     }
 
                     if let fp = otaManager.activeSession?.caFingerprint, !fp.isEmpty {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("本机根证书 SHA-256 指纹（用于核对）")
+                            Text(L10n.tr("ca_guide.fingerprint_label"))
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                             Text(fp)
@@ -35,13 +35,13 @@ struct CaTrustGuideSheet: View {
 
                     stepCard(
                         number: "1",
-                        title: "下载本机 CA 描述文件",
-                        detail: "点击下方按钮在 Safari 打开 `http://localhost/ca.cer`，在系统弹窗中点击「允许」下载描述文件。"
+                        title: L10n.tr("ca_guide.step1.title"),
+                        detail: L10n.tr("ca_guide.step1.detail")
                     ) {
                         Button {
                             otaManager.downloadCaProfileInSafari()
                         } label: {
-                            Label("在 Safari 下载本机 CA 证书", systemImage: "safari.fill")
+                            Label(L10n.tr("ca_guide.step1.button"), systemImage: "safari.fill")
                                 .font(.subheadline.weight(.semibold))
                                 .frame(maxWidth: .infinity)
                         }
@@ -50,16 +50,16 @@ struct CaTrustGuideSheet: View {
 
                     stepCard(
                         number: "2",
-                        title: "在「设置」中安装描述文件",
-                        detail: "打开系统「设置」App → 点击顶部的「已下载描述文件」(或 通用 → VPN 与设备管理) → 选择 `ipatool Local OTA Root CA` 并点击右上角「安装」。"
+                        title: L10n.tr("ca_guide.step2.title"),
+                        detail: L10n.tr("ca_guide.step2.detail")
                     ) {
                         EmptyView()
                     }
 
                     stepCard(
                         number: "3",
-                        title: "开启针对根证书的完全信任",
-                        detail: "前往「设置 → 通用 → 关于本机 → 证书信任设置（滑到最底部）」，打开 `ipatool Local OTA Root CA` 右侧开关并确认，然后切回本应用即可自动触发安装！"
+                        title: L10n.tr("ca_guide.step3.title"),
+                        detail: L10n.tr("ca_guide.step3.detail")
                     ) {
                         EmptyView()
                     }
@@ -77,7 +77,7 @@ struct CaTrustGuideSheet: View {
                                 } else {
                                     Image(systemName: "checkmark.shield.fill")
                                 }
-                                Text("我已完成信任，立即检测并安装")
+                                Text(L10n.tr("ca_guide.verify_button"))
                                     .fontWeight(.semibold)
                             }
                             .frame(maxWidth: .infinity)
@@ -87,7 +87,7 @@ struct CaTrustGuideSheet: View {
                         .tint(.green)
                         .disabled(otaManager.isCheckingTrust)
 
-                        Text("提示：从系统「设置」切回本应用时会自动访问 ping_url 检测信任状态并自动拉起安装。")
+                        Text(L10n.tr("ca_guide.auto_verify_hint"))
                             .font(.caption2)
                             .foregroundColor(.secondary)
                             .multilineTextAlignment(.center)
@@ -96,11 +96,11 @@ struct CaTrustGuideSheet: View {
                 }
                 .padding(18)
             }
-            .navigationTitle("CA 证书配置")
+            .navigationTitle(L10n.tr("ca_guide.nav_title"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("稍后") {
+                    Button(L10n.tr("ca_guide.later_button")) {
                         dismiss()
                     }
                 }

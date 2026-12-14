@@ -14,13 +14,13 @@ struct DownloadsTabView: View {
                 } else {
                     List {
                         if otaManager.phase != .idle {
-                            Section("本机回环 OTA 安装会话 (127.0.0.1)") {
+                            Section(L10n.tr("downloads.ota.section")) {
                                 OtaSessionStatusCard()
                             }
                         }
 
                         if !store.activeDownloads.isEmpty {
-                            Section("正在下载 (\(store.activeDownloads.count))") {
+                            Section(L10n.fmt("downloads.active.section", store.activeDownloads.count)) {
                                 ForEach(store.activeDownloads) { task in
                                     ActiveDownloadRow(task: task) {
                                         store.cancelActiveDownload(id: task.id)
@@ -29,9 +29,9 @@ struct DownloadsTabView: View {
                             }
                         }
 
-                        Section("已就绪 IPA (\(store.completedDownloads.count))") {
+                        Section(L10n.fmt("downloads.completed.section", store.completedDownloads.count)) {
                             if store.completedDownloads.isEmpty {
-                                Text("暂无已下载的 IPA 包")
+                                Text(L10n.tr("downloads.completed.empty_row"))
                                     .font(.subheadline)
                                     .foregroundColor(.secondary)
                             } else {
@@ -53,7 +53,7 @@ struct DownloadsTabView: View {
                                         Button(role: .destructive) {
                                             store.deleteCompletedDownload(item)
                                         } label: {
-                                            Label("删除", systemImage: "trash")
+                                            Label(L10n.tr("common.delete"), systemImage: "trash")
                                         }
                                     }
                                 }
@@ -67,7 +67,7 @@ struct DownloadsTabView: View {
                     }
                 }
             }
-            .navigationTitle("下载与安装")
+            .navigationTitle(L10n.tr("downloads.nav_title"))
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
@@ -90,9 +90,9 @@ struct DownloadsTabView: View {
             Image(systemName: "tray.and.arrow.down")
                 .font(.system(size: 46))
                 .foregroundColor(.secondary)
-            Text("暂无下载任务")
+            Text(L10n.tr("downloads.empty.title"))
                 .font(.headline)
-            Text("在「搜索」页下载的 IPA 会自动完成原地 SINF 签名注入，并可在此通过本机 127.0.0.1 回环 OTA 一键安装到桌面或导出到「文件」。")
+            Text(L10n.tr("downloads.empty.subtitle"))
                 .font(.subheadline)
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
@@ -131,7 +131,7 @@ private struct ActiveDownloadRow: View {
                         .foregroundColor(.secondary)
                 }
                 .buttonStyle(.borderless)
-                .accessibilityLabel("取消下载")
+                .accessibilityLabel(L10n.tr("downloads.active.cancel_accessibility"))
             }
 
             if let fraction = task.fractionCompleted {
@@ -171,10 +171,13 @@ private struct OtaSessionStatusCard: View {
             HStack {
                 Image(systemName: statusIcon)
                     .foregroundColor(statusColor)
-                Text(otaManager.activeSession.map { "\($0.displayName) (v\($0.bundleVersion))" } ?? "本机 OTA 服务")
-                    .font(.subheadline.weight(.semibold))
+                Text(
+                    otaManager.activeSession.map { "\($0.displayName) (v\($0.bundleVersion))" }
+                        ?? L10n.tr("downloads.ota.default_title")
+                )
+                .font(.subheadline.weight(.semibold))
                 Spacer()
-                Button("关闭") {
+                Button(L10n.tr("common.close")) {
                     otaManager.stopSession()
                 }
                 .font(.caption)
@@ -187,24 +190,24 @@ private struct OtaSessionStatusCard: View {
             case .startingServer:
                 HStack(spacing: 8) {
                     ProgressView()
-                    Text("正在启动 127.0.0.1 本机 HTTPS OTA 服务…")
+                    Text(L10n.tr("downloads.ota.starting_server"))
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
             case .awaitingCaTrust:
-                Text("首次安装需信任本机自签 OTA 根证书。")
+                Text(L10n.tr("downloads.ota.awaiting_ca_trust"))
                     .font(.caption)
                     .foregroundColor(.orange)
-                Button("打开 CA 证书信任向导") {
+                Button(L10n.tr("downloads.ota.open_ca_guide_button")) {
                     otaManager.showCaGuideSheet = true
                 }
                 .font(.caption.weight(.semibold))
                 .buttonStyle(.borderedProminent)
             case .promptingSystemInstall:
-                Text("已唤起系统安装弹窗（保活任务运行中），请在系统提示中点击「安装」。")
+                Text(L10n.tr("downloads.ota.prompting_install"))
                     .font(.caption)
                     .foregroundColor(.secondary)
-                Button("重新唤起安装弹窗") {
+                Button(L10n.tr("downloads.ota.retrigger_button")) {
                     otaManager.retriggerSystemPrompt()
                 }
                 .font(.caption)
@@ -213,7 +216,7 @@ private struct OtaSessionStatusCard: View {
                 let fraction = total > 0 ? min(1.0, Double(sent) / Double(total)) : 0
                 ProgressView(value: fraction, total: 1.0)
                 HStack {
-                    Text("系统 installd 正在拉取 IPA…")
+                    Text(L10n.tr("downloads.ota.transferring"))
                     Spacer()
                     Text("\(Formatters.bytes(sent)) / \(Formatters.bytes(total)) · \(Formatters.speed(speed))")
                         .font(.caption2.monospacedDigit())
@@ -221,11 +224,11 @@ private struct OtaSessionStatusCard: View {
                 .font(.caption2)
                 .foregroundColor(.secondary)
             case .completed:
-                Text("IPA 回环传输已完成！iOS 正在主屏幕完成应用安装，服务将自动优雅关闭。")
+                Text(L10n.tr("downloads.ota.completed"))
                     .font(.caption)
                     .foregroundColor(.green)
             case let .failed(msg):
-                Text("安装出错：\(msg)")
+                Text(L10n.fmt("downloads.ota.failed", msg))
                     .font(.caption)
                     .foregroundColor(.red)
             }
@@ -311,7 +314,7 @@ private struct CompletedIpaRow: View {
                 Button {
                     onInstallOta()
                 } label: {
-                    Label("本机安装", systemImage: "iphone.and.arrow.forward")
+                    Label(L10n.tr("downloads.row.install_ota"), systemImage: "iphone.and.arrow.forward")
                         .font(.caption.weight(.semibold))
                         .frame(maxWidth: .infinity)
                 }
@@ -331,7 +334,7 @@ private struct CompletedIpaRow: View {
                 Button {
                     onShare()
                 } label: {
-                    Label("导出", systemImage: "square.and.arrow.up")
+                    Label(L10n.tr("downloads.row.export"), systemImage: "square.and.arrow.up")
                         .font(.caption)
                 }
                 .buttonStyle(.bordered)

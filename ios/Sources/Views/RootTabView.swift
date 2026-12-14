@@ -8,20 +8,20 @@ struct RootTabView: View {
         TabView(selection: $store.selectedTab) {
             SearchTabView()
                 .tabItem {
-                    Label("搜索", systemImage: "magnifyingglass")
+                    Label(L10n.tr("tab.search"), systemImage: "magnifyingglass")
                 }
                 .tag(RootTab.search)
 
             DownloadsTabView()
                 .tabItem {
-                    Label("下载", systemImage: "arrow.down.circle.fill")
+                    Label(L10n.tr("tab.downloads"), systemImage: "arrow.down.circle.fill")
                 }
                 .badge(store.activeDownloads.count)
                 .tag(RootTab.downloads)
 
             AccountTabView()
                 .tabItem {
-                    Label("账号", systemImage: "person.crop.circle")
+                    Label(L10n.tr("tab.account"), systemImage: "person.crop.circle")
                 }
                 .tag(RootTab.account)
         }
@@ -30,13 +30,13 @@ struct RootTabView: View {
                 .environmentObject(otaManager)
         }
         .alert(
-            "提示",
+            L10n.tr("common.notice"),
             isPresented: Binding(
                 get: { store.alertMessage != nil },
                 set: { if !$0 { store.alertMessage = nil } }
             ),
             actions: {
-                Button("确定", role: .cancel) {
+                Button(L10n.tr("common.ok"), role: .cancel) {
                     store.alertMessage = nil
                 }
             },

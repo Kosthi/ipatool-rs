@@ -49,21 +49,21 @@ enum Formatters {
         if let ffiErr = error as? FfiError {
             switch ffiErr {
             case .AuthCodeRequired:
-                return "Apple ID 需要输入双重认证（2FA）6 位验证码。"
+                return L10n.tr("error.auth_code_required")
             case let .InvalidCredentials(message):
-                return "账号或密码/验证码错误：\(message)"
+                return L10n.fmt("error.invalid_credentials", message)
             case .NotAuthenticated:
-                return "请先在「账号」页登录 Apple ID。"
+                return L10n.tr("error.not_authenticated")
             case let .LicenseRequired(message):
-                return "尚未持有该 App 许可：\(message)"
+                return L10n.fmt("error.license_required", message)
             case .Cancelled:
-                return "操作已取消。"
+                return L10n.tr("error.cancelled")
             case let .Network(message):
-                return "网络请求失败：\(message)"
+                return L10n.fmt("error.network", message)
             case let .Store(message):
-                return "App Store 返回错误：\(message)"
+                return L10n.fmt("error.store", message)
             case let .Io(message):
-                return "本地文件读写错误：\(message)"
+                return L10n.fmt("error.io", message)
             case let .Internal(message):
                 return message
             }

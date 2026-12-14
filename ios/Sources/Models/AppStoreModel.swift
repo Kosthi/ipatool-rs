@@ -98,12 +98,14 @@ final class AppStoreModel: ObservableObject {
 
     func signIn(email: String, password: String, authCode: String?) async throws {
         guard let core else {
-            throw FfiError.Internal(message: startupError ?? "Core unavailable")
+            throw FfiError.Internal(message: startupError ?? L10n.tr("error.core_unavailable"))
+        }
+        defer {
+            cacheBytes = core.cacheSizeBytes()
         }
         let info = try await core.login(email: email, password: password, authCode: authCode)
         account = info
         selectedCountry = info.countryCode
-        cacheBytes = core.cacheSizeBytes()
     }
 
     func signOut() {
@@ -121,7 +123,7 @@ final class AppStoreModel: ObservableObject {
         do {
             let freed = try core.clearCache()
             cacheBytes = core.cacheSizeBytes()
-            alertMessage = "已清理缓存，释放 \(Formatters.bytes(freed)) 空间。"
+            alertMessage = L10n.fmt("account.cache.cleared_message", Formatters.bytes(freed))
         } catch {
             alertMessage = Formatters.friendlyError(error)
         }
@@ -133,12 +135,12 @@ final class AppStoreModel: ObservableObject {
         versionLabel: String?
     ) {
         guard let core else {
-            alertMessage = startupError ?? "核心组件未就绪"
+            alertMessage = startupError ?? L10n.tr("error.core_not_ready")
             return
         }
         guard account != nil else {
             selectedTab = .account
-            alertMessage = "请先登录 Apple ID 后再下载 IPA。"
+            alertMessage = L10n.tr("download.auth_required_message")
             return
         }
 
@@ -149,7 +151,7 @@ final class AppStoreModel: ObservableObject {
         }
 
         let token = FfiCancelToken()
-        let displayVer = versionLabel ?? externalVersionId ?? app.version ?? "Latest"
+        let displayVer = versionLabel ?? externalVersionId ?? app.version ?? L10n.tr("download.version_latest_fallback")
         let taskItem = ActiveDownloadTask(
             id: taskKey,
             appId: app.id,
@@ -158,7 +160,7 @@ final class AppStoreModel: ObservableObject {
             versionLabel: displayVer,
             artworkUrl: app.artworkUrl,
             cancelToken: token,
-            stageText: "准备获取下载信息…",
+            stageText: L10n.tr("download.stage.initializing"),
             receivedBytes: 0,
             totalBytes: app.fileSizeBytes,
             bytesPerSec: 0
@@ -193,7 +195,7 @@ final class AppStoreModel: ObservableObject {
                 activeDownloads.removeAll { $0.id == taskKey }
             } catch {
                 activeDownloads.removeAll { $0.id == taskKey }
-                alertMessage = "下载「\(app.name)」失败：\(Formatters.friendlyError(error))"
+                alertMessage = L10n.fmt("download.failed_message", app.name, Formatters.friendlyError(error))
             }
         }
     }
@@ -218,21 +220,21 @@ final class AppStoreModel: ObservableObject {
         guard let idx = activeDownloads.firstIndex(where: { $0.id == taskId }) else { return }
         switch stage {
         case .preparing:
-            activeDownloads[idx].stageText = "正在向 App Store 请求签名下载链接…"
+            activeDownloads[idx].stageText = L10n.tr("download.stage.preparing")
         case .purchasingLicense:
-            activeDownloads[idx].stageText = "正在自动领取免费 App 许可…"
+            activeDownloads[idx].stageText = L10n.tr("download.stage.purchasing_license")
         case let .downloading(receivedBytes, totalBytes, bytesPerSec):
-            activeDownloads[idx].stageText = "正在流式下载 IPA…"
+            activeDownloads[idx].stageText = L10n.tr("download.stage.downloading")
             activeDownloads[idx].receivedBytes = receivedBytes
             if let totalBytes {
                 activeDownloads[idx].totalBytes = totalBytes
             }
             activeDownloads[idx].bytesPerSec = bytesPerSec
         case .patching:
-            activeDownloads[idx].stageText = "正在原地注入 SINF 与 iTunesMetadata（零双倍拷贝）…"
+            activeDownloads[idx].stageText = L10n.tr("download.stage.patching")
             activeDownloads[idx].bytesPerSec = 0
         case .completed:
-            activeDownloads[idx].stageText = "已完成"
+            activeDownloads[idx].stageText = L10n.tr("download.stage.completed")
             activeDownloads[idx].bytesPerSec = 0
         }
     }

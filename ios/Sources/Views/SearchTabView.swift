@@ -17,7 +17,7 @@ struct SearchTabView: View {
                     VStack(spacing: 14) {
                         ProgressView()
                             .scaleEffect(1.2)
-                        Text("正在搜索 \(store.selectedCountry) 区 App Store…")
+                        Text(L10n.fmt("search.loading", store.selectedCountry))
                             .font(.subheadline)
                             .foregroundColor(.secondary)
                     }
@@ -27,14 +27,14 @@ struct SearchTabView: View {
                         Image(systemName: "wifi.exclamationmark")
                             .font(.system(size: 40))
                             .foregroundColor(.orange)
-                        Text("搜索失败")
+                        Text(L10n.tr("search.failed_title"))
                             .font(.headline)
                         Text(err)
                             .font(.subheadline)
                             .foregroundColor(.secondary)
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 28)
-                        Button("重试") {
+                        Button(L10n.tr("common.retry")) {
                             performSearch()
                         }
                         .buttonStyle(.borderedProminent)
@@ -53,8 +53,8 @@ struct SearchTabView: View {
                     .listStyle(.plain)
                 }
             }
-            .navigationTitle("App Store 搜索")
-            .searchable(text: $query, prompt: "输入 App 名称或 Bundle ID (com.xxx)")
+            .navigationTitle(L10n.tr("search.nav_title"))
+            .searchable(text: $query, prompt: L10n.tr("search.prompt"))
             .onSubmit(of: .search) {
                 performSearch()
             }
@@ -97,12 +97,16 @@ struct SearchTabView: View {
             Image(systemName: hasSearched ? "magnifyingglass.circle" : "sparkles.rectangle.stack")
                 .font(.system(size: 46))
                 .foregroundColor(.secondary)
-            Text(hasSearched ? "未找到匹配的 App" : "搜索正版 App Store 应用")
-                .font(.headline)
             Text(
                 hasSearched
-                    ? "可尝试切换右上角国家/地区（当前：\(store.selectedCountry)）或输入完整 Bundle ID。"
-                    : "免越狱 · 免 JIT（Unicorn-TCI）· 支持历史版本降级与本机 127.0.0.1 回环直装。"
+                    ? L10n.tr("search.empty.no_results_title")
+                    : L10n.tr("search.empty.initial_title")
+            )
+            .font(.headline)
+            Text(
+                hasSearched
+                    ? L10n.fmt("search.empty.no_results_subtitle", store.selectedCountry)
+                    : L10n.tr("search.empty.initial_subtitle")
             )
             .font(.subheadline)
             .foregroundColor(.secondary)
@@ -192,7 +196,7 @@ private struct SearchAppRow: View {
                     .foregroundColor(.accentColor)
             }
             .buttonStyle(.borderless)
-            .accessibilityLabel("下载 \(app.name)")
+            .accessibilityLabel(L10n.fmt("search.row.download_accessibility", app.name))
         }
         .padding(.vertical, 4)
     }
@@ -201,7 +205,7 @@ private struct SearchAppRow: View {
         if let formatted = app.formattedPrice, !formatted.isEmpty {
             return formatted
         }
-        return app.price <= 0 ? "免费" : String(format: "$%.2f", app.price)
+        return app.price <= 0 ? L10n.tr("common.free") : String(format: "$%.2f", app.price)
     }
 }
 
@@ -226,25 +230,25 @@ private struct StorefrontPickerSheet: View {
         NavigationView {
             List {
                 if filterText.trimmingCharacters(in: .whitespaces).isEmpty {
-                    Section("常用国家 / 地区") {
+                    Section(L10n.tr("storefront.popular_section")) {
                         ForEach(AppStoreModel.popularCountryCodes, id: \.self) { code in
                             row(code: code)
                         }
                     }
                 }
 
-                Section("全部 App Store 地区 (\(filteredStorefronts.count))") {
+                Section(L10n.fmt("storefront.all_section", filteredStorefronts.count)) {
                     ForEach(filteredStorefronts, id: \.countryCode) { sf in
                         row(code: sf.countryCode)
                     }
                 }
             }
-            .searchable(text: $filterText, prompt: "搜索国家/地区代码 (如 US, CN, JP)")
-            .navigationTitle("切换商店地区")
+            .searchable(text: $filterText, prompt: L10n.tr("storefront.search_prompt"))
+            .navigationTitle(L10n.tr("storefront.nav_title"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
+                    Button(L10n.tr("common.close")) { dismiss() }
                 }
             }
         }
