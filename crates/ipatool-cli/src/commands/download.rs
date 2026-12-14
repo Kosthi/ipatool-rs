@@ -171,22 +171,62 @@ pub async fn download(
         eprintln!("Downloading to {}", partial_path.display());
     }
 
-    let refresh_account = account.clone();
+    let shared_account = std::sync::Arc::new(tokio::sync::Mutex::new(account));
     let refresh_version = version_id
         .map(str::to_string)
         .or_else(|| latest_version_id.clone());
     api::download::download_file_with_refresh(client, &item.url, &partial_path, true, || {
-        let acc = refresh_account.clone();
+        let acc_slot = std::sync::Arc::clone(&shared_account);
         let ver = refresh_version.clone();
         async move {
-            let refreshed = api::download::get_download_info_for_platform(
+            let acc = acc_slot.lock().await.clone();
+            let refreshed = match api::download::get_download_info_for_platform(
                 client,
                 resolved_app_id,
                 &acc,
                 ver.as_deref(),
                 platform,
             )
-            .await?;
+            .await
+            {
+                Ok(info) => info,
+                Err(e) if e.is_token_expired() => {
+                    let renewed = {
+                        let mut guard = acc_slot.lock().await;
+                        if !guard.password_token.is_empty()
+                            && guard.password_token != acc.password_token
+                        {
+                            guard.clone()
+                        } else {
+                            let new_acc = reauth_or_fail(client, &guard).await.map_err(|err| {
+                                let is_transient = err
+                                    .downcast_ref::<ipatool_core::error::ClientError>()
+                                    .is_some_and(|ce| {
+                                        matches!(ce, ipatool_core::error::ClientError::Http(_))
+                                    });
+                                if is_transient {
+                                    ipatool_core::error::ClientError::UnexpectedResponse(format!(
+                                        "{err:#}"
+                                    ))
+                                } else {
+                                    e
+                                }
+                            })?;
+                            *guard = new_acc.clone();
+                            new_acc
+                        }
+                    };
+                    api::download::get_download_info_for_platform(
+                        client,
+                        resolved_app_id,
+                        &renewed,
+                        ver.as_deref(),
+                        platform,
+                    )
+                    .await?
+                }
+                Err(e) => return Err(e),
+            };
             Ok(Some(refreshed.url))
         }
     })
@@ -198,11 +238,12 @@ pub async fn download(
     } else {
         eprintln!("Finalizing macOS .pkg package...");
     }
+    let email = shared_account.lock().await.email.clone();
     patch::finalize_downloaded_package(
         &partial_path,
         &dest,
         &item,
-        &account.email,
+        &email,
         platform,
         package_format,
     )

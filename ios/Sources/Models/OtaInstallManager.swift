@@ -98,10 +98,10 @@ final class OtaInstallManager: ObservableObject {
         }
         pendingModeIsTrollStore = true
         Task {
-            guard await prepareSession(ipaPath: ipa.filePath, core: core) != nil,
+            guard let gen = await prepareSession(ipaPath: ipa.filePath, core: core),
                   let info = activeSession
             else { return }
-            await openTrollStoreInstall(info: info)
+            await openTrollStoreInstall(info: info, generation: gen)
         }
     }
 
@@ -115,9 +115,12 @@ final class OtaInstallManager: ObservableObject {
     /// Re-verifies `ping_url` when user taps "Verify & Install" or returns from iOS Settings.
     func verifyCaTrustAndProceed() async {
         guard let info = activeSession, !isCheckingTrust else { return }
+        let gen = sessionGeneration
         isCheckingTrust = true
+        defer { isCheckingTrust = false }
+
         let trusted = await checkHttpsCaTrusted(pingUrl: info.pingUrl)
-        isCheckingTrust = false
+        guard gen == sessionGeneration, activeSession?.token == info.token else { return }
 
         if trusted {
             showCaGuideSheet = false
@@ -143,8 +146,9 @@ final class OtaInstallManager: ObservableObject {
     func retriggerSystemPrompt() {
         guard let info = activeSession else { return }
         if pendingModeIsTrollStore {
+            let gen = sessionGeneration
             Task {
-                await openTrollStoreInstall(info: info)
+                await openTrollStoreInstall(info: info, generation: gen)
             }
         } else {
             triggerItmsInstall(info: info)
@@ -180,7 +184,8 @@ final class OtaInstallManager: ObservableObject {
 
         let bridge = OtaEventBridge { [weak self] event in
             Task { @MainActor [weak self] in
-                self?.handleOtaEvent(event)
+                guard let self, self.sessionGeneration == gen else { return }
+                self.handleOtaEvent(event, generation: gen)
             }
         }
 
@@ -214,7 +219,8 @@ final class OtaInstallManager: ObservableObject {
     }
 
     /// Hands the session's HTTP package URL to TrollStore, ending the session if it cannot open.
-    private func openTrollStoreInstall(info: FfiOtaSessionInfo) async {
+    private func openTrollStoreInstall(info: FfiOtaSessionInfo, generation: UInt64) async {
+        guard generation == sessionGeneration else { return }
         var allowed = CharacterSet.alphanumerics
         allowed.insert(charactersIn: "-._~")
         guard let encoded = info.httpIpaUrl.addingPercentEncoding(withAllowedCharacters: allowed),
@@ -226,6 +232,7 @@ final class OtaInstallManager: ObservableObject {
         }
         phase = .promptingSystemInstall
         let opened = await UIApplication.shared.open(url)
+        guard generation == sessionGeneration else { return }
         if !opened {
             stopSession()
             phase = .failed(L10n.tr("ota.error.trollstore_open_failed"))
@@ -266,7 +273,8 @@ final class OtaInstallManager: ObservableObject {
         }
     }
 
-    private func handleOtaEvent(_ event: FfiOtaEvent) {
+    private func handleOtaEvent(_ event: FfiOtaEvent, generation: UInt64) {
+        guard sessionGeneration == generation else { return }
         switch event {
         case .landingVisited, .caDownloaded:
             break
@@ -282,16 +290,16 @@ final class OtaInstallManager: ObservableObject {
             phase = .transferring(sent: sentBytes, total: totalBytes, speed: bytesPerSec)
         case .transferComplete:
             phase = .completed
-            scheduleGracefulPostInstallShutdown()
+            scheduleGracefulPostInstallShutdown(generation: generation)
         }
     }
 
-    private func scheduleGracefulPostInstallShutdown() {
+    private func scheduleGracefulPostInstallShutdown(generation: UInt64) {
         autoShutdownTask?.cancel()
         autoShutdownTask = Task { @MainActor [weak self] in
             // Allow 6 seconds for `installd` to finish any trailing TLS close/range checks.
             try? await Task.sleep(nanoseconds: 6_000_000_000)
-            guard !Task.isCancelled, let self else { return }
+            guard !Task.isCancelled, let self, self.sessionGeneration == generation else { return }
             let handle = self.serverHandle
             self.serverHandle = nil
             self.activeSession = nil

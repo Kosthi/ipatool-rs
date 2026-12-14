@@ -121,6 +121,8 @@ pub struct App_ {
     pub search_country: String,
     pub is_loading: bool,
     pub selected_detail: Option<App>,
+    pub search_seq: u64,
+    pub search_task: Option<tokio::task::JoinHandle<()>>,
 
     pub downloads: Vec<DownloadTask>,
     pub download_list_state: ListState,
@@ -174,6 +176,8 @@ impl App_ {
             search_country,
             is_loading: false,
             selected_detail: None,
+            search_seq: 0,
+            search_task: None,
 
             downloads: Vec::new(),
             download_list_state: ListState::default(),

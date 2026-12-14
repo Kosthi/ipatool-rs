@@ -66,29 +66,24 @@ pub fn validate_ipa_platform_slice(
     Ok(())
 }
 
-/// Finalizes a completed `.partial` download into `final_dest_path`:
+/// Validates and patches a completed `.partial` download in place without renaming it:
 /// - [`PackageFormat::Pkg`] (macOS `.pkg`): skips IPA ZIP `sinf`/`iTunesMetadata.plist`
-///   injection completely and atomically moves `staged_partial_path` directly onto `final_dest_path`.
+///   injection completely and returns `Ok(())`.
 /// - [`PackageFormat::Ipa`] (iPhone, iPad, tvOS, visionOS): verifies the `Info.plist` platform
-///   slice, injects `iTunesMetadata.plist` and `SC_Info/*.sinf` in place with zero 2x disk copy,
-///   and atomically renames `staged_partial_path` onto `final_dest_path`.
+///   slice and injects `iTunesMetadata.plist` and `SC_Info/*.sinf` in place with zero 2x disk copy.
 ///
 /// A wrong platform slice or a corrupt archive deletes `staged_partial_path`. A plain I/O
 /// failure while patching (e.g. a full disk) keeps it, since [`patch_ipa_in_place`] leaves it
 /// resumable: retrying after freeing space needs no re-download.
-pub fn finalize_downloaded_package(
+pub fn prepare_staged_package(
     staged_partial_path: &Path,
-    final_dest_path: &Path,
     item: &DownloadItem,
     email: &str,
     platform: Platform,
     format: PackageFormat,
 ) -> Result<(), IpaError> {
     match format {
-        PackageFormat::Pkg => {
-            std::fs::rename(staged_partial_path, final_dest_path)?;
-            Ok(())
-        }
+        PackageFormat::Pkg => Ok(()),
         PackageFormat::Ipa => {
             if let Err(err) = validate_ipa_platform_slice(staged_partial_path, platform) {
                 let _ = std::fs::remove_file(staged_partial_path);
@@ -100,10 +95,25 @@ pub fn finalize_downloaded_package(
                 }
                 return Err(err);
             }
-            std::fs::rename(staged_partial_path, final_dest_path)?;
             Ok(())
         }
     }
+}
+
+/// Finalizes a completed `.partial` download into `final_dest_path` by running
+/// [`prepare_staged_package`] in place and atomically renaming `staged_partial_path`
+/// onto `final_dest_path`.
+pub fn finalize_downloaded_package(
+    staged_partial_path: &Path,
+    final_dest_path: &Path,
+    item: &DownloadItem,
+    email: &str,
+    platform: Platform,
+    format: PackageFormat,
+) -> Result<(), IpaError> {
+    prepare_staged_package(staged_partial_path, item, email, platform, format)?;
+    std::fs::rename(staged_partial_path, final_dest_path)?;
+    Ok(())
 }
 
 /// Appends `iTunesMetadata.plist` and `SC_Info/*.sinf` directly onto `ipa_path` in place by
@@ -1362,5 +1372,32 @@ mod tests {
         assert!(!matches!(err, IpaError::Io(_)), "{err}");
         assert!(!corrupt.exists());
         assert!(!dest.exists());
+    }
+
+    #[test]
+    fn prepare_staged_package_patches_in_place_without_renaming() {
+        let partial = temp_path("staged-only.ipa.partial");
+        let existing_dest = temp_path("staged-only.ipa");
+        std::fs::write(&existing_dest, b"original-finished-package").unwrap();
+        write_base_ipa(&partial, None);
+
+        prepare_staged_package(
+            &partial,
+            &item_with_sinfs(vec![sinf(b"staged-sinf")]),
+            "user@example.com",
+            Platform::IPhone,
+            PackageFormat::Ipa,
+        )
+        .unwrap();
+
+        assert!(partial.exists());
+        assert!(crate::ipa::info::inspect_ipa(&partial).unwrap().has_sinf);
+        assert_eq!(
+            std::fs::read(&existing_dest).unwrap(),
+            b"original-finished-package"
+        );
+
+        std::fs::remove_file(&partial).ok();
+        std::fs::remove_file(&existing_dest).ok();
     }
 }

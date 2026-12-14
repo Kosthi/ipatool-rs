@@ -19,7 +19,7 @@ use ipatool_core::error::{ClientError, StoreError};
 use ipatool_core::fs_util;
 use ipatool_core::guid::{MachineIdentity, generate_machine_identity_in};
 use ipatool_core::ipa::info::inspect_ipa;
-use ipatool_core::ipa::patch::finalize_downloaded_package;
+use ipatool_core::ipa::patch::prepare_staged_package;
 use ipatool_core::model::storefront::{STOREFRONTS, country_code_from_store_front};
 use ipatool_core::model::{Account, PackageFormat, Platform};
 use ipatool_core::ota::{OtaCa, OtaServer, OtaServerConfig};
@@ -75,10 +75,11 @@ struct PendingSapSession {
 /// `.partial` files written by running downloads, each flagged once its task was discarded.
 type InflightDownloads = Mutex<HashMap<PathBuf, bool>>;
 
-/// Marks a `.partial` file as being written by a running download until dropped.
+/// Marks a `.partial` file as being written by a running download until committed or dropped.
 struct InflightDownload<'a> {
     inflight: &'a InflightDownloads,
     path: PathBuf,
+    committed: bool,
 }
 
 impl<'a> InflightDownload<'a> {
@@ -92,21 +93,32 @@ impl<'a> InflightDownload<'a> {
         Some(Self {
             inflight,
             path: path.to_path_buf(),
+            committed: false,
         })
     }
 
-    fn is_discarded(&self) -> bool {
-        self.inflight
-            .lock()
-            .unwrap()
-            .get(&self.path)
-            .copied()
-            .unwrap_or(false)
+    /// Atomically removes the inflight entry and renames `self.path` onto `final_path` under the
+    /// same lock as `discard_partial_path` and `claim`. If the task was discarded while patching,
+    /// deletes only `self.path` (leaving any pre-existing `final_path` untouched) and returns
+    /// [`FfiError::Cancelled`].
+    fn commit_rename(mut self, final_path: &Path) -> Result<(), FfiError> {
+        let mut paths = self.inflight.lock().unwrap();
+        let discarded = paths.remove(&self.path);
+        self.committed = true;
+        if discarded == Some(true) {
+            let _ = std::fs::remove_file(&self.path);
+            return Err(FfiError::Cancelled);
+        }
+        std::fs::rename(&self.path, final_path)?;
+        Ok(())
     }
 }
 
 impl Drop for InflightDownload<'_> {
     fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
         let mut paths = self.inflight.lock().unwrap();
         if paths.remove(&self.path) == Some(true) {
             let _ = std::fs::remove_file(&self.path);
@@ -563,19 +575,18 @@ impl IpatoolCore {
             let mut last_err: Option<FfiError> = None;
 
             for attempt in 0..MAX_COMMERCE_RETRIES {
-                if token.is_cancelled() {
-                    return Err(FfiError::Cancelled);
-                }
+                let info_res = token
+                    .run_until_cancelled(api::download::get_download_info_for_platform(
+                        &client,
+                        app_id,
+                        &account,
+                        clean_ver.as_deref(),
+                        core_platform,
+                    ))
+                    .await
+                    .ok_or(FfiError::Cancelled)?;
 
-                match api::download::get_download_info_for_platform(
-                    &client,
-                    app_id,
-                    &account,
-                    clean_ver.as_deref(),
-                    core_platform,
-                )
-                .await
-                {
+                match info_res {
                     Ok(item) => {
                         download_item = Some(item);
                         break;
@@ -584,13 +595,23 @@ impl IpatoolCore {
                         if let Some(cb) = &progress {
                             cb.on_progress(FfiDownloadStage::PurchasingLicense);
                         }
-                        self.purchase_with_reauth(&client, app_id, core_platform, &mut account)
-                            .await?;
+                        token
+                            .run_until_cancelled(self.purchase_with_reauth(
+                                &client,
+                                app_id,
+                                core_platform,
+                                &mut account,
+                            ))
+                            .await
+                            .ok_or(FfiError::Cancelled)??;
                         purchase_attempted = true;
                     }
                     Err(e) if e.is_token_expired() && attempt + 1 < MAX_COMMERCE_RETRIES => {
                         last_err = Some(FfiError::from(e));
-                        account = self.refresh_session(&client, &account).await?;
+                        account = token
+                            .run_until_cancelled(self.refresh_session(&client, &account))
+                            .await
+                            .ok_or(FfiError::Cancelled)??;
                     }
                     Err(e) => return Err(FfiError::from(e)),
                 }
@@ -657,7 +678,7 @@ impl IpatoolCore {
                 return Err(FfiError::Cancelled);
             }
             // Held until the package is finalized: one writer per `.partial` file.
-            let _inflight = InflightDownload::claim(&self.inflight_downloads, &partial_path)
+            let inflight = InflightDownload::claim(&self.inflight_downloads, &partial_path)
                 .ok_or_else(|| FfiError::Internal {
                     message: format!("{filename} is already being downloaded"),
                 })?;
@@ -672,8 +693,7 @@ impl IpatoolCore {
                 progress_interval: DOWNLOAD_PROGRESS_INTERVAL,
                 ..DownloadRetryPolicy::default()
             };
-            let refresh_client = Arc::clone(&client);
-            let refresh_account = account.clone();
+            let refresh_core = Arc::clone(&self);
             let refresh_ver = pinned_ver.clone();
 
             let stream_res = download_file_resumable(
@@ -683,19 +703,11 @@ impl IpatoolCore {
                 &policy,
                 &token,
                 || {
-                    let c = Arc::clone(&refresh_client);
-                    let acc = refresh_account.clone();
+                    let core = Arc::clone(&refresh_core);
                     let ver = refresh_ver.clone();
                     async move {
-                        let refreshed = api::download::get_download_info_for_platform(
-                            &c,
-                            app_id,
-                            &acc,
-                            ver.as_deref(),
-                            core_platform,
-                        )
-                        .await?;
-                        Ok(Some(refreshed.url))
+                        core.refresh_download_url(app_id, ver.as_deref(), core_platform)
+                            .await
                     }
                 },
                 |event| {
@@ -765,14 +777,12 @@ impl IpatoolCore {
             }
 
             let part_for_patch = partial_path.clone();
-            let final_for_patch = final_path.clone();
             let email_for_patch = account.email.clone();
             let meta_ver_owned = meta_ver.to_string();
 
             let finalized = tokio::task::spawn_blocking(move || -> Result<_, FfiError> {
-                finalize_downloaded_package(
+                prepare_staged_package(
                     &part_for_patch,
-                    &final_for_patch,
                     &item,
                     &email_for_patch,
                     core_platform,
@@ -781,11 +791,11 @@ impl IpatoolCore {
 
                 match core_pkg_format {
                     PackageFormat::Ipa => {
-                        let inspected = inspect_ipa(&final_for_patch)?;
+                        let inspected = inspect_ipa(&part_for_patch)?;
                         Ok((Some(inspected), 0u64))
                     }
                     PackageFormat::Pkg => {
-                        let size = std::fs::metadata(&final_for_patch)?.len();
+                        let size = std::fs::metadata(&part_for_patch)?.len();
                         Ok((None, size))
                     }
                 }
@@ -795,10 +805,7 @@ impl IpatoolCore {
                 message: format!("package finalizer panicked: {e}"),
             })??;
 
-            if _inflight.is_discarded() {
-                let _ = std::fs::remove_file(&final_path);
-                return Err(FfiError::Cancelled);
-            }
+            inflight.commit_rename(&final_path)?;
 
             let record = match finalized {
                 (Some(inspected), _) => {
@@ -1083,6 +1090,67 @@ impl IpatoolCore {
             }
             Err(e) => Err(FfiError::from(e)),
         }
+    }
+
+    async fn refresh_download_url(
+        &self,
+        app_id: i64,
+        external_version_id: Option<&str>,
+        platform: Platform,
+    ) -> Result<Option<String>, ClientError> {
+        self.refresh_download_url_with(
+            |c, acc| async move {
+                let item = api::download::get_download_info_for_platform(
+                    &c,
+                    app_id,
+                    &acc,
+                    external_version_id,
+                    platform,
+                )
+                .await?;
+                let _ = c.save_cookies(&self.cookie_path);
+                Ok(item.url)
+            },
+            |c, acc| async move { self.refresh_session(&c, &acc).await },
+        )
+        .await
+    }
+
+    async fn refresh_download_url_with<F, FFut, R, RFut>(
+        &self,
+        mut fetch: F,
+        mut renew: R,
+    ) -> Result<Option<String>, ClientError>
+    where
+        F: FnMut(Arc<AppleClient>, Account) -> FFut,
+        FFut: std::future::Future<Output = Result<String, ClientError>>,
+        R: FnMut(Arc<AppleClient>, Account) -> RFut,
+        RFut: std::future::Future<Output = Result<Account, FfiError>>,
+    {
+        let c = self.client_arc();
+        let acc = self
+            .require_account()
+            .map_err(|_| ClientError::Store(StoreError::SignInRequired))?;
+        match fetch(Arc::clone(&c), acc.clone()).await {
+            Ok(url) => Ok(Some(url)),
+            Err(e) if e.is_token_expired() => {
+                let renewed = renew(Arc::clone(&c), acc)
+                    .await
+                    .map_err(map_ffi_reauth_error)?;
+                let url = fetch(c, renewed).await?;
+                Ok(Some(url))
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+fn map_ffi_reauth_error(err: FfiError) -> ClientError {
+    match err {
+        FfiError::NotAuthenticated => ClientError::Store(StoreError::SignInRequired),
+        FfiError::InvalidCredentials { .. } => ClientError::Store(StoreError::InvalidCredentials),
+        FfiError::AuthCodeRequired => ClientError::Store(StoreError::AuthCodeRequired),
+        other => ClientError::UnexpectedResponse(other.to_string()),
     }
 }
 
@@ -1417,6 +1485,51 @@ mod tests {
     }
 
     #[test]
+    fn commit_rename_preserves_existing_final_package_when_discarded_and_replaces_when_active() {
+        let root = temp_test_root("commit-rename");
+        let core = core_in(&root);
+        let downloads = root.join("data").join("downloads");
+        let final_path = downloads.join("com.example.app_1_1.0.ipa");
+        let partial_path = downloads.join("com.example.app_1_1.0.ipa.partial");
+
+        // 1. Duplicate download cancelled + discarded during Patching must NOT overwrite or delete
+        //    the pre-existing completed package at `final_path`.
+        std::fs::write(&final_path, b"original-completed-ipa").unwrap();
+        std::fs::write(&partial_path, b"newly-patched-staged-ipa").unwrap();
+
+        let discarded_guard = InflightDownload::claim(&core.inflight_downloads, &partial_path)
+            .expect("claim partial");
+        assert_eq!(
+            core.discard_partial_path(partial_path.to_string_lossy().into_owned()),
+            0
+        );
+
+        let res = discarded_guard.commit_rename(&final_path);
+        assert!(matches!(res, Err(FfiError::Cancelled)));
+        assert!(!partial_path.exists(), "staged .partial must be removed");
+        assert_eq!(
+            std::fs::read(&final_path).unwrap(),
+            b"original-completed-ipa",
+            "existing completed package must remain untouched"
+        );
+
+        // 2. Non-discarded download atomically replaces `final_path`.
+        std::fs::write(&partial_path, b"replacement-completed-ipa").unwrap();
+        let active_guard = InflightDownload::claim(&core.inflight_downloads, &partial_path)
+            .expect("re-claim partial after discarded commit");
+        active_guard
+            .commit_rename(&final_path)
+            .expect("non-discarded commit_rename must succeed");
+        assert!(!partial_path.exists());
+        assert_eq!(
+            std::fs::read(&final_path).unwrap(),
+            b"replacement-completed-ipa"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn an_overridden_data_dir_keeps_the_account_out_of_the_keychain() {
         let root = temp_test_root("credentials");
         let data_dir = root.join("data");
@@ -1454,6 +1567,96 @@ mod tests {
             core.refresh_session(&client, &expired).await,
             Err(FfiError::NotAuthenticated)
         ));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn refresh_download_url_reads_live_account_across_multiple_token_expirations() {
+        let root = temp_test_root("refresh-url-live");
+        let core = core_in(&root);
+        *core.account.write().unwrap() = Some(sample_account("token-1"));
+
+        let renew_calls = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        // First CDN URL refresh: `token-1` is expired; renews to `token-2` and updates `core.account`.
+        let calls_1 = Arc::clone(&renew_calls);
+        let core_1 = Arc::clone(&core);
+        let url_1 = core
+            .refresh_download_url_with(
+                |_c, acc| async move {
+                    if acc.password_token == "token-2" {
+                        Ok("https://cdn.example.invalid/v2.ipa".to_string())
+                    } else {
+                        Err(ClientError::Store(StoreError::PasswordTokenExpired))
+                    }
+                },
+                move |_c, stale_acc| {
+                    let calls = Arc::clone(&calls_1);
+                    let core_ref = Arc::clone(&core_1);
+                    async move {
+                        calls.lock().unwrap().push(stale_acc.password_token.clone());
+                        let next = sample_account("token-2");
+                        *core_ref.account.write().unwrap() = Some(next.clone());
+                        Ok(next)
+                    }
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(url_1.as_deref(), Some("https://cdn.example.invalid/v2.ipa"));
+
+        // Second CDN URL refresh later in the same download: `token-2` ALSO expired.
+        // `refresh_download_url_with` must pass live `token-2` (NOT stale `token-1`) to `renew`,
+        // so `refresh_session` does not short-circuit on `current != account`.
+        let calls_2 = Arc::clone(&renew_calls);
+        let core_2 = Arc::clone(&core);
+        let url_2 = core
+            .refresh_download_url_with(
+                |_c, acc| async move {
+                    if acc.password_token == "token-3" {
+                        Ok("https://cdn.example.invalid/v3.ipa".to_string())
+                    } else {
+                        Err(ClientError::Store(StoreError::PasswordTokenExpired))
+                    }
+                },
+                move |_c, stale_acc| {
+                    let calls = Arc::clone(&calls_2);
+                    let core_ref = Arc::clone(&core_2);
+                    async move {
+                        calls.lock().unwrap().push(stale_acc.password_token.clone());
+                        assert_eq!(
+                            stale_acc.password_token, "token-2",
+                            "must pass live token-2 rather than initial token-1"
+                        );
+                        let next = sample_account("token-3");
+                        *core_ref.account.write().unwrap() = Some(next.clone());
+                        Ok(next)
+                    }
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(url_2.as_deref(), Some("https://cdn.example.invalid/v3.ipa"));
+        assert_eq!(
+            *renew_calls.lock().unwrap(),
+            vec!["token-1".to_string(), "token-2".to_string()]
+        );
+
+        // Signing out mid-download causes `refresh_download_url` to fail with `SignInRequired` (`is_token_expired()`).
+        core.logout().unwrap();
+        let signed_out_err = core
+            .refresh_download_url_with(
+                |_c, _acc| async { Ok("unreachable".to_string()) },
+                |_c, _acc| async { Err(FfiError::NotAuthenticated) },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            signed_out_err,
+            ClientError::Store(StoreError::SignInRequired)
+        ));
+        assert!(signed_out_err.is_token_expired());
 
         let _ = std::fs::remove_dir_all(&root);
     }

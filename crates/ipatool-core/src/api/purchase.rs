@@ -1,10 +1,12 @@
 use std::collections::HashMap;
+use std::time::Duration;
 
 use crate::client::AppleClient;
 use crate::error::{ClientError, StoreError};
 use crate::model::{Account, Platform};
 
 const MAX_PURCHASE_ATTEMPTS: u32 = 3;
+const COMMERCE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub async fn purchase(
     client: &AppleClient,
@@ -143,7 +145,11 @@ async fn try_purchase(
         )
         .await?;
 
-        let resp = request.body(body_bytes.clone()).send().await?;
+        let resp = request
+            .timeout(COMMERCE_REQUEST_TIMEOUT)
+            .body(body_bytes.clone())
+            .send()
+            .await?;
 
         let challenge_header = resp
             .headers()

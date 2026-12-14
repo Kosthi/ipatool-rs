@@ -357,6 +357,8 @@ mod tests {
             search_country: "US".to_string(),
             is_loading: false,
             selected_detail: None,
+            search_seq: 0,
+            search_task: None,
             downloads: Vec::new(),
             download_list_state: ListState::default(),
             download_semaphore: Arc::new(Semaphore::new(3)),
@@ -605,5 +607,126 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stale_search_results_and_errors_are_ignored_across_platform_switches() {
+        let (mut app, _rx) = test_app_with_rx();
+        app.search_seq = 2;
+        app.is_loading = true;
+        app.search_platform = Platform::MacOS;
+        app.status_message = "Searching macOS App Store for \"xcode\"...".into();
+
+        // Stale result from seq 1 must be ignored.
+        crate::tui::process_action(
+            &mut app,
+            Action::SearchResults {
+                seq: 1,
+                apps: vec![ipatool_core::model::App {
+                    id: 1,
+                    bundle_id: "com.stale.ios".into(),
+                    name: "Stale iOS App".into(),
+                    version: Some("1.0".into()),
+                    price: 0.0,
+                    extra: std::collections::HashMap::new(),
+                }],
+            },
+        )
+        .await;
+        assert!(app.is_loading);
+        assert!(app.search_results.is_empty());
+
+        // Stale error from seq 1 must also be ignored.
+        crate::tui::process_action(
+            &mut app,
+            Action::SearchError {
+                seq: 1,
+                error: "stale network error".into(),
+            },
+        )
+        .await;
+        assert!(app.is_loading);
+        assert_eq!(
+            app.status_message,
+            "Searching macOS App Store for \"xcode\"..."
+        );
+
+        // Current seq 2 result applies cleanly.
+        crate::tui::process_action(
+            &mut app,
+            Action::SearchResults {
+                seq: 2,
+                apps: vec![ipatool_core::model::App {
+                    id: 497799835,
+                    bundle_id: "com.apple.dt.Xcode".into(),
+                    name: "Xcode".into(),
+                    version: Some("16.2".into()),
+                    price: 0.0,
+                    extra: std::collections::HashMap::new(),
+                }],
+            },
+        )
+        .await;
+        assert!(!app.is_loading);
+        assert_eq!(app.search_results.len(), 1);
+        assert_eq!(app.search_results[0].bundle_id, "com.apple.dt.Xcode");
+
+        // Cycling platform when input is empty aborts any in-flight search and resets `is_loading`.
+        let dummy_handle = tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        });
+        let abort_check = dummy_handle.abort_handle();
+        app.search_task = Some(dummy_handle);
+        app.is_loading = true;
+        let prev_seq = app.search_seq;
+
+        crate::tui::process_action(&mut app, Action::CycleSearchPlatform).await;
+        tokio::task::yield_now().await;
+
+        assert_eq!(app.search_seq, prev_seq + 1);
+        assert!(!app.is_loading);
+        assert!(app.search_task.is_none());
+        assert!(abort_check.is_finished());
+    }
+
+    #[tokio::test]
+    async fn cancelling_queued_download_unblocks_immediately_while_semaphore_is_saturated() {
+        let (mut app, mut rx) = test_app_with_rx();
+        app.account = Some(ipatool_core::model::Account {
+            email: "user@example.com".into(),
+            password_token: "token".into(),
+            directory_services_id: "1".into(),
+            name: "User".into(),
+            store_front: "143441-1,29".into(),
+            pod: None,
+            password: None,
+        });
+
+        // Hold all 3 download permits so the newly enqueued task waits on `semaphore.acquire()`.
+        let _permits = Arc::clone(&app.download_semaphore)
+            .acquire_many_owned(3)
+            .await
+            .unwrap();
+
+        crate::tui::enqueue_download(
+            &mut app,
+            "com.example.queued".into(),
+            "Queued App".into(),
+            999,
+            Platform::IPhone,
+            false,
+        );
+        assert_eq!(app.downloads.len(), 1);
+        let task_id = app.downloads[0].id;
+        assert_eq!(app.downloads[0].stage, DownloadStage::Queued);
+
+        // Cancel the queued download while permits are still held.
+        crate::tui::process_action(&mut app, Action::CancelDownload(task_id)).await;
+
+        let action = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("queued download must cancel promptly without waiting for semaphore")
+            .expect("action channel open");
+        assert!(matches!(action, Action::DownloadCancelled(id) if id == task_id));
     }
 }

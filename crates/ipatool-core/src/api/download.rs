@@ -14,6 +14,7 @@ use crate::error::{ClientError, StoreError};
 use crate::model::{Account, PackageFormat, Platform};
 
 const SAFARI_STOREFRONT_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15";
+const COMMERCE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct DownloadItem {
@@ -94,7 +95,8 @@ impl DownloadItem {
                     return Err(ClientError::UnexpectedResponse(
                         "App Store returned an iPhone/iPad package for the requested macOS platform; \
                          iOS apps offered on Apple silicon Macs must be downloaded with \
-                         --platform iphone or --platform ipad"
+                         --platform iphone or --platform ipad, or if this is a delisted universal app, \
+                         pass its macOS version id explicitly with --version-id"
                             .into(),
                     ));
                 }
@@ -246,6 +248,12 @@ pub(crate) async fn fetch_download_product_dict(
     .map(|(dict, _)| dict)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VersionLookupIntent {
+    Download,
+    ListVersions,
+}
+
 /// Returns the commerce response along with the `externalVersionId` the request was pinned to
 /// (`None` when no platform-specific version could be resolved).
 pub(crate) async fn fetch_download_product_dict_for_platform(
@@ -255,13 +263,50 @@ pub(crate) async fn fetch_download_product_dict_for_platform(
     external_version_id: Option<&str>,
     platform: Platform,
 ) -> Result<(HashMap<String, plist::Value>, Option<String>), ClientError> {
+    fetch_download_product_dict_with_intent(
+        client,
+        app_id,
+        account,
+        external_version_id,
+        platform,
+        VersionLookupIntent::Download,
+    )
+    .await
+}
+
+pub(crate) async fn fetch_download_product_dict_for_version_list(
+    client: &AppleClient,
+    app_id: i64,
+    account: &Account,
+    platform: Platform,
+) -> Result<(HashMap<String, plist::Value>, Option<String>), ClientError> {
+    fetch_download_product_dict_with_intent(
+        client,
+        app_id,
+        account,
+        None,
+        platform,
+        VersionLookupIntent::ListVersions,
+    )
+    .await
+}
+
+async fn fetch_download_product_dict_with_intent(
+    client: &AppleClient,
+    app_id: i64,
+    account: &Account,
+    external_version_id: Option<&str>,
+    platform: Platform,
+    intent: VersionLookupIntent,
+) -> Result<(HashMap<String, plist::Value>, Option<String>), ClientError> {
     // Universal App Store listings share a single `app_id` across iOS, tvOS, macOS, and visionOS;
     // unpinned `volumeStoreDownloadProduct` calls default to the iOS slice. Pre-resolve the
     // platform-specific `externalVersionId` for non-iOS platforms when unpinned.
     let pre_pinned_version: Option<String> = match external_version_id {
         Some(vid) => Some(vid.to_string()),
         None if platform.requires_pinned_version_lookup() => {
-            lookup_latest_platform_external_version_id(client, app_id, account, platform).await?
+            lookup_latest_platform_external_version_id(client, app_id, account, platform, intent)
+                .await?
         }
         None => None,
     };
@@ -307,9 +352,11 @@ pub(crate) async fn fetch_download_product_dict_for_platform(
 
     let resolved_version = match pre_pinned_version {
         Some(vid) => Some(vid),
-        None => {
-            lookup_latest_platform_external_version_id(client, app_id, account, platform).await?
+        None if !platform.requires_pinned_version_lookup() => {
+            lookup_latest_platform_external_version_id(client, app_id, account, platform, intent)
+                .await?
         }
+        None => None,
     };
 
     let redownload_url = format!("{}?guid={}", redownload_base, client.guid());
@@ -464,7 +511,11 @@ async fn send_commerce_request(
         )
         .await?;
 
-        let resp = request.body(body_bytes.to_vec()).send().await?;
+        let resp = request
+            .timeout(COMMERCE_REQUEST_TIMEOUT)
+            .body(body_bytes.to_vec())
+            .send()
+            .await?;
 
         let status = resp.status();
         tracing::debug!(%status, "download response status");
@@ -651,6 +702,7 @@ async fn lookup_latest_platform_external_version_id(
     app_id: i64,
     account: &Account,
     platform: Platform,
+    intent: VersionLookupIntent,
 ) -> Result<Option<String>, ClientError> {
     let cc = crate::model::storefront::country_code_from_store_front(&account.store_front)
         .unwrap_or("US")
@@ -711,7 +763,10 @@ async fn lookup_latest_platform_external_version_id(
             {
                 return Ok(Some(ext_id));
             }
-            Err(unresolved_platform_version_error(app_id, &cc, platform))
+            // If delisted (404 / no macOS offer in public catalog), return Ok(None) so owned
+            // delisted standalone Mac `.pkg` apps can proceed unpinned while
+            // `DownloadItem::resolved_package_format(Platform::MacOS)` rejects any iOS slice.
+            Ok(None)
         }
         Platform::VisionOS => {
             // Prefer the native `platform=vision` storefront `purchaseConfiguration` so universal
@@ -726,19 +781,36 @@ async fn lookup_latest_platform_external_version_id(
             {
                 return Ok(Some(ext_id));
             }
-            Err(unresolved_platform_version_error(app_id, &cc, platform))
+            Err(unresolved_platform_version_error(
+                app_id, &cc, platform, intent,
+            ))
         }
     }
 }
 
-/// A delisted macOS/visionOS app has no public catalog entry to pin its slice from. Downloading
-/// it unpinned would silently fetch the iOS slice of a universal app, so ask for the version.
-fn unresolved_platform_version_error(app_id: i64, cc: &str, platform: Platform) -> ClientError {
-    ClientError::UnexpectedResponse(format!(
-        "could not resolve the latest {} version of app {app_id} in storefront {cc}; \
-         if the app is no longer listed publicly, pass its version id explicitly with --version-id",
-        platform.display_name()
-    ))
+/// A delisted visionOS app has no public catalog entry to pin its slice from. Downloading it
+/// unpinned would silently fetch the iOS slice of a universal app (which `VisionOS` slice checks
+/// accept as compatible), so require `--version-id` for downloads and report an accurate catalog
+/// message for `version list`.
+fn unresolved_platform_version_error(
+    app_id: i64,
+    cc: &str,
+    platform: Platform,
+    intent: VersionLookupIntent,
+) -> ClientError {
+    match intent {
+        VersionLookupIntent::Download => ClientError::UnexpectedResponse(format!(
+            "could not resolve the latest {} version of app {app_id} in storefront {cc}; \
+             if the app is no longer listed publicly, pass its version id explicitly with --version-id",
+            platform.display_name()
+        )),
+        VersionLookupIntent::ListVersions => ClientError::UnexpectedResponse(format!(
+            "could not resolve the {} version catalog of app {app_id} in storefront {cc}; \
+             the app has no public {} storefront listing to select its platform slice",
+            platform.display_name(),
+            platform.display_name()
+        )),
+    }
 }
 
 async fn query_uclient_mdm_version(
@@ -765,7 +837,12 @@ async fn query_uclient_mdm_version(
             .append_pair("cc", cc)
             .append_pair("l", "en");
 
-        let resp = client.http().get(lookup_url).send().await?;
+        let resp = client
+            .http()
+            .get(lookup_url)
+            .timeout(COMMERCE_REQUEST_TIMEOUT)
+            .send()
+            .await?;
         if !resp.status().is_success() {
             continue;
         }
@@ -823,7 +900,12 @@ async fn query_catalog_api_version(
     let catalog_url = format!(
         "https://apps.apple.com/api/apps/v1/catalog/{cc}/apps/{app_id}?platform={query_platform}"
     );
-    let resp = client.http().get(&catalog_url).send().await?;
+    let resp = client
+        .http()
+        .get(&catalog_url)
+        .timeout(COMMERCE_REQUEST_TIMEOUT)
+        .send()
+        .await?;
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
@@ -879,6 +961,7 @@ async fn query_storefront_page_version(
         .http()
         .get(&url)
         .header("User-Agent", SAFARI_STOREFRONT_UA)
+        .timeout(COMMERCE_REQUEST_TIMEOUT)
         .send()
         .await
     else {
@@ -912,7 +995,7 @@ fn json_scalar_to_string(v: &serde_json::Value) -> Option<String> {
     }
 }
 
-fn download_item_from_response_dict(
+pub(crate) fn download_item_from_response_dict(
     dict: &HashMap<String, plist::Value>,
 ) -> Result<DownloadItem, ClientError> {
     match StoreError::from_plist_dict(dict) {
@@ -1921,6 +2004,7 @@ mod tests {
             .resolved_package_format(Platform::MacOS)
             .unwrap_err();
         assert!(err.to_string().contains("--platform iphone"), "{err}");
+        assert!(err.to_string().contains("--version-id"), "{err}");
 
         // Mobile `sinf` blobs on a non-`.pkg` URL give it away even without metadata.
         let bare: DownloadItem = plist::from_value(&sample_download_item()).unwrap();
@@ -2679,5 +2763,29 @@ mod tests {
         preflight_tvos_slice(&http, &format!("http://{no_range}/app.ipa"))
             .await
             .expect("an unreadable preflight does not block the download");
+    }
+
+    #[test]
+    fn visionos_unresolved_version_error_omits_version_id_flag_when_listing_versions() {
+        let dl_err = unresolved_platform_version_error(
+            899247664,
+            "us",
+            Platform::VisionOS,
+            VersionLookupIntent::Download,
+        );
+        assert!(dl_err.to_string().contains("--version-id"), "{dl_err}");
+        assert!(dl_err.to_string().contains("visionOS"), "{dl_err}");
+
+        let list_err = unresolved_platform_version_error(
+            899247664,
+            "us",
+            Platform::VisionOS,
+            VersionLookupIntent::ListVersions,
+        );
+        assert!(
+            !list_err.to_string().contains("--version-id"),
+            "version list error must not tell the user to pass --version-id: {list_err}"
+        );
+        assert!(list_err.to_string().contains("visionOS"), "{list_err}");
     }
 }

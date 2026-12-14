@@ -6,6 +6,8 @@ pub enum StoreError {
     InvalidCredentials,
     #[error("password token expired")]
     PasswordTokenExpired,
+    #[error("Apple store error: 2002 — {0}")]
+    PasswordTokenRejected(String),
     #[error("sign-in required")]
     SignInRequired,
     #[error("license not found")]
@@ -32,6 +34,12 @@ impl StoreError {
     pub fn from_failure(failure_type: &str, customer_message: Option<&str>) -> Self {
         match failure_type {
             "-5000" => Self::InvalidCredentials,
+            "2002" => Self::PasswordTokenRejected(
+                customer_message
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Your password has changed.")
+                    .to_string(),
+            ),
             "2034" => Self::PasswordTokenExpired,
             "2042" => Self::SignInRequired,
             "9610" => Self::LicenseNotFound,
@@ -73,7 +81,10 @@ impl StoreError {
     pub fn is_token_expired(&self) -> bool {
         matches!(
             self,
-            Self::PasswordTokenExpired | Self::SignInRequired | Self::DeviceVerificationFailed
+            Self::PasswordTokenExpired
+                | Self::PasswordTokenRejected(_)
+                | Self::SignInRequired
+                | Self::DeviceVerificationFailed
         )
     }
 
@@ -158,4 +169,27 @@ pub enum IpaError {
     NoGuid,
     #[error("{0}")]
     Other(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failure_type_2002_triggers_reauth_and_preserves_message() {
+        let mut dict = HashMap::new();
+        dict.insert("failureType".into(), plist::Value::String("2002".into()));
+        dict.insert(
+            "customerMessage".into(),
+            plist::Value::String("Your password has changed.".into()),
+        );
+
+        let err = StoreError::from_plist_dict(&dict).expect("2002 should parse");
+        assert!(err.is_token_expired());
+        assert_eq!(
+            err.to_string(),
+            "Apple store error: 2002 — Your password has changed."
+        );
+        assert!(ClientError::Store(err).is_token_expired());
+    }
 }

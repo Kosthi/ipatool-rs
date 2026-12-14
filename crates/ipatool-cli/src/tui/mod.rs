@@ -135,13 +135,19 @@ async fn process_action(app: &mut App_, action: Action) {
             app.active_tab = tab;
         }
         Action::CycleSearchPlatform => {
+            app.search_seq = app.search_seq.wrapping_add(1);
+            if let Some(prev) = app.search_task.take() {
+                prev.abort();
+            }
             app.search_platform = app.search_platform.next();
             app.status_message = format!(
                 "Platform switched to {} (.{})",
                 app.search_platform.display_name(),
                 app.search_platform.package_extension()
             );
-            if !app.search_input.value().trim().is_empty() {
+            if app.search_input.value().trim().is_empty() {
+                app.is_loading = false;
+            } else {
                 app.action_tx.send(Action::SubmitSearch).ok();
             }
         }
@@ -150,6 +156,11 @@ async fn process_action(app: &mut App_, action: Action) {
             if query.is_empty() {
                 return;
             }
+            app.search_seq = app.search_seq.wrapping_add(1);
+            if let Some(prev) = app.search_task.take() {
+                prev.abort();
+            }
+            let seq = app.search_seq;
             app.is_loading = true;
             app.search_results.clear();
             app.search_table_state.select(None);
@@ -164,22 +175,30 @@ async fn process_action(app: &mut App_, action: Action) {
             let country = app.search_country.clone();
             let platform = app.search_platform;
 
-            tokio::spawn(async move {
+            app.search_task = Some(tokio::spawn(async move {
                 let result = {
                     let c = client.lock().await;
                     ipatool_core::api::search::search(&c, &query, &country, platform, 25).await
                 };
                 match result {
                     Ok(apps) => {
-                        tx.send(Action::SearchResults(apps)).ok();
+                        tx.send(Action::SearchResults { seq, apps }).ok();
                     }
                     Err(e) => {
-                        tx.send(Action::SearchError(e.to_string())).ok();
+                        tx.send(Action::SearchError {
+                            seq,
+                            error: e.to_string(),
+                        })
+                        .ok();
                     }
                 }
-            });
+            }));
         }
-        Action::SearchResults(apps) => {
+        Action::SearchResults { seq, apps } => {
+            if seq != app.search_seq {
+                return;
+            }
+            app.search_task = None;
             app.is_loading = false;
             let count = apps.len();
             app.search_results = apps;
@@ -192,9 +211,13 @@ async fn process_action(app: &mut App_, action: Action) {
                 app.search_platform.display_name()
             );
         }
-        Action::SearchError(err) => {
+        Action::SearchError { seq, error } => {
+            if seq != app.search_seq {
+                return;
+            }
+            app.search_task = None;
             app.is_loading = false;
-            app.status_message = format!("Search error: {err}");
+            app.status_message = format!("Search error: {error}");
         }
         Action::StartDownload {
             bundle_id,
@@ -929,20 +952,25 @@ async fn run_download_task(
 ) {
     let mut account = account;
 
-    let item = match acquire_download_item(
-        &client,
-        app_id,
-        platform,
-        external_version_id.as_deref(),
-        &mut account,
-        &tx,
-        id,
-    )
-    .await
+    let item = match cancel_token
+        .run_until_cancelled(acquire_download_item(
+            &client,
+            app_id,
+            platform,
+            external_version_id.as_deref(),
+            &mut account,
+            &tx,
+            id,
+        ))
+        .await
     {
-        Ok(item) => item,
-        Err(e) => {
+        Some(Ok(item)) => item,
+        Some(Err(e)) => {
             tx.send(Action::DownloadError { id, error: e }).ok();
+            return;
+        }
+        None => {
+            tx.send(Action::DownloadCancelled(id)).ok();
             return;
         }
     };
@@ -992,8 +1020,10 @@ async fn run_download_task(
         let c = client.lock().await;
         c.http().clone()
     };
+    let shared_account = Arc::new(Mutex::new(account));
     let refresh_client = Arc::clone(&client);
-    let refresh_account = account.clone();
+    let refresh_account = Arc::clone(&shared_account);
+    let refresh_tx = tx.clone();
     let refresh_ver = version_id;
     let policy = DownloadRetryPolicy::default();
 
@@ -1005,19 +1035,92 @@ async fn run_download_task(
         &cancel_token,
         || {
             let c_arc = Arc::clone(&refresh_client);
-            let acc = refresh_account.clone();
+            let acc_slot = Arc::clone(&refresh_account);
+            let tx_inner = refresh_tx.clone();
             let ver = refresh_ver.clone();
             async move {
-                let c = c_arc.lock().await;
-                let refreshed = ipatool_core::api::download::get_download_info_for_platform(
-                    &c,
-                    app_id,
-                    &acc,
-                    ver.as_deref(),
-                    platform,
-                )
-                .await?;
-                Ok(Some(refreshed.url))
+                let acc = {
+                    let local = acc_slot.lock().await.clone();
+                    let c = c_arc.lock().await;
+                    match c.account() {
+                        Some(global)
+                            if !global.password_token.is_empty()
+                                && global.password_token != local.password_token =>
+                        {
+                            global.clone()
+                        }
+                        _ => local,
+                    }
+                };
+
+                let first_try = {
+                    let c = c_arc.lock().await;
+                    ipatool_core::api::download::get_download_info_for_platform(
+                        &c,
+                        app_id,
+                        &acc,
+                        ver.as_deref(),
+                        platform,
+                    )
+                    .await
+                };
+
+                match first_try {
+                    Ok(refreshed) => {
+                        *acc_slot.lock().await = acc;
+                        Ok(Some(refreshed.url))
+                    }
+                    Err(e) if e.is_token_expired() => {
+                        tx_inner
+                            .send(Action::StatusMessage(
+                                "Token expired during download, re-authenticating...".into(),
+                            ))
+                            .ok();
+                        let renewed = {
+                            let mut c = c_arc.lock().await;
+                            if let Some(global) = c.account()
+                                && !global.password_token.is_empty()
+                                && global.password_token != acc.password_token
+                            {
+                                global.clone()
+                            } else {
+                                let new_acc = tui_reauth(&c, &acc).await.map_err(|err| {
+                                    let is_transient = err
+                                        .downcast_ref::<ipatool_core::error::ClientError>()
+                                        .is_some_and(|ce| {
+                                            matches!(ce, ipatool_core::error::ClientError::Http(_))
+                                        });
+                                    if is_transient {
+                                        ipatool_core::error::ClientError::UnexpectedResponse(
+                                            format!("{err:#}"),
+                                        )
+                                    } else {
+                                        e
+                                    }
+                                })?;
+                                c.set_account(new_acc.clone());
+                                tx_inner
+                                    .send(Action::AccountRefreshed(new_acc.clone()))
+                                    .ok();
+                                new_acc
+                            }
+                        };
+                        *acc_slot.lock().await = renewed.clone();
+                        let retried = {
+                            let c = c_arc.lock().await;
+                            ipatool_core::api::download::get_download_info_for_platform(
+                                &c,
+                                app_id,
+                                &renewed,
+                                ver.as_deref(),
+                                platform,
+                            )
+                            .await?
+                        };
+                        Ok(Some(retried.url))
+                    }
+                    Err(e) => Err(e),
+                }
             }
         },
         |event| match event {
@@ -1079,7 +1182,7 @@ async fn run_download_task(
 
     let part_for_patch = partial_path.clone();
     let dest_for_patch = dest.clone();
-    let email_for_patch = account.email.clone();
+    let email_for_patch = shared_account.lock().await.email.clone();
     let patch_res = tokio::task::spawn_blocking(move || {
         ipatool_core::ipa::patch::finalize_downloaded_package(
             &part_for_patch,
@@ -1275,9 +1378,13 @@ fn spawn_download_worker(
     let semaphore = Arc::clone(&app.download_semaphore);
 
     tokio::spawn(async move {
-        let _permit = match semaphore.acquire().await {
-            Ok(p) => p,
-            Err(_) => return,
+        let _permit = match cancel_token.run_until_cancelled(semaphore.acquire()).await {
+            Some(Ok(p)) => p,
+            Some(Err(_)) => return,
+            None => {
+                tx.send(Action::DownloadCancelled(id)).ok();
+                return;
+            }
         };
         if cancel_token.is_cancelled() {
             tx.send(Action::DownloadCancelled(id)).ok();

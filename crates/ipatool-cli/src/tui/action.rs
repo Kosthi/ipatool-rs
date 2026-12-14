@@ -18,8 +18,14 @@ pub enum Action {
     CycleSearchPlatform,
 
     SubmitSearch,
-    SearchResults(Vec<App>),
-    SearchError(String),
+    SearchResults {
+        seq: u64,
+        apps: Vec<App>,
+    },
+    SearchError {
+        seq: u64,
+        error: String,
+    },
 
     StartDownload {
         bundle_id: String,
