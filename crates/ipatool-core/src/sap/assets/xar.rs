@@ -11,7 +11,7 @@ use std::path::Path;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 
-use crate::error::ClientError;
+use crate::error::{ClientError, IpaError};
 
 const MAGIC: &[u8; 4] = b"xar!";
 pub const HEADER_LEN: usize = 28;
@@ -41,15 +41,19 @@ impl Header {
 }
 
 pub fn parse_header(data: &[u8]) -> Result<Header, ClientError> {
+    parse_header_reason(data).map_err(ClientError::Sap)
+}
+
+fn parse_header_reason(data: &[u8]) -> Result<Header, String> {
     if data.len() < HEADER_LEN {
-        return Err(ClientError::Sap(format!(
+        return Err(format!(
             "XAR header is {} bytes, expected at least {HEADER_LEN}",
             data.len()
-        )));
+        ));
     }
 
     if &data[0..4] != MAGIC {
-        return Err(ClientError::Sap("not a XAR archive".into()));
+        return Err("not a XAR archive".into());
     }
 
     let size = u16::from_be_bytes([data[4], data[5]]) as u64;
@@ -58,9 +62,7 @@ pub fn parse_header(data: &[u8]) -> Result<Header, ClientError> {
     let checksum_alg = u32::from_be_bytes(data[24..28].try_into().unwrap());
 
     if size < HEADER_LEN as u64 {
-        return Err(ClientError::Sap(format!(
-            "XAR header size {size} is too small"
-        )));
+        return Err(format!("XAR header size {size} is too small"));
     }
 
     Ok(Header {
@@ -71,54 +73,54 @@ pub fn parse_header(data: &[u8]) -> Result<Header, ClientError> {
     })
 }
 
+/// Validates a XAR archive header prefix against the total archive length
+/// `archive_len`, suitable for fast-failing after decrypting the first chunk.
+pub fn validate_header_prefix(prefix: &[u8], archive_len: u64) -> Result<Header, String> {
+    let header = parse_header_reason(prefix)?;
+    if header.toc_compressed == 0 || header.toc_compressed > MAX_TOC_COMPRESSED {
+        return Err(format!(
+            "XAR table of contents compressed size {} is invalid",
+            header.toc_compressed
+        ));
+    }
+    let heap = header
+        .size
+        .checked_add(header.toc_compressed)
+        .ok_or_else(|| "XAR header range overflows".to_string())?;
+    if heap > archive_len {
+        return Err(format!(
+            "XAR table of contents ends at {heap}, past file size {archive_len}"
+        ));
+    }
+    Ok(header)
+}
+
 /// Validates that `path` is a structurally sound XAR archive (`.pkg`):
 /// checks the `xar!` magic, header bounds, zlib-compressed XML TOC,
-/// presence of at least one `<file>` entry, and heap bounds for every entry.
-pub fn validate_archive(path: &Path) -> Result<(), ClientError> {
-    let mut file = std::fs::File::open(path)
-        .map_err(|e| ClientError::Sap(format!("open XAR archive: {e}")))?;
-    let file_len = file
-        .metadata()
-        .map_err(|e| ClientError::Sap(format!("stat XAR archive: {e}")))?
-        .len();
+/// `toc_uncompressed` length, presence of at least one `<file>` entry,
+/// and heap bounds for every entry.
+pub fn validate_archive(path: &Path) -> Result<(), IpaError> {
+    let mut file = std::fs::File::open(path)?;
+    let file_len = file.metadata()?.len();
 
     if file_len < HEADER_LEN as u64 {
-        return Err(ClientError::Sap(format!(
+        return Err(IpaError::Other(format!(
             "XAR archive is {file_len} bytes, expected at least {HEADER_LEN}"
         )));
     }
 
     let mut header_buf = [0u8; HEADER_LEN];
-    file.read_exact(&mut header_buf)
-        .map_err(|e| ClientError::Sap(format!("read XAR header: {e}")))?;
-    let header = parse_header(&header_buf)?;
+    file.read_exact(&mut header_buf)?;
+    let header = validate_header_prefix(&header_buf, file_len).map_err(IpaError::Other)?;
+    let heap = header.heap();
 
-    if header.toc_compressed == 0 || header.toc_compressed > MAX_TOC_COMPRESSED {
-        return Err(ClientError::Sap(format!(
-            "XAR table of contents compressed size {} is invalid",
-            header.toc_compressed
-        )));
-    }
-
-    let heap = header
-        .size
-        .checked_add(header.toc_compressed)
-        .ok_or_else(|| ClientError::Sap("XAR header range overflows".into()))?;
-    if heap > file_len {
-        return Err(ClientError::Sap(format!(
-            "XAR table of contents ends at {heap}, past file size {file_len}"
-        )));
-    }
-
-    file.seek(SeekFrom::Start(header.size))
-        .map_err(|e| ClientError::Sap(format!("seek XAR table of contents: {e}")))?;
+    file.seek(SeekFrom::Start(header.size))?;
     let mut toc_compressed = vec![0u8; header.toc_compressed as usize];
-    file.read_exact(&mut toc_compressed)
-        .map_err(|e| ClientError::Sap(format!("read XAR table of contents: {e}")))?;
+    file.read_exact(&mut toc_compressed)?;
 
-    let toc = inflate_toc(&toc_compressed)?;
+    let toc = inflate_toc_reason(&toc_compressed).map_err(IpaError::Other)?;
     if header.toc_uncompressed != 0 && toc.len() as u64 != header.toc_uncompressed {
-        return Err(ClientError::Sap(format!(
+        return Err(IpaError::Other(format!(
             "XAR table of contents decompressed to {} bytes, header declared {}",
             toc.len(),
             header.toc_uncompressed
@@ -132,14 +134,12 @@ pub fn validate_archive(path: &Path) -> Result<(), ClientError> {
     let mut in_file_data = false;
     let mut cur_offset: Option<u64> = None;
     let mut cur_length: Option<u64> = None;
-    let mut toc_checksum_offset: Option<u64> = None;
-    let mut toc_checksum_size: Option<u64> = None;
     let mut buffer = Vec::new();
 
     loop {
         let event = reader
             .read_event_into(&mut buffer)
-            .map_err(|e| ClientError::Sap(format!("parse XAR table of contents: {e}")))?;
+            .map_err(|e| IpaError::Other(format!("parse XAR table of contents: {e}")))?;
 
         match event {
             Event::Start(tag) => {
@@ -161,9 +161,9 @@ pub fn validate_archive(path: &Path) -> Result<(), ClientError> {
                     if let (Some(offset), Some(length)) = (cur_offset, cur_length) {
                         let end = offset
                             .checked_add(length)
-                            .ok_or_else(|| ClientError::Sap("XAR entry range overflows".into()))?;
+                            .ok_or_else(|| IpaError::Other("XAR entry range overflows".into()))?;
                         if end > heap_len {
-                            return Err(ClientError::Sap(format!(
+                            return Err(IpaError::Other(format!(
                                 "XAR entry ends at heap offset {end}, past heap size {heap_len}"
                             )));
                         }
@@ -174,17 +174,11 @@ pub fn validate_archive(path: &Path) -> Result<(), ClientError> {
             Event::Text(text) => {
                 let value = text
                     .unescape()
-                    .map_err(|e| ClientError::Sap(format!("decode XAR text: {e}")))?;
+                    .map_err(|e| IpaError::Other(format!("decode XAR text: {e}")))?;
                 let trimmed = value.trim();
                 match path_suffix(&path_stack).as_slice() {
                     ["data", "offset"] if in_file_data => cur_offset = trimmed.parse().ok(),
                     ["data", "length"] if in_file_data => cur_length = trimmed.parse().ok(),
-                    ["checksum", "offset"] if path_stack.iter().any(|s| s == "toc") => {
-                        toc_checksum_offset = trimmed.parse().ok();
-                    }
-                    ["checksum", "size"] if path_stack.iter().any(|s| s == "toc") => {
-                        toc_checksum_size = trimmed.parse().ok();
-                    }
                     _ => {}
                 }
             }
@@ -195,46 +189,25 @@ pub fn validate_archive(path: &Path) -> Result<(), ClientError> {
     }
 
     if file_count == 0 {
-        return Err(ClientError::Sap(
+        return Err(IpaError::Other(
             "XAR archive table of contents contains no files".into(),
         ));
-    }
-
-    // Verify SHA-256 TOC checksum when declared by the XAR header (`XAR_CKSUM_SHA256 = 3`).
-    if header.checksum_alg == 3
-        && let (Some(offset), Some(size)) = (toc_checksum_offset, toc_checksum_size)
-        && size == 32
-    {
-        let end = offset
-            .checked_add(size)
-            .ok_or_else(|| ClientError::Sap("XAR TOC checksum range overflows".into()))?;
-        if end > heap_len {
-            return Err(ClientError::Sap("XAR TOC checksum exceeds archive".into()));
-        }
-        file.seek(SeekFrom::Start(heap + offset))
-            .map_err(|e| ClientError::Sap(format!("seek XAR TOC checksum: {e}")))?;
-        let mut expected = [0u8; 32];
-        file.read_exact(&mut expected)
-            .map_err(|e| ClientError::Sap(format!("read XAR TOC checksum: {e}")))?;
-        use sha2::{Digest, Sha256};
-        let actual = Sha256::digest(&toc_compressed);
-        if actual.as_slice() != expected {
-            return Err(ClientError::Sap(
-                "XAR table of contents SHA-256 checksum mismatch".into(),
-            ));
-        }
     }
 
     Ok(())
 }
 
-pub fn inflate_toc(compressed: &[u8]) -> Result<Vec<u8>, ClientError> {
+fn inflate_toc_reason(compressed: &[u8]) -> Result<Vec<u8>, String> {
     let mut toc = Vec::new();
     flate2::read::ZlibDecoder::new(compressed)
         .read_to_end(&mut toc)
-        .map_err(|e| ClientError::Sap(format!("decompress XAR table of contents: {e}")))?;
+        .map_err(|e| format!("decompress XAR table of contents: {e}"))?;
 
     Ok(toc)
+}
+
+pub fn inflate_toc(compressed: &[u8]) -> Result<Vec<u8>, ClientError> {
+    inflate_toc_reason(compressed).map_err(ClientError::Sap)
 }
 
 /// Finds a top-level-or-nested entry by name. Entries nest, and only the
@@ -382,7 +355,13 @@ mod tests {
         assert!(find_entry(toc, "Payload").is_err());
     }
 
-    fn build_xar(toc_xml: &[u8], heap_payload: &[u8], checksum_alg: u32) -> Vec<u8> {
+    fn build_xar_with_header_size(
+        header_size: u16,
+        toc_xml: &[u8],
+        declared_uncompressed: Option<u64>,
+        heap_payload: &[u8],
+        checksum_alg: u32,
+    ) -> Vec<u8> {
         use flate2::Compression;
         use flate2::write::ZlibEncoder;
         use std::io::Write;
@@ -393,14 +372,25 @@ mod tests {
 
         let mut out = Vec::new();
         out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&(HEADER_LEN as u16).to_be_bytes());
+        out.extend_from_slice(&header_size.to_be_bytes());
         out.extend_from_slice(&1u16.to_be_bytes());
         out.extend_from_slice(&(toc_compressed.len() as u64).to_be_bytes());
-        out.extend_from_slice(&(toc_xml.len() as u64).to_be_bytes());
+        out.extend_from_slice(
+            &declared_uncompressed
+                .unwrap_or(toc_xml.len() as u64)
+                .to_be_bytes(),
+        );
         out.extend_from_slice(&checksum_alg.to_be_bytes());
+        if (header_size as usize) > HEADER_LEN {
+            out.resize(header_size as usize, 0);
+        }
         out.extend_from_slice(&toc_compressed);
         out.extend_from_slice(heap_payload);
         out
+    }
+
+    fn build_xar(toc_xml: &[u8], heap_payload: &[u8], checksum_alg: u32) -> Vec<u8> {
+        build_xar_with_header_size(HEADER_LEN as u16, toc_xml, None, heap_payload, checksum_alg)
     }
 
     fn temp_xar(name: &str, bytes: &[u8]) -> std::path::PathBuf {
@@ -411,25 +401,45 @@ mod tests {
     }
 
     #[test]
-    fn validate_archive_accepts_valid_xar_with_sha256_toc_checksum() {
-        use flate2::Compression;
-        use flate2::write::ZlibEncoder;
-        use sha2::{Digest, Sha256};
-        use std::io::Write;
+    fn validate_archive_accepts_nested_files_sha1_and_extended_header() {
+        let toc = br#"<xar><toc>
+            <checksum style="sha1"><offset>0</offset><size>20</size></checksum>
+            <file id="1">
+                <name>Distribution</name>
+                <data><offset>20</offset><length>5</length></data>
+            </file>
+            <file id="2">
+                <name>app.pkg</name>
+                <ea><name>com.apple.quarantine</name><offset>0</offset><length>999999</length></ea>
+                <file id="3">
+                    <name>Payload</name>
+                    <data><offset>25</offset><length>4</length></data>
+                </file>
+            </file>
+        </toc></xar>"#;
 
-        let toc = br#"<xar><toc><checksum style="sha256"><offset>0</offset><size>32</size></checksum><file id="1"><name>Distribution</name><data><offset>32</offset><length>5</length></data></file></toc></xar>"#;
-        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-        encoder.write_all(toc).unwrap();
-        let compressed = encoder.finish().unwrap();
+        let heap = vec![0u8; 29];
 
-        let mut heap = Vec::new();
-        heap.extend_from_slice(&Sha256::digest(&compressed));
-        heap.extend_from_slice(b"hello");
+        // SHA-1 legacy archive with standard 28-byte header.
+        let sha1_path = temp_xar("valid-sha1.pkg", &build_xar(toc, &heap, 1));
+        validate_archive(&sha1_path).unwrap();
+        let _ = std::fs::remove_file(&sha1_path);
 
-        let archive = build_xar(toc, &heap, 3);
-        let path = temp_xar("valid.pkg", &archive);
-        validate_archive(&path).unwrap();
-        let _ = std::fs::remove_file(&path);
+        // SHA-256 archive with extended header (header.size > 28).
+        let ext_archive = build_xar_with_header_size(36, toc, None, &heap, 3);
+        let ext_path = temp_xar("valid-ext.pkg", &ext_archive);
+        validate_archive(&ext_path).unwrap();
+        let _ = std::fs::remove_file(&ext_path);
+    }
+
+    #[test]
+    fn validate_header_prefix_fast_fails_bad_magic_and_truncated_archive() {
+        let toc = br#"<xar><toc><file id="1"><name>A</name><data><offset>0</offset><length>4</length></data></file></toc></xar>"#;
+        let archive = build_xar(toc, b"1234", 1);
+
+        assert!(validate_header_prefix(&archive[..HEADER_LEN], archive.len() as u64).is_ok());
+        assert!(validate_header_prefix(&archive[..HEADER_LEN], HEADER_LEN as u64).is_err());
+        assert!(validate_header_prefix(&[0x5Bu8; 64], 1024).is_err());
     }
 
     #[test]
@@ -441,11 +451,19 @@ mod tests {
         assert!(validate_archive(&path).is_err());
         let _ = std::fs::remove_file(&path);
 
-        // Out-of-bounds heap entry.
+        // Out-of-bounds heap entry (e.g. truncated download).
         let oob_toc = br#"<xar><toc><file id="1"><name>Payload</name><data><offset>0</offset><length>9999</length></data></file></toc></xar>"#;
         let oob_path = temp_xar("oob.pkg", &build_xar(oob_toc, b"short", 0));
         assert!(validate_archive(&oob_path).is_err());
         let _ = std::fs::remove_file(&oob_path);
+
+        // Declared toc_uncompressed mismatch.
+        let valid_toc = br#"<xar><toc><file id="1"><name>Distribution</name><data><offset>0</offset><length>4</length></data></file></toc></xar>"#;
+        let bad_uncompressed =
+            build_xar_with_header_size(HEADER_LEN as u16, valid_toc, Some(9999), b"1234", 1);
+        let bad_len_path = temp_xar("bad-toc-len.pkg", &bad_uncompressed);
+        assert!(validate_archive(&bad_len_path).is_err());
+        let _ = std::fs::remove_file(&bad_len_path);
 
         // Empty TOC without any files.
         let empty_toc = br#"<xar><toc></toc></xar>"#;

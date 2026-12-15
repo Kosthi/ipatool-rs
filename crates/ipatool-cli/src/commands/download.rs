@@ -2,6 +2,7 @@
 
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -170,84 +171,111 @@ pub async fn download(
     let refresh_version = version_id
         .map(str::to_string)
         .or_else(|| latest_version_id.clone());
-    let download_fut =
-        async {
-            api::download::download_file_with_refresh(client, &item.url, &partial_path, true, || {
-            let acc_slot = std::sync::Arc::clone(&shared_account);
-            let ver = refresh_version.clone();
-            async move {
-                let acc = acc_slot.lock().await.clone();
-                let refreshed = match api::download::get_download_info_for_platform(
-                    client,
-                    resolved_app_id,
-                    &acc,
-                    ver.as_deref(),
-                    platform,
-                )
-                .await
-                {
-                    Ok(info) => info,
-                    Err(e) if e.is_token_expired() => {
-                        let renewed = {
-                            let mut guard = acc_slot.lock().await;
-                            if !guard.password_token.is_empty()
-                                && guard.password_token != acc.password_token
-                            {
-                                guard.clone()
-                            } else {
-                                let new_acc = reauth_or_fail(client, &guard).await.map_err(|err| {
-                                    let is_transient = err
-                                        .downcast_ref::<ipatool_core::error::ClientError>()
-                                        .is_some_and(|ce| {
-                                            matches!(ce, ipatool_core::error::ClientError::Http(_))
-                                        });
-                                    if is_transient {
-                                        ipatool_core::error::ClientError::UnexpectedResponse(
-                                            format!("{err:#}"),
-                                        )
-                                    } else {
-                                        e
-                                    }
-                                })?;
-                                *guard = new_acc.clone();
-                                new_acc
-                            }
-                        };
-                        api::download::get_download_info_for_platform(
-                            client,
-                            resolved_app_id,
-                            &renewed,
-                            ver.as_deref(),
-                            platform,
-                        )
-                        .await?
-                    }
-                    Err(e) => return Err(e),
-                };
-                Ok(Some(refreshed.url))
-            }
-        })
+    let needs_pkg_decrypter =
+        package_format == PackageFormat::Pkg && patch::mac_dp_info(&item.sinfs).is_some();
+    let agent_ready = AtomicBool::new(!needs_pkg_decrypter);
+
+    let download_fut = async {
+        let res = api::download::download_file_with_refresh(
+            client,
+            &item.url,
+            &partial_path,
+            true,
+            || {
+                let acc_slot = std::sync::Arc::clone(&shared_account);
+                let ver = refresh_version.clone();
+                async move {
+                    let acc = acc_slot.lock().await.clone();
+                    let refreshed = match api::download::get_download_info_for_platform(
+                        client,
+                        resolved_app_id,
+                        &acc,
+                        ver.as_deref(),
+                        platform,
+                    )
+                    .await
+                    {
+                        Ok(info) => info,
+                        Err(e) if e.is_token_expired() => {
+                            let renewed = {
+                                let mut guard = acc_slot.lock().await;
+                                if !guard.password_token.is_empty()
+                                    && guard.password_token != acc.password_token
+                                {
+                                    guard.clone()
+                                } else {
+                                    let new_acc = reauth_or_fail(client, &guard).await.map_err(
+                                        |err| {
+                                            let is_transient = err
+                                                .downcast_ref::<ipatool_core::error::ClientError>()
+                                                .is_some_and(|ce| {
+                                                    matches!(
+                                                        ce,
+                                                        ipatool_core::error::ClientError::Http(_)
+                                                    )
+                                                });
+                                            if is_transient {
+                                                ipatool_core::error::ClientError::UnexpectedResponse(
+                                                    format!("{err:#}"),
+                                                )
+                                            } else {
+                                                e
+                                            }
+                                        },
+                                    )?;
+                                    *guard = new_acc.clone();
+                                    new_acc
+                                }
+                            };
+                            api::download::get_download_info_for_platform(
+                                client,
+                                resolved_app_id,
+                                &renewed,
+                                ver.as_deref(),
+                                platform,
+                            )
+                            .await?
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    Ok(Some(refreshed.url))
+                }
+            },
+        )
         .await
-        .context("download failed (partial file kept on disk for automatic resume)")
-        };
+        .context("download failed (partial file kept on disk for automatic resume)");
+
+        if res.is_ok() && !agent_ready.load(Ordering::Acquire) {
+            eprintln!("Initializing macOS .pkg decrypter...");
+        }
+        res
+    };
 
     // Overlap StoreAgent VM boot with downloading the encrypted macOS `.pkg`.
+    // Use `tokio::join!` rather than `try_join!` so a transient decrypter/asset
+    // failure never aborts an in-progress multi-GB download (and vice versa).
     let pkg_agent_fut = async {
-        if package_format == PackageFormat::Pkg {
+        let res = if needs_pkg_decrypter {
             patch::open_pkg_decrypter(client, &item)
                 .await
                 .context("failed to initialize macOS .pkg decrypter")
         } else {
             Ok(None)
-        }
+        };
+        agent_ready.store(true, Ordering::Release);
+        res
     };
 
-    let ((), pkg_agent) = tokio::try_join!(download_fut, pkg_agent_fut)?;
+    let (download_res, pkg_agent_res) = tokio::join!(download_fut, pkg_agent_fut);
+    download_res?;
+    let pkg_agent = pkg_agent_res?;
 
     if package_format == PackageFormat::Ipa {
         eprintln!("Patching IPA...");
-    } else {
+    } else if pkg_agent.is_some() {
         eprintln!("Decrypting macOS .pkg package...");
+    } else {
+        eprintln!("Validating macOS .pkg package...");
     }
     let email = shared_account.lock().await.email.clone();
     let is_tty = std::io::stderr().is_terminal();

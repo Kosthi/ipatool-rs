@@ -22,6 +22,8 @@ struct ActiveDownloadTask: Identifiable {
     var stageText: String
     var receivedBytes: UInt64
     var totalBytes: UInt64?
+    var decryptProgressBytes: UInt64? = nil
+    var decryptTotalBytes: UInt64? = nil
     var bytesPerSec: UInt64
     var isRetrying: Bool
     var isPaused: Bool
@@ -36,9 +38,23 @@ struct ActiveDownloadTask: Identifiable {
         isPaused || failureMessage != nil
     }
 
+    var displayedBytes: UInt64 {
+        if !isResumable, let decryptTotal = decryptTotalBytes, decryptTotal > 0 {
+            return decryptProgressBytes ?? 0
+        }
+        return receivedBytes
+    }
+
+    var displayedTotalBytes: UInt64? {
+        if !isResumable, let decryptTotal = decryptTotalBytes, decryptTotal > 0 {
+            return decryptTotal
+        }
+        return totalBytes
+    }
+
     var fractionCompleted: Double? {
-        guard let total = totalBytes, total > 0 else { return nil }
-        return min(1.0, max(0.0, Double(receivedBytes) / Double(total)))
+        guard let total = displayedTotalBytes, total > 0 else { return nil }
+        return min(1.0, max(0.0, Double(displayedBytes) / Double(total)))
     }
 }
 
@@ -350,6 +366,8 @@ final class AppStoreModel: ObservableObject {
         else { return }
         activeDownloads[idx].isPaused = true
         activeDownloads[idx].isRetrying = false
+        activeDownloads[idx].decryptProgressBytes = nil
+        activeDownloads[idx].decryptTotalBytes = nil
         activeDownloads[idx].bytesPerSec = 0
         activeDownloads[idx].stageText = L10n.tr("download.stage.paused")
         activeDownloads[idx].cancelToken.cancel()
@@ -432,6 +450,8 @@ final class AppStoreModel: ObservableObject {
                 if let idx = activeDownloads.firstIndex(where: { $0.id == taskId && $0.cancelToken === cancelToken }) {
                     activeDownloads[idx].bytesPerSec = 0
                     activeDownloads[idx].isRetrying = false
+                    activeDownloads[idx].decryptProgressBytes = nil
+                    activeDownloads[idx].decryptTotalBytes = nil
                     activeDownloads[idx].stageText = L10n.tr("download.stage.paused_failed")
                     activeDownloads[idx].failureMessage = Formatters.friendlyError(error)
                 }
@@ -475,6 +495,8 @@ final class AppStoreModel: ObservableObject {
             activeDownloads[idx].stageText = L10n.tr("download.stage.purchasing_license")
         case let .downloading(receivedBytes, totalBytes, bytesPerSec):
             activeDownloads[idx].isRetrying = false
+            activeDownloads[idx].decryptProgressBytes = nil
+            activeDownloads[idx].decryptTotalBytes = nil
             activeDownloads[idx].failureMessage = nil
             activeDownloads[idx].stageText = L10n.tr("download.stage.downloading")
             activeDownloads[idx].receivedBytes = receivedBytes
@@ -484,6 +506,8 @@ final class AppStoreModel: ObservableObject {
             activeDownloads[idx].bytesPerSec = bytesPerSec
         case let .retrying(attempt, maxRetries, receivedBytes, totalBytes, _):
             activeDownloads[idx].isRetrying = true
+            activeDownloads[idx].decryptProgressBytes = nil
+            activeDownloads[idx].decryptTotalBytes = nil
             activeDownloads[idx].bytesPerSec = 0
             activeDownloads[idx].receivedBytes = receivedBytes
             if let totalBytes {
@@ -492,10 +516,22 @@ final class AppStoreModel: ObservableObject {
             activeDownloads[idx].stageText = L10n.fmt("download.stage.retrying", attempt, maxRetries)
         case .patching:
             activeDownloads[idx].isRetrying = false
+            activeDownloads[idx].decryptProgressBytes = nil
+            activeDownloads[idx].decryptTotalBytes = nil
             activeDownloads[idx].stageText = L10n.tr("download.stage.patching")
             activeDownloads[idx].bytesPerSec = 0
+        case let .decrypting(processedBytes, totalBytes):
+            activeDownloads[idx].isRetrying = false
+            activeDownloads[idx].stageText = L10n.tr("download.stage.decrypting")
+            activeDownloads[idx].bytesPerSec = 0
+            if totalBytes > 0 {
+                activeDownloads[idx].decryptProgressBytes = processedBytes
+                activeDownloads[idx].decryptTotalBytes = totalBytes
+            }
         case .completed:
             activeDownloads[idx].isRetrying = false
+            activeDownloads[idx].decryptProgressBytes = nil
+            activeDownloads[idx].decryptTotalBytes = nil
             activeDownloads[idx].stageText = L10n.tr("download.stage.completed")
             activeDownloads[idx].bytesPerSec = 0
         }

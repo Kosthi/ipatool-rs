@@ -11,30 +11,27 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
-
 use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 
 use super::shims::{self, Shim, Shims};
 use super::{
-    CORE_EXPORTS, CORE_FP_BASE, HLT, PAGE_SIZE, RETURN_ADDRESS, SCRATCH_BASE, SCRATCH_SIZE,
-    STACK_BASE, STACK_END, STACK_SIZE, hardware_block,
+    CORE_EXPORTS, CORE_FP_BASE, HLT, PAGE_SIZE, RETURN_ADDRESS, SCRATCH_BASE, STACK_BASE,
+    STACK_END, STACK_SIZE, hardware_block,
 };
-use crate::client::AppleClient;
-use crate::error::ClientError;
+use crate::error::{ClientError, IpaError};
 use crate::sap::assets::StoreAgentBundle;
 use crate::sap::macho::Image;
 use crate::sap::unicorn::{Engine, reg};
 
 const STORE_AGENT_BASE: u64 = 0x0000_1000_C000_0000;
+const STORE_AGENT_SCRATCH_SIZE: u64 = 1 << 20;
 
 // Verified entry point offsets in OS X 10.9 `storeagent` (relative to `__TEXT` at `0x100000000`).
 const STORE_AGENT_GLOBAL_INIT: u64 = STORE_AGENT_BASE + 0x000C_5FC0;
 const STORE_AGENT_SESSION_INIT: u64 = STORE_AGENT_BASE + 0x000D_EBD0;
 const STORE_AGENT_DECRYPT: u64 = STORE_AGENT_BASE + 0x000E_E700;
-const STORE_AGENT_SESSION_CLOSE: u64 = STORE_AGENT_BASE + 0x0012_12D0;
 
 const STORE_AGENT_CALL_TIMEOUT: Duration = Duration::from_secs(120);
 /// `0` lets Unicorn chain translated blocks at full JIT speed while still
@@ -55,233 +52,151 @@ const STORE_AGENT_ZERO_RETURN_ALIASES: &[&str] = &[
 
 const STORE_AGENT_MINUS_ONE_ALIASES: &[&str] = &["_stat", "_stat$INODE64"];
 
-struct SendEngine(Engine);
-
-impl SendEngine {
-    fn into_inner(self) -> Engine {
-        self.0
-    }
-}
-
-// SAFETY: `Engine` owns a single Unicorn handle; moving it into `spawn_blocking`
-// transfers unique ownership without sharing across threads.
-unsafe impl Send for SendEngine {}
-
-struct Inner {
+/// A live FairPlay decryption session for a single macOS `.pkg` download.
+///
+/// Owns an isolated Unicorn `Engine`; dropping it releases the entire guest
+/// address space via `Engine::drop` (`uc_close`).
+pub struct StoreAgent {
     engine: Engine,
     session: u64,
     scratch_cursor: u64,
 }
 
-// SAFETY: Unicorn is not thread-safe; `Inner` owns the only handle to this
-// engine and every access is serialized by `StoreAgent`'s mutex.
-unsafe impl Send for Inner {}
+impl StoreAgent {
+    /// Opens a `storeagent` + `CoreFP` Unicorn runtime and initializes a FairPlay
+    /// decryption session bound to `hardware_id` and `dp_info`.
+    pub async fn open(
+        http: &reqwest::Client,
+        cache_dir: &Path,
+        bundle: StoreAgentBundle,
+        hardware_id: &[u8],
+        dp_info: &[u8],
+    ) -> Result<Self, ClientError> {
+        if dp_info.is_empty() {
+            return Err(ClientError::Sap("StoreAgent dpInfo is empty".into()));
+        }
+        let block = hardware_block(hardware_id)?;
+        let engine = Engine::open_with_http(http, cache_dir).await?;
+        let dp_info_owned = dp_info.to_vec();
 
-/// Holds the loaded Unicorn engine and verified OS X 10.9 binaries before
-/// running the CPU-bound FairPlay global/session initialization.
-pub struct PreparedStoreAgent {
-    engine: SendEngine,
-    bundle: StoreAgentBundle,
-    hardware_id: Vec<u8>,
-    dp_info: Vec<u8>,
-}
-
-impl PreparedStoreAgent {
-    /// Runs the CPU-bound `storeagent` + `CoreFP` initialization on a blocking
-    /// thread without borrowing `AppleClient`.
-    pub async fn initialize(self) -> Result<StoreAgent, ClientError> {
-        let block = hardware_block(&self.hardware_id)?;
-        let engine = self.engine;
-        let bundle = self.bundle;
-        let dp_info_owned = self.dp_info;
-
-        let inner = tokio::task::spawn_blocking(move || -> Result<Inner, ClientError> {
-            let mut core_fp = Image::open("CoreFP", &bundle.core_fp)?;
-            let mut store_agent = Image::open("storeagent", &bundle.store_agent)?;
-
-            let mut exports = HashMap::new();
-            let mut core_exports = HashMap::new();
-
-            for name in CORE_EXPORTS {
-                let address = core_fp.export(name, CORE_FP_BASE)?;
-                exports.insert((*name).to_string(), address);
-                core_exports.insert((*name).to_string(), address);
-            }
-
-            let mut engine = engine.into_inner();
-
-            {
-                let guest = engine.guest();
-
-                for (address, size) in [
-                    (RETURN_ADDRESS, PAGE_SIZE),
-                    (SCRATCH_BASE, SCRATCH_SIZE),
-                    (shims::HEAP_BASE, shims::HEAP_SIZE),
-                    (STACK_BASE, STACK_SIZE),
-                ] {
-                    guest.mem_map(address, size)?;
-                }
-
-                guest.mem_write(RETURN_ADDRESS, &[HLT])?;
-            }
-
-            let mut shims = Shims::new(&engine.guest(), core_exports, bundle.core_fp_icxs)?;
-            {
-                let guest = engine.guest();
-                shims.add_aliases(STORE_AGENT_ZERO_RETURN_ALIASES, Shim::ReturnZero, &guest)?;
-                shims.add_aliases(STORE_AGENT_MINUS_ONE_ALIASES, Shim::ReturnMinusOne, &guest)?;
-
-                for (image, base) in [
-                    (&mut core_fp, CORE_FP_BASE),
-                    (&mut store_agent, STORE_AGENT_BASE),
-                ] {
-                    image.relocate(base, |name| match exports.get(name) {
-                        Some(address) => Ok(*address),
-                        None => shims.resolve(name, &guest),
-                    })?;
-
-                    image.load(&guest)?;
-                }
-            }
-
-            let hook_shims = Arc::new(Mutex::new(shims));
-            engine.add_code_hook(
-                shims::SHIM_BASE,
-                shims::SHIM_BASE + shims::SHIM_CODE_SIZE - 1,
-                move |guest, address, _| {
-                    let mut shims = hook_shims.lock().map_err(|_| {
-                        ClientError::Sap("StoreAgent shim state is poisoned".into())
-                    })?;
-
-                    shims::dispatch(&mut shims, guest, address)
-                },
-            )?;
-
-            let mut inner = Inner {
-                engine,
-                session: 0,
-                scratch_cursor: 0,
-            };
-
-            let t0 = Instant::now();
-            let global_ctx = inner.init_global(&block)?;
-            tracing::debug!(
-                elapsed_ms = t0.elapsed().as_millis(),
-                global_ctx,
-                "StoreAgent global context initialized"
-            );
+        tokio::task::spawn_blocking(move || -> Result<Self, ClientError> {
+            let (mut agent, global_ctx) = Self::boot_global(engine, bundle, &block)?;
             let t1 = Instant::now();
-            let session = inner.init_session(global_ctx, &dp_info_owned)?;
+            let session = agent.init_session(global_ctx, &dp_info_owned)?;
             tracing::debug!(
                 elapsed_ms = t1.elapsed().as_millis(),
                 session,
                 "StoreAgent decryption session initialized"
             );
-            inner.session = session;
-            Ok(inner)
+            agent.session = session;
+            Ok(agent)
         })
         .await
-        .map_err(|e| ClientError::Sap(format!("StoreAgent init worker panicked: {e}")))??;
-
-        Ok(StoreAgent {
-            inner: Mutex::new(inner),
-        })
+        .map_err(|e| ClientError::Sap(format!("StoreAgent init worker panicked: {e}")))?
     }
-}
 
-/// A live FairPlay decryption session for a single macOS `.pkg` download.
-pub struct StoreAgent {
-    inner: Mutex<Inner>,
-}
-
-impl StoreAgent {
-    /// Loads the Unicorn library and prepares a decryption runtime without yet
-    /// running the CPU-bound FairPlay initialization.
-    pub async fn prepare(
-        client: &AppleClient,
-        cache_dir: &Path,
+    fn boot_global(
+        mut engine: Engine,
         bundle: StoreAgentBundle,
-        hardware_id: &[u8],
-        dp_info: &[u8],
-    ) -> Result<PreparedStoreAgent, ClientError> {
-        if dp_info.is_empty() {
-            return Err(ClientError::Sap("StoreAgent dpInfo is empty".into()));
+        hardware: &[u8; 24],
+    ) -> Result<(Self, u32), ClientError> {
+        let StoreAgentBundle {
+            store_agent: store_agent_bytes,
+            core_fp: core_fp_bytes,
+            core_fp_icxs,
+        } = bundle;
+
+        let mut core_fp = Image::open("CoreFP", &core_fp_bytes)?;
+        drop(core_fp_bytes);
+        let mut store_agent = Image::open("storeagent", &store_agent_bytes)?;
+        drop(store_agent_bytes);
+
+        let mut exports = HashMap::new();
+        let mut core_exports = HashMap::new();
+
+        for name in CORE_EXPORTS {
+            let address = core_fp.export(name, CORE_FP_BASE)?;
+            exports.insert((*name).to_string(), address);
+            core_exports.insert((*name).to_string(), address);
         }
-        let _ = hardware_block(hardware_id)?;
-        let engine = SendEngine(Engine::open(client, cache_dir).await?);
-        Ok(PreparedStoreAgent {
+
+        {
+            let guest = engine.guest();
+
+            for (address, size) in [
+                (RETURN_ADDRESS, PAGE_SIZE),
+                (SCRATCH_BASE, STORE_AGENT_SCRATCH_SIZE),
+                (shims::HEAP_BASE, shims::HEAP_SIZE),
+                (STACK_BASE, STACK_SIZE),
+            ] {
+                guest.mem_map(address, size)?;
+            }
+
+            guest.mem_write(RETURN_ADDRESS, &[HLT])?;
+        }
+
+        let mut shims = Shims::new(&engine.guest(), core_exports, core_fp_icxs)?;
+        {
+            let guest = engine.guest();
+            shims.add_aliases(STORE_AGENT_ZERO_RETURN_ALIASES, Shim::ReturnZero, &guest)?;
+            shims.add_aliases(STORE_AGENT_MINUS_ONE_ALIASES, Shim::ReturnMinusOne, &guest)?;
+
+            for (image, base) in [
+                (&mut core_fp, CORE_FP_BASE),
+                (&mut store_agent, STORE_AGENT_BASE),
+            ] {
+                image.relocate(base, |name| match exports.get(name) {
+                    Some(address) => Ok(*address),
+                    None => shims.resolve(name, &guest),
+                })?;
+
+                image.load(&guest)?;
+            }
+        }
+        // Release host-side Mach-O buffers (~30+ MiB) before entering FairPlay init.
+        drop(core_fp);
+        drop(store_agent);
+
+        engine.add_code_hook(
+            shims::SHIM_BASE,
+            shims::SHIM_BASE + shims::SHIM_CODE_SIZE - 1,
+            move |guest, address, _| shims::dispatch(&mut shims, guest, address),
+        )?;
+
+        let mut agent = Self {
             engine,
-            bundle,
-            hardware_id: hardware_id.to_vec(),
-            dp_info: dp_info.to_vec(),
-        })
-    }
+            session: 0,
+            scratch_cursor: 0,
+        };
 
-    /// Opens a `storeagent` + `CoreFP` Unicorn runtime and initializes a FairPlay
-    /// decryption session bound to `hardware_id` and `dp_info`.
-    pub async fn open(
-        client: &AppleClient,
-        cache_dir: &Path,
-        bundle: &StoreAgentBundle,
-        hardware_id: &[u8],
-        dp_info: &[u8],
-    ) -> Result<Self, ClientError> {
-        Self::prepare(client, cache_dir, bundle.clone(), hardware_id, dp_info)
-            .await?
-            .initialize()
-            .await
-    }
+        let t0 = Instant::now();
+        let global_ctx = agent.init_global(hardware)?;
+        tracing::debug!(
+            elapsed_ms = t0.elapsed().as_millis(),
+            global_ctx,
+            "StoreAgent global context initialized"
+        );
 
-    /// Decrypts a single chunk (up to [`STORE_AGENT_CHUNK_SIZE`] bytes) in place.
-    pub fn decrypt_chunk(&self, data: &mut [u8]) -> Result<(), ClientError> {
-        if data.is_empty() {
-            return Ok(());
-        }
-        let mut inner = self
-            .inner
-            .lock()
-            .map_err(|_| ClientError::Sap("StoreAgent is poisoned".into()))?;
-        inner.decrypt_chunk(data)
+        Ok((agent, global_ctx))
     }
 
     /// Streams encrypted bytes from `src`, decrypting in 32 KiB chunks into `dst`.
     pub fn decrypt_stream<R: Read, W: Write>(
-        &self,
+        &mut self,
         src: &mut R,
         dst: &mut W,
         cancel: Option<&CancellationToken>,
         on_progress: impl FnMut(u64),
-    ) -> Result<u64, ClientError> {
-        let mut inner = self
-            .inner
-            .lock()
-            .map_err(|_| ClientError::Sap("StoreAgent is poisoned".into()))?;
+    ) -> Result<u64, IpaError> {
         decrypt_stream_with(
             src,
             dst,
             cancel,
-            |chunk| inner.decrypt_chunk(chunk),
+            |chunk| self.decrypt_chunk(chunk).map_err(IpaError::from),
             on_progress,
         )
     }
-}
 
-impl Drop for StoreAgent {
-    fn drop(&mut self) {
-        if let Ok(mut inner) = self.inner.lock() {
-            if inner.session != 0 {
-                let session = inner.session;
-                inner.session = 0;
-                if let Err(e) = inner.invoke(STORE_AGENT_SESSION_CLOSE, &[session]) {
-                    tracing::warn!("failed to close StoreAgent session: {e}");
-                }
-            }
-            inner.clear_scratch();
-        }
-    }
-}
-
-impl Inner {
     fn init_global(&mut self, hardware: &[u8; 24]) -> Result<u32, ClientError> {
         self.begin_call();
         let res = (|| {
@@ -347,20 +262,18 @@ impl Inner {
         res
     }
 
-    fn decrypt_chunk(&mut self, data: &mut [u8]) -> Result<(), ClientError> {
+    pub(crate) fn decrypt_chunk(&mut self, data: &mut [u8]) -> Result<(), ClientError> {
         if data.is_empty() {
             return Ok(());
         }
-        if data.len() as u64 > SCRATCH_SIZE {
+        if data.len() > STORE_AGENT_CHUNK_SIZE {
             return Err(ClientError::Sap(format!(
-                "StoreAgent chunk size {} exceeds scratch space",
-                data.len()
+                "StoreAgent chunk size {} exceeds maximum {}",
+                data.len(),
+                STORE_AGENT_CHUNK_SIZE
             )));
         }
 
-        // Reuse the fixed base of scratch across chunks to avoid re-zeroing 32 KiB
-        // on every single chunk; `Drop` scrubs scratch when the session ends.
-        self.scratch_cursor = (data.len() as u64).next_multiple_of(16);
         self.engine.guest().mem_write(SCRATCH_BASE, data)?;
 
         let status = self.invoke(
@@ -385,10 +298,6 @@ impl Inner {
     }
 
     fn invoke(&mut self, function: u64, arguments: &[u64]) -> Result<u64, ClientError> {
-        if function == 0 {
-            return Err(ClientError::Sap("guest entry point is unavailable".into()));
-        }
-
         const REGISTERS: [i32; 6] = [reg::RDI, reg::RSI, reg::RDX, reg::RCX, reg::R8, reg::R9];
 
         {
@@ -416,6 +325,7 @@ impl Inner {
             guest.reg_write(reg::RSP, stack)?;
         }
 
+        let started = Instant::now();
         self.engine.start(
             function,
             RETURN_ADDRESS,
@@ -426,8 +336,17 @@ impl Inner {
         let guest = self.engine.guest();
         let instruction = guest.reg_read(reg::RIP)?;
         if instruction != RETURN_ADDRESS {
+            let elapsed = started.elapsed();
+            if elapsed >= STORE_AGENT_CALL_TIMEOUT {
+                return Err(ClientError::Sap(format!(
+                    "StoreAgent guest timed out at {instruction:#x} after {:.1}s (limit {}s)",
+                    elapsed.as_secs_f64(),
+                    STORE_AGENT_CALL_TIMEOUT.as_secs()
+                )));
+            }
             return Err(ClientError::Sap(format!(
-                "StoreAgent guest stopped unexpectedly at {instruction:#x}"
+                "StoreAgent guest stopped unexpectedly at {instruction:#x} after {:.1}s",
+                elapsed.as_secs_f64()
             )));
         }
 
@@ -440,7 +359,9 @@ impl Inner {
 
     fn scratch(&mut self, data: Option<&[u8]>, size: u64) -> Result<u64, ClientError> {
         let reserved = size.max(1).next_multiple_of(16);
-        if self.scratch_cursor > SCRATCH_SIZE || reserved > SCRATCH_SIZE - self.scratch_cursor {
+        if self.scratch_cursor > STORE_AGENT_SCRATCH_SIZE
+            || reserved > STORE_AGENT_SCRATCH_SIZE - self.scratch_cursor
+        {
             return Err(ClientError::Sap("guest scratch space exhausted".into()));
         }
 
@@ -473,21 +394,19 @@ impl Inner {
     }
 }
 
-fn decrypt_stream_with<R: Read, W: Write>(
+pub(crate) fn decrypt_stream_with<R: Read, W: Write>(
     src: &mut R,
     dst: &mut W,
     cancel: Option<&CancellationToken>,
-    mut decrypt: impl FnMut(&mut [u8]) -> Result<(), ClientError>,
+    mut decrypt: impl FnMut(&mut [u8]) -> Result<(), IpaError>,
     mut on_progress: impl FnMut(u64),
-) -> Result<u64, ClientError> {
+) -> Result<u64, IpaError> {
     let mut buffer = vec![0u8; STORE_AGENT_CHUNK_SIZE];
     let mut written = 0u64;
 
     loop {
         if cancel.is_some_and(CancellationToken::is_cancelled) {
-            return Err(ClientError::Sap(
-                "macOS package decryption cancelled".into(),
-            ));
+            return Err(IpaError::Other("macOS package decryption cancelled".into()));
         }
 
         let mut filled = 0usize;
@@ -496,11 +415,7 @@ fn decrypt_stream_with<R: Read, W: Write>(
                 Ok(0) => break,
                 Ok(n) => filled += n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => {
-                    return Err(ClientError::Sap(format!(
-                        "read encrypted macOS package: {e}"
-                    )));
-                }
+                Err(e) => return Err(IpaError::Io(e)),
             }
         }
 
@@ -510,8 +425,7 @@ fn decrypt_stream_with<R: Read, W: Write>(
 
         let chunk = &mut buffer[..filled];
         decrypt(chunk)?;
-        dst.write_all(chunk)
-            .map_err(|e| ClientError::Sap(format!("write decrypted macOS package: {e}")))?;
+        dst.write_all(chunk)?;
 
         written += filled as u64;
         on_progress(written);
@@ -613,5 +527,55 @@ mod tests {
 
         assert!(err.to_string().contains("cancelled"));
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn decrypt_stream_preserves_io_errors() {
+        struct FailingWriter;
+        impl Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::StorageFull,
+                    "no space left",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut src = Cursor::new(vec![0xAAu8; 64]);
+        let mut dst = FailingWriter;
+        let err = decrypt_stream_with(&mut src, &mut dst, None, |_| Ok(()), |_| {}).unwrap_err();
+        assert!(
+            matches!(err, IpaError::Io(_)),
+            "expected IpaError::Io, got {err}"
+        );
+    }
+
+    /// Verifies that the real OS X 10.9 `storeagent` + `CoreFP` images relocate
+    /// cleanly and `STORE_AGENT_GLOBAL_INIT` succeeds inside Unicorn.
+    ///
+    /// `cargo test -p ipatool-core -- --ignored live_store_agent`
+    #[tokio::test]
+    #[ignore = "requires network access to swcdn.apple.com"]
+    async fn live_store_agent_initializes_global_context() {
+        let client = crate::client::AppleClient::for_tests();
+        let cache_dir = client.cache_dir().to_path_buf();
+        let bundle =
+            crate::sap::assets::load_store_agent(client.http(), &cache_dir.join("apple-assets"))
+                .await
+                .expect("load storeagent bundle");
+        let engine = Engine::open_with_http(client.http(), &cache_dir)
+            .await
+            .expect("open unicorn engine");
+        let block = hardware_block(client.hardware_id()).expect("hardware block");
+
+        let (_agent, global_ctx) =
+            tokio::task::spawn_blocking(move || StoreAgent::boot_global(engine, bundle, &block))
+                .await
+                .expect("worker panicked")
+                .expect("StoreAgent global init");
+        assert_ne!(global_ctx, 0);
     }
 }

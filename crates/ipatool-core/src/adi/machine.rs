@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::AmdHeaders;
 use super::AmdProvider;
@@ -70,10 +70,6 @@ struct Inner {
 pub struct Machine {
     inner: Mutex<Inner>,
 }
-
-// SAFETY: Every access to the Unicorn handle and its registered hook state is
-// serialized by `Machine::inner`.
-unsafe impl Send for Inner {}
 
 impl Machine {
     pub async fn open(
@@ -268,6 +264,7 @@ impl Inner {
             guest.reg_write(reg::RSP, stack)?;
         }
 
+        let started = Instant::now();
         self.engine.start(
             function,
             RETURN_ADDRESS,
@@ -278,8 +275,17 @@ impl Inner {
         let guest = self.engine.guest();
         let rip = guest.reg_read(reg::RIP)?;
         if rip != RETURN_ADDRESS {
+            let elapsed = started.elapsed();
+            if elapsed >= CALL_TIMEOUT {
+                return Err(ClientError::Adi(format!(
+                    "guest timed out at {rip:#x} after {:.1}s (limit {}s)",
+                    elapsed.as_secs_f64(),
+                    CALL_TIMEOUT.as_secs()
+                )));
+            }
             return Err(ClientError::Adi(format!(
-                "guest stopped unexpectedly at {rip:#x}"
+                "guest stopped unexpectedly at {rip:#x} after {:.1}s",
+                elapsed.as_secs_f64()
             )));
         }
 

@@ -10,7 +10,7 @@ pub mod store_agent;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use shims::Shims;
 
@@ -32,7 +32,7 @@ const KIT_BASE: u64 = 0x0000_1000_8000_0000;
 
 /// Arguments handed to the guest for the duration of one call.
 pub(super) const SCRATCH_BASE: u64 = 0x0000_3000_0000_0000;
-pub(super) const SCRATCH_SIZE: u64 = 32 << 20;
+const SCRATCH_SIZE: u64 = 32 << 20;
 
 pub(super) const STACK_BASE: u64 = 0x0000_5000_0000_0000;
 pub(super) const STACK_SIZE: u64 = 8 << 20;
@@ -44,8 +44,8 @@ const MAX_OUTPUT: u64 = 16 << 20;
 /// Bounds on a single guest call, so a fault inside Apple's code cannot hang
 /// the process. `0` lets Unicorn chain translated blocks at full JIT speed
 /// while `CALL_TIMEOUT` still guards against runaway execution.
-pub(super) const CALL_TIMEOUT: Duration = Duration::from_secs(30);
-pub(super) const CALL_INSTRUCTION_LIMIT: usize = 0;
+const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+const CALL_INSTRUCTION_LIMIT: usize = 0;
 
 /// CoreFP entry points the guest reaches through `dlsym`.
 pub(super) const CORE_EXPORTS: &[&str] = &[
@@ -74,12 +74,6 @@ struct Inner {
 pub struct Machine {
     inner: Mutex<Inner>,
 }
-
-// SAFETY: Unicorn is not thread-safe, and `Inner` owns the only handle to this
-// engine. Every path to it goes through `Machine`'s mutex, so no two threads
-// are ever inside the emulator at once. The shim state is separately locked and
-// only ever touched from a hook running under that same mutex.
-unsafe impl Send for Inner {}
 
 impl Machine {
     pub async fn open(
@@ -233,6 +227,7 @@ impl Inner {
             guest.reg_write(reg::RSP, stack)?;
         }
 
+        let started = Instant::now();
         self.engine.start(
             function,
             RETURN_ADDRESS,
@@ -244,8 +239,17 @@ impl Inner {
         let instruction = guest.reg_read(reg::RIP)?;
 
         if instruction != RETURN_ADDRESS {
+            let elapsed = started.elapsed();
+            if elapsed >= CALL_TIMEOUT {
+                return Err(ClientError::Sap(format!(
+                    "guest timed out at {instruction:#x} after {:.1}s (limit {}s)",
+                    elapsed.as_secs_f64(),
+                    CALL_TIMEOUT.as_secs()
+                )));
+            }
             return Err(ClientError::Sap(format!(
-                "guest stopped unexpectedly at {instruction:#x}"
+                "guest stopped unexpectedly at {instruction:#x} after {:.1}s",
+                elapsed.as_secs_f64()
             )));
         }
 

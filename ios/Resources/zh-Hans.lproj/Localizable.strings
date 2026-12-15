@@ -156,6 +156,7 @@
 "download.stage.paused" = "已暂停，已保留本地断点进度";
 "download.stage.paused_failed" = "下载中断，已保留本地断点进度";
 "download.stage.patching" = "正在原地完成包封装（零双倍拷贝）…";
+"download.stage.decrypting" = "正在解密 macOS 安装包…";
 "download.stage.completed" = "已完成";
 
 "downloads.nav_title" = "下载与安装";

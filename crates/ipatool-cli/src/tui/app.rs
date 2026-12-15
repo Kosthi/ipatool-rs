@@ -65,6 +65,7 @@ pub enum DownloadStage {
     Downloading,
     Retrying,
     Patching,
+    Decrypting,
     Complete,
     Failed,
     Cancelled,
@@ -75,7 +76,12 @@ impl DownloadStage {
     pub fn is_active(self) -> bool {
         matches!(
             self,
-            Self::Queued | Self::Purchasing | Self::Downloading | Self::Retrying | Self::Patching
+            Self::Queued
+                | Self::Purchasing
+                | Self::Downloading
+                | Self::Retrying
+                | Self::Patching
+                | Self::Decrypting
         )
     }
 }
@@ -88,6 +94,7 @@ impl std::fmt::Display for DownloadStage {
             Self::Downloading => write!(f, "Downloading"),
             Self::Retrying => write!(f, "Retrying"),
             Self::Patching => write!(f, "Patching"),
+            Self::Decrypting => write!(f, "Decrypting"),
             Self::Complete => write!(f, "Complete"),
             Self::Failed => write!(f, "Failed"),
             Self::Cancelled => write!(f, "Cancelled"),
@@ -104,6 +111,8 @@ pub struct DownloadTask {
     pub stage: DownloadStage,
     pub progress: u64,
     pub total: u64,
+    pub decrypt_progress: u64,
+    pub decrypt_total: u64,
     pub output_path: Option<PathBuf>,
     pub partial_path: Option<PathBuf>,
     /// The build being downloaded, so a resume continues the same one.
@@ -520,6 +529,8 @@ pub(crate) fn load_downloads_from_disk(path: &Path) -> Vec<DownloadTask> {
             stage,
             progress,
             total: entry.total,
+            decrypt_progress: 0,
+            decrypt_total: 0,
             output_path: entry.output_path,
             partial_path: entry.partial_path,
             external_version_id: entry.external_version_id,
