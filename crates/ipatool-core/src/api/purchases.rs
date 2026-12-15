@@ -49,6 +49,8 @@ pub struct PurchasedApp {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub artwork_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub purchase_date: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub purchase_date_unix: Option<i64>,
@@ -74,11 +76,22 @@ impl PurchasedApp {
     /// when a license is newly claimed in a client session.
     pub fn from_newly_purchased(app: &App, platform: Platform) -> Self {
         let now = OffsetDateTime::now_utc();
+        let artwork_url = ["artworkUrl512", "artworkUrl100", "artworkUrl60"]
+            .into_iter()
+            .find_map(|key| {
+                app.extra
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            });
         Self {
             id: app.id,
             bundle_id: app.bundle_id.clone(),
             name: app.name.clone(),
             version: app.version.clone(),
+            artwork_url,
             purchase_date: Some(format_iso8601_utc(now)),
             purchase_date_unix: Some(now.unix_timestamp()),
             platforms: vec![platform],
@@ -382,6 +395,9 @@ async fn send_daap_post(
         .header("Client-Cloud-DAAP-Request-Reason", "5")
         .header("Client-Cloud-Purchase-Daap-Version", "1.1/Configurator-2.0")
         .header("Client-DAAP-Version", "3.12")
+        // Akamai rejects empty POSTs (such as `/login`) with HTTP 411 Length Required
+        // unless `Content-Length: 0` is sent explicitly.
+        .header(reqwest::header::CONTENT_LENGTH, body.len())
         .header("Date", http_date)
         .header("iCloud-DSID", &account.directory_services_id)
         .header("X-Apple-I-Client-Time", client_time)
@@ -546,6 +562,8 @@ fn parse_single_purchased_app(data: &[u8]) -> Result<PurchasedApp, ClientError> 
     let mut localized_name = String::new();
     let mut fallback_name = String::new();
     let mut version: Option<String> = None;
+    let mut artwork_url: Option<String> = None;
+    let mut artwork_template: Option<String> = None;
     let mut purchase_date_unix: Option<i64> = None;
     let mut media_kind: u64 = 0;
     let mut supported_products: u64 = 0;
@@ -574,6 +592,18 @@ fn parse_single_purchased_app(data: &[u8]) -> Result<PurchasedApp, ClientError> 
                 let s = String::from_utf8_lossy(payload).trim().to_string();
                 version = (!s.is_empty()).then_some(s);
             }
+            b"aeCa" => {
+                let s = String::from_utf8_lossy(payload).trim().to_string();
+                if s.starts_with("https://") || s.starts_with("http://") {
+                    artwork_url = Some(s);
+                }
+            }
+            b"aecA" => {
+                let s = String::from_utf8_lossy(payload).trim().to_string();
+                if s.starts_with("https://") || s.starts_with("http://") {
+                    artwork_template = Some(s);
+                }
+            }
             b"asdp" => {
                 if let Ok(raw) = decode_dmap_uint(tag, payload)
                     && let Ok(secs) = i64::try_from(raw)
@@ -586,6 +616,14 @@ fn parse_single_purchased_app(data: &[u8]) -> Result<PurchasedApp, ClientError> 
         }
         Ok(())
     })?;
+
+    let artwork_url = artwork_url.or_else(|| {
+        artwork_template.map(|tpl| {
+            tpl.replace("{w}", "512")
+                .replace("{h}", "512")
+                .replace("{f}", "jpg")
+        })
+    });
 
     let name = if !localized_name.is_empty() {
         localized_name
@@ -626,6 +664,7 @@ fn parse_single_purchased_app(data: &[u8]) -> Result<PurchasedApp, ClientError> 
         bundle_id,
         name,
         version,
+        artwork_url,
         purchase_date,
         purchase_date_unix,
         platforms,
@@ -697,6 +736,9 @@ fn merge_purchased_apps(apps: Vec<PurchasedApp>) -> Vec<PurchasedApp> {
             }
             if existing.version.is_none() && app.version.is_some() {
                 existing.version = app.version;
+            }
+            if existing.artwork_url.is_none() && app.artwork_url.is_some() {
+                existing.artwork_url = app.artwork_url;
             }
         } else {
             index_by_id.insert(app.id, merged.len());
@@ -1035,19 +1077,39 @@ mod tests {
                 .contains("exceeds remaining response length")
         );
 
-        // Non-ASCII unknown tag and malformed optional `asdp` must not break account parsing.
+        // Non-ASCII unknown tag, malformed optional `asdp`, and artwork template (`aecA`) fallback.
         let mut inner = Vec::new();
         inner.extend_from_slice(&dmap_u64(*b"aeSI", 555));
         inner.extend_from_slice(&dmap_str(*b"aeBI", "com.example.uber"));
         inner.extend_from_slice(&dmap_str(*b"aeLN", "Über App"));
         inner.extend_from_slice(&dmap_u32(*b"aeMk", 131_072));
         inner.extend_from_slice(&dmap_u32(*b"aeSS", 1));
+        inner.extend_from_slice(&dmap_str(
+            *b"aecA",
+            "https://is1-ssl.mzstatic.com/image/thumb/AppIcon.png/{w}x{h}bb.{f}",
+        ));
         inner.extend_from_slice(&dmap_tag([0xA9, b'n', b'a', b'm'], b"opaque"));
         inner.extend_from_slice(&dmap_tag(*b"asdp", &[1, 2, 3]));
         let body = dmap_tag(*b"adbs", &dmap_tag(*b"mlcl", &dmap_tag(*b"mlit", &inner)));
         let parsed = parse_purchased_apps(&body).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].purchase_date_unix, None);
+        assert_eq!(
+            parsed[0].artwork_url.as_deref(),
+            Some("https://is1-ssl.mzstatic.com/image/thumb/AppIcon.png/512x512bb.jpg")
+        );
+
+        // Direct `aeCa` takes precedence over `aecA` template.
+        inner.extend_from_slice(&dmap_str(
+            *b"aeCa",
+            "https://is1-ssl.mzstatic.com/image/thumb/DirectIcon.png/512x512bb.jpg",
+        ));
+        let body_direct = dmap_tag(*b"adbs", &dmap_tag(*b"mlcl", &dmap_tag(*b"mlit", &inner)));
+        let parsed_direct = parse_purchased_apps(&body_direct).unwrap();
+        assert_eq!(
+            parsed_direct[0].artwork_url.as_deref(),
+            Some("https://is1-ssl.mzstatic.com/image/thumb/DirectIcon.png/512x512bb.jpg")
+        );
 
         // Unicode case-insensitive search and unbounded pagination ignore page > 1.
         let matched = filter_and_paginate_purchases(&parsed, None, Some("über"), 2, None);
@@ -1103,6 +1165,10 @@ mod tests {
                         .any(|l| l.starts_with("x-apple-actionsignature:"));
 
                     let (body, gzip_it) = if first_line.contains("/login ") {
+                        assert!(
+                            req_lower.lines().any(|l| l.trim() == "content-length: 0"),
+                            "/login POST must send explicit Content-Length: 0 for Akamai"
+                        );
                         let sid = if is_mac_sf { 22 } else { 11 };
                         (dmap_tag(*b"mlog", &dmap_u32(*b"mlid", sid)), false)
                     } else if first_line.contains("/update ") {

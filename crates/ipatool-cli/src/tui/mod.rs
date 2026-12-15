@@ -52,7 +52,8 @@ pub async fn run() -> Result<()> {
         .context("failed to create client")?;
 
     let (action_tx, action_rx) = mpsc::unbounded_channel::<Action>();
-    let mut app = App_::new(client, action_tx.clone());
+    let downloads_path = data_dir.join("tui_downloads.json");
+    let mut app = App_::new(client, action_tx.clone(), Some(downloads_path));
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -92,6 +93,7 @@ async fn run_loop(
 
     loop {
         if app.should_quit {
+            app.save_downloads();
             let client = app.client.lock().await;
             client.save_cookies(cookie_path).ok();
             break;
@@ -351,6 +353,7 @@ async fn process_action(app: &mut App_, action: Action) {
                 dl.partial_path = Some(partial_path);
                 dl.external_version_id = external_version_id;
             }
+            app.save_downloads();
         }
         Action::DownloadProgress {
             id,
@@ -404,6 +407,7 @@ async fn process_action(app: &mut App_, action: Action) {
             } else if !can_ota {
                 app.status_message = format!("Saved package to {}", path.display());
             }
+            app.save_downloads();
         }
         Action::DownloadError { id, error } => {
             if let Some(dl) = app.download_by_id_mut(id) {
@@ -420,6 +424,7 @@ async fn process_action(app: &mut App_, action: Action) {
                         format!("Download interrupted (press r to resume): {error}");
                 }
             }
+            app.save_downloads();
         }
         Action::CancelDownload(id) => {
             if let Some(idx) = app.downloads.iter().position(|d| d.id == id) {
@@ -432,9 +437,15 @@ async fn process_action(app: &mut App_, action: Action) {
                             let _ = std::fs::remove_file(part);
                         }
                         app.fix_download_selection();
+                        app.save_downloads();
                         app.status_message = format!("Removed {}", removed.app_name);
                     }
-                    DownloadStage::Complete => {}
+                    DownloadStage::Complete => {
+                        let removed = app.downloads.remove(idx);
+                        app.fix_download_selection();
+                        app.save_downloads();
+                        app.status_message = format!("Removed {} from history", removed.app_name);
+                    }
                     _ => {
                         app.downloads[idx].cancel_token.cancel();
                     }
@@ -446,11 +457,13 @@ async fn process_action(app: &mut App_, action: Action) {
                 dl.stage = DownloadStage::Cancelled;
                 dl.retry_status = None;
             }
+            app.save_downloads();
             app.status_message =
                 "Download paused/cancelled (press r on Downloads tab to resume)".to_string();
         }
         Action::ClearFinishedDownloads => {
             app.clear_finished_downloads();
+            app.save_downloads();
             app.status_message = "Cleared completed downloads".to_string();
         }
         Action::OpenVersionPicker => {
@@ -1395,6 +1408,7 @@ async fn run_download_task(
     app_name: String,
     platform: Platform,
     external_version_id: Option<String>,
+    dest_dir: Option<PathBuf>,
     account: ipatool_core::model::Account,
     tx: mpsc::UnboundedSender<Action>,
     id: usize,
@@ -1447,13 +1461,17 @@ async fn run_download_task(
 
     // Pin the build, so URL refreshes and resumes never splice another build into the file.
     let version_id = external_version_id.or_else(|| item.latest_external_version_id());
-    let dest = default_download_dest(
+    let file_name = default_download_dest(
         &bundle_id,
         version_id.as_deref().unwrap_or("latest"),
         version,
         platform,
         package_format,
     );
+    let dest = match dest_dir {
+        Some(dir) => dir.join(file_name),
+        None => file_name,
+    };
     let partial_path = PathBuf::from(format!("{}.partial", dest.display()));
     if cancel_token.is_cancelled() {
         tx.send(Action::DownloadCancelled(id)).ok();
@@ -1873,6 +1891,7 @@ fn enqueue_download(
         )
     };
 
+    app.save_downloads();
     spawn_download_worker(
         app,
         id,
@@ -1881,6 +1900,7 @@ fn enqueue_download(
         app_name,
         platform,
         external_version_id,
+        None,
         cancel_token,
     );
 }
@@ -1909,6 +1929,12 @@ fn resume_download(app: &mut App_, id: usize) {
     let app_name = dl.app_name.clone();
     let platform = dl.platform;
     let external_version_id = dl.external_version_id.clone();
+    let dest_dir = dl
+        .partial_path
+        .as_deref()
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf);
 
     app.status_message = format!("Resuming {app_name} ({})...", platform.display_name());
     spawn_download_worker(
@@ -1919,6 +1945,7 @@ fn resume_download(app: &mut App_, id: usize) {
         app_name,
         platform,
         external_version_id,
+        dest_dir,
         cancel_token,
     );
 }
@@ -1932,6 +1959,7 @@ fn spawn_download_worker(
     app_name: String,
     platform: Platform,
     external_version_id: Option<String>,
+    dest_dir: Option<PathBuf>,
     cancel_token: CancellationToken,
 ) {
     let client = Arc::clone(&app.client);
@@ -1961,6 +1989,7 @@ fn spawn_download_worker(
             app_name,
             platform,
             external_version_id,
+            dest_dir,
             account,
             tx,
             id,

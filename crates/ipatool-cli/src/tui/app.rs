@@ -1,8 +1,9 @@
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ratatui::widgets::{ListState, TableState};
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
@@ -57,7 +58,7 @@ pub enum InputMode {
     VersionPicker,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DownloadStage {
     Queued,
     Purchasing,
@@ -170,6 +171,7 @@ pub struct App_ {
     pub download_semaphore: Arc<Semaphore>,
     pub next_download_id: usize,
     pub inflight_partials: Arc<std::sync::Mutex<HashSet<PathBuf>>>,
+    pub downloads_path: Option<PathBuf>,
 
     pub version_picker: Option<VersionPickerState>,
     pub version_picker_seq: u64,
@@ -191,7 +193,11 @@ pub struct App_ {
 }
 
 impl App_ {
-    pub fn new(client: AppleClient, action_tx: UnboundedSender<Action>) -> Self {
+    pub fn new(
+        client: AppleClient,
+        action_tx: UnboundedSender<Action>,
+        downloads_path: Option<PathBuf>,
+    ) -> Self {
         let account = ipatool_core::credential::load_account().ok().flatten();
 
         let search_country = account
@@ -207,6 +213,16 @@ impl App_ {
             }
             Arc::new(Mutex::new(c))
         };
+
+        let downloads = downloads_path
+            .as_deref()
+            .map(load_downloads_from_disk)
+            .unwrap_or_default();
+        let next_download_id = downloads.len();
+        let mut download_list_state = ListState::default();
+        if !downloads.is_empty() {
+            download_list_state.select(Some(0));
+        }
 
         Self {
             active_tab: ActiveTab::Search,
@@ -235,11 +251,12 @@ impl App_ {
             library_seq: 0,
             library_task: None,
 
-            downloads: Vec::new(),
-            download_list_state: ListState::default(),
+            downloads,
+            download_list_state,
             download_semaphore: Arc::new(Semaphore::new(3)),
-            next_download_id: 0,
+            next_download_id,
             inflight_partials: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            downloads_path,
 
             version_picker: None,
             version_picker_seq: 0,
@@ -391,4 +408,128 @@ impl App_ {
             .retain(|d| d.stage != DownloadStage::Complete);
         self.fix_download_selection();
     }
+
+    pub fn save_downloads(&self) {
+        let Some(ref path) = self.downloads_path else {
+            return;
+        };
+        save_downloads_to_disk(path, &self.downloads);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedDownload {
+    app_id: i64,
+    bundle_id: String,
+    app_name: String,
+    platform: Platform,
+    stage: DownloadStage,
+    progress: u64,
+    total: u64,
+    output_path: Option<PathBuf>,
+    partial_path: Option<PathBuf>,
+    external_version_id: Option<String>,
+    is_latest: bool,
+    version_label: Option<String>,
+    error: Option<String>,
+}
+
+fn absolutize_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
+pub(crate) fn save_downloads_to_disk(path: &Path, downloads: &[DownloadTask]) {
+    let entries: Vec<PersistedDownload> = downloads
+        .iter()
+        .map(|dl| {
+            let stage = if dl.stage.is_active() {
+                DownloadStage::Cancelled
+            } else {
+                dl.stage
+            };
+            PersistedDownload {
+                app_id: dl.app_id,
+                bundle_id: dl.bundle_id.clone(),
+                app_name: dl.app_name.clone(),
+                platform: dl.platform,
+                stage,
+                progress: dl.progress,
+                total: dl.total,
+                output_path: dl.output_path.as_deref().map(absolutize_path),
+                partial_path: dl.partial_path.as_deref().map(absolutize_path),
+                external_version_id: dl.external_version_id.clone(),
+                is_latest: dl.is_latest,
+                version_label: dl.version_label.clone(),
+                error: dl.error.clone(),
+            }
+        })
+        .collect();
+
+    let Ok(json) = serde_json::to_vec_pretty(&entries) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, json).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+pub(crate) fn load_downloads_from_disk(path: &Path) -> Vec<DownloadTask> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    let Ok(entries) = serde_json::from_slice::<Vec<PersistedDownload>>(&bytes) else {
+        return Vec::new();
+    };
+
+    let mut tasks = Vec::new();
+    for entry in entries {
+        let stage = if entry.stage.is_active() {
+            DownloadStage::Cancelled
+        } else {
+            entry.stage
+        };
+        if stage == DownloadStage::Complete
+            && !entry.output_path.as_ref().is_some_and(|p| p.is_file())
+        {
+            continue;
+        }
+        let mut progress = entry.progress;
+        if matches!(stage, DownloadStage::Failed | DownloadStage::Cancelled)
+            && let Some(ref part) = entry.partial_path
+            && let Ok(meta) = std::fs::metadata(part)
+        {
+            progress = meta.len();
+        }
+        let id = tasks.len();
+        tasks.push(DownloadTask {
+            id,
+            app_id: entry.app_id,
+            bundle_id: entry.bundle_id,
+            app_name: entry.app_name,
+            platform: entry.platform,
+            stage,
+            progress,
+            total: entry.total,
+            output_path: entry.output_path,
+            partial_path: entry.partial_path,
+            external_version_id: entry.external_version_id,
+            is_latest: entry.is_latest,
+            version_label: entry.version_label,
+            auto_install: false,
+            retry_status: None,
+            error: entry.error,
+            cancel_token: CancellationToken::new(),
+        });
+    }
+    tasks
 }

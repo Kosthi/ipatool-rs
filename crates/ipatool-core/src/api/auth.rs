@@ -3,7 +3,7 @@ use std::time::Duration;
 use url::Url;
 
 use crate::client::AppleClient;
-use crate::error::{ClientError, StoreError};
+use crate::error::{ClientError, StoreError, dialog_error_message};
 use crate::model::Account;
 use crate::sap::ActionSigner;
 
@@ -289,33 +289,6 @@ fn dsid_from_headers(headers: &reqwest::header::HeaderMap) -> Option<String> {
                 .or_else(|| name.strip_prefix("mz_at_ssl-"))?;
             (!dsid.is_empty() && dsid.bytes().all(|b| b.is_ascii_digit())).then(|| dsid.to_string())
         })
-}
-
-fn dialog_error_message(dict: &HashMap<String, plist::Value>) -> Option<String> {
-    let dialog = dict.get("dialog")?.as_dictionary()?;
-    let message = dialog
-        .get("message")
-        .and_then(|v| v.as_string())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            dict.get("customerMessage")
-                .and_then(|v| v.as_string())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        });
-    let explanation = dialog
-        .get("explanation")
-        .and_then(|v| v.as_string())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
-    match (message, explanation) {
-        (Some(m), Some(e)) if m != e => Some(format!("{m}: {e}")),
-        (Some(m), _) => Some(m.to_string()),
-        (None, Some(e)) => Some(e.to_string()),
-        (None, None) => None,
-    }
 }
 
 fn encode_base64(data: &[u8]) -> String {

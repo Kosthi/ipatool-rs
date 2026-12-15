@@ -11,7 +11,7 @@ extension FfiPurchasedApp {
             currency: nil,
             formattedPrice: nil,
             sellerName: nil,
-            artworkUrl: nil,
+            artworkUrl: artworkUrl,
             description: nil,
             releaseNotes: nil,
             fileSizeBytes: nil,
@@ -277,7 +277,7 @@ private struct PurchasedAppRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            AppArtworkView(urlString: nil, size: 52)
+            AppArtworkView(urlString: app.artworkUrl, size: 52)
 
             VStack(alignment: .leading, spacing: 4) {
                 Text(app.name)
