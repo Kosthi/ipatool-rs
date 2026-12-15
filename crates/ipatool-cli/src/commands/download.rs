@@ -1,6 +1,8 @@
 #![allow(clippy::too_many_arguments)]
 
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
@@ -168,78 +170,125 @@ pub async fn download(
     let refresh_version = version_id
         .map(str::to_string)
         .or_else(|| latest_version_id.clone());
-    api::download::download_file_with_refresh(client, &item.url, &partial_path, true, || {
-        let acc_slot = std::sync::Arc::clone(&shared_account);
-        let ver = refresh_version.clone();
-        async move {
-            let acc = acc_slot.lock().await.clone();
-            let refreshed = match api::download::get_download_info_for_platform(
-                client,
-                resolved_app_id,
-                &acc,
-                ver.as_deref(),
-                platform,
-            )
-            .await
-            {
-                Ok(info) => info,
-                Err(e) if e.is_token_expired() => {
-                    let renewed = {
-                        let mut guard = acc_slot.lock().await;
-                        if !guard.password_token.is_empty()
-                            && guard.password_token != acc.password_token
-                        {
-                            guard.clone()
-                        } else {
-                            let new_acc = reauth_or_fail(client, &guard).await.map_err(|err| {
-                                let is_transient = err
-                                    .downcast_ref::<ipatool_core::error::ClientError>()
-                                    .is_some_and(|ce| {
-                                        matches!(ce, ipatool_core::error::ClientError::Http(_))
-                                    });
-                                if is_transient {
-                                    ipatool_core::error::ClientError::UnexpectedResponse(format!(
-                                        "{err:#}"
-                                    ))
-                                } else {
-                                    e
-                                }
-                            })?;
-                            *guard = new_acc.clone();
-                            new_acc
-                        }
-                    };
-                    api::download::get_download_info_for_platform(
-                        client,
-                        resolved_app_id,
-                        &renewed,
-                        ver.as_deref(),
-                        platform,
-                    )
-                    .await?
-                }
-                Err(e) => return Err(e),
-            };
-            Ok(Some(refreshed.url))
+    let download_fut =
+        async {
+            api::download::download_file_with_refresh(client, &item.url, &partial_path, true, || {
+            let acc_slot = std::sync::Arc::clone(&shared_account);
+            let ver = refresh_version.clone();
+            async move {
+                let acc = acc_slot.lock().await.clone();
+                let refreshed = match api::download::get_download_info_for_platform(
+                    client,
+                    resolved_app_id,
+                    &acc,
+                    ver.as_deref(),
+                    platform,
+                )
+                .await
+                {
+                    Ok(info) => info,
+                    Err(e) if e.is_token_expired() => {
+                        let renewed = {
+                            let mut guard = acc_slot.lock().await;
+                            if !guard.password_token.is_empty()
+                                && guard.password_token != acc.password_token
+                            {
+                                guard.clone()
+                            } else {
+                                let new_acc = reauth_or_fail(client, &guard).await.map_err(|err| {
+                                    let is_transient = err
+                                        .downcast_ref::<ipatool_core::error::ClientError>()
+                                        .is_some_and(|ce| {
+                                            matches!(ce, ipatool_core::error::ClientError::Http(_))
+                                        });
+                                    if is_transient {
+                                        ipatool_core::error::ClientError::UnexpectedResponse(
+                                            format!("{err:#}"),
+                                        )
+                                    } else {
+                                        e
+                                    }
+                                })?;
+                                *guard = new_acc.clone();
+                                new_acc
+                            }
+                        };
+                        api::download::get_download_info_for_platform(
+                            client,
+                            resolved_app_id,
+                            &renewed,
+                            ver.as_deref(),
+                            platform,
+                        )
+                        .await?
+                    }
+                    Err(e) => return Err(e),
+                };
+                Ok(Some(refreshed.url))
+            }
+        })
+        .await
+        .context("download failed (partial file kept on disk for automatic resume)")
+        };
+
+    // Overlap StoreAgent VM boot with downloading the encrypted macOS `.pkg`.
+    let pkg_agent_fut = async {
+        if package_format == PackageFormat::Pkg {
+            patch::open_pkg_decrypter(client, &item)
+                .await
+                .context("failed to initialize macOS .pkg decrypter")
+        } else {
+            Ok(None)
         }
-    })
-    .await
-    .context("download failed (partial file kept on disk for automatic resume)")?;
+    };
+
+    let ((), pkg_agent) = tokio::try_join!(download_fut, pkg_agent_fut)?;
 
     if package_format == PackageFormat::Ipa {
         eprintln!("Patching IPA...");
     } else {
-        eprintln!("Finalizing macOS .pkg package...");
+        eprintln!("Decrypting macOS .pkg package...");
     }
     let email = shared_account.lock().await.email.clone();
-    patch::finalize_downloaded_package(
-        &partial_path,
-        &dest,
-        &item,
-        &email,
-        platform,
-        package_format,
-    )
+    let is_tty = std::io::stderr().is_terminal();
+    let partial_for_finalize = partial_path.clone();
+    let dest_for_finalize = dest.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut last_draw = Instant::now() - Duration::from_secs(1);
+        let mut drew_progress = false;
+        let res = patch::finalize_downloaded_package_with_progress(
+            &partial_for_finalize,
+            &dest_for_finalize,
+            &item,
+            &email,
+            platform,
+            package_format,
+            pkg_agent,
+            None,
+            |done, total| {
+                if !is_tty || total == 0 {
+                    return;
+                }
+                if done == total || last_draw.elapsed() >= Duration::from_millis(120) {
+                    last_draw = Instant::now();
+                    drew_progress = true;
+                    let pct = (done.saturating_mul(100)) / total.max(1);
+                    let done_mib = done as f64 / (1024.0 * 1024.0);
+                    let total_mib = total as f64 / (1024.0 * 1024.0);
+                    eprint!(
+                        "\rDecrypting macOS .pkg... {pct:3}% ({done_mib:.1}/{total_mib:.1} MiB)   "
+                    );
+                    let _ = std::io::stderr().flush();
+                }
+            },
+        );
+        if drew_progress {
+            eprintln!();
+        }
+        res
+    })
+    .await
+    .context("package finalizer panicked")?
     .context("failed to finalize downloaded package")?;
 
     eprintln!("Saved to {}", dest.display());

@@ -2,7 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use tokio_util::sync::CancellationToken;
+
 use crate::api::download::{DownloadItem, Sinf};
+use crate::client::AppleClient;
 use crate::error::IpaError;
 use crate::model::{PackageFormat, Platform};
 
@@ -100,6 +103,265 @@ pub fn prepare_staged_package(
     }
 }
 
+/// Extracts the unique macOS FairPlay `dpInfo` blob from `sinfs`, if present.
+pub fn mac_dp_info(sinfs: &[Sinf]) -> Result<Option<Vec<u8>>, IpaError> {
+    let mut found: Option<&[u8]> = None;
+
+    for sinf in sinfs {
+        if sinf.dp_info.is_empty() {
+            continue;
+        }
+        if let Some(prev) = found {
+            if prev != sinf.dp_info.as_slice() {
+                return Err(IpaError::Other(
+                    "download response contains conflicting dpInfo values".into(),
+                ));
+            }
+        } else {
+            found = Some(sinf.dp_info.as_slice());
+        }
+    }
+
+    Ok(found.map(|b| b.to_vec()))
+}
+
+fn decrypted_stage_path(staged_partial_path: &Path) -> PathBuf {
+    let mut name = staged_partial_path.as_os_str().to_os_string();
+    name.push(".decrypted");
+    PathBuf::from(name)
+}
+
+fn replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    match std::fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(_err) if cfg!(windows) && dst.exists() => {
+            std::fs::remove_file(dst)?;
+            std::fs::rename(src, dst)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Validates and prepares a completed `.partial` download in place without renaming it
+/// to its final destination path:
+/// - [`PackageFormat::Ipa`]: verifies the `Info.plist` platform slice and injects
+///   `iTunesMetadata.plist` and `SC_Info/*.sinf` in place on a blocking thread.
+/// - [`PackageFormat::Pkg`]: decrypts FairPlay-protected macOS App Store `.pkg` files
+///   via the emulated `storeagent` + `CoreFP` runtime using `item.sinfs[*].dpInfo` and
+///   validates the resulting XAR archive structure.
+pub async fn prepare_staged_package_with_client(
+    client: &AppleClient,
+    staged_partial_path: &Path,
+    item: &DownloadItem,
+    email: &str,
+    platform: Platform,
+    format: PackageFormat,
+    cancel: Option<&CancellationToken>,
+) -> Result<(), IpaError> {
+    match format {
+        PackageFormat::Ipa => {
+            let partial = staged_partial_path.to_path_buf();
+            let item = item.clone();
+            let email = email.to_string();
+            tokio::task::spawn_blocking(move || {
+                prepare_staged_package(&partial, &item, &email, platform, PackageFormat::Ipa)
+            })
+            .await
+            .map_err(|e| IpaError::Other(format!("package finalizer panicked: {e}")))?
+        }
+        PackageFormat::Pkg => {
+            prepare_staged_macos_pkg(client, staged_partial_path, item, cancel).await
+        }
+    }
+}
+
+/// Finalizes a completed `.partial` download into `final_dest_path`, decrypting macOS
+/// `.pkg` packages or patching `.ipa` archives before atomically publishing to
+/// `final_dest_path`.
+#[allow(clippy::too_many_arguments)]
+pub async fn finalize_downloaded_package_with_client(
+    client: &AppleClient,
+    staged_partial_path: &Path,
+    final_dest_path: &Path,
+    item: &DownloadItem,
+    email: &str,
+    platform: Platform,
+    format: PackageFormat,
+    cancel: Option<&CancellationToken>,
+) -> Result<(), IpaError> {
+    prepare_staged_package_with_client(
+        client,
+        staged_partial_path,
+        item,
+        email,
+        platform,
+        format,
+        cancel,
+    )
+    .await?;
+    replace_file(staged_partial_path, final_dest_path)?;
+    Ok(())
+}
+
+/// Loads the assets and Unicorn runtime for a macOS `.pkg` decrypter without yet
+/// running the CPU-bound FairPlay initialization, so callers can release any
+/// `AppleClient` lock before calling [`crate::sap::machine::store_agent::PreparedStoreAgent::initialize`].
+pub async fn prepare_pkg_decrypter(
+    client: &AppleClient,
+    item: &DownloadItem,
+) -> Result<Option<crate::sap::machine::store_agent::PreparedStoreAgent>, IpaError> {
+    let Some(dp_info) = mac_dp_info(&item.sinfs)? else {
+        return Ok(None);
+    };
+    let prepared = crate::sap::prepare_store_agent(client, client.hardware_id(), &dp_info).await?;
+    Ok(Some(prepared))
+}
+
+/// Initializes a [`crate::sap::machine::store_agent::StoreAgent`] if `item` carries
+/// macOS FairPlay `dpInfo`, or returns `Ok(None)` when no `dpInfo` is present.
+pub async fn open_pkg_decrypter(
+    client: &AppleClient,
+    item: &DownloadItem,
+) -> Result<Option<crate::sap::machine::store_agent::StoreAgent>, IpaError> {
+    let Some(prepared) = prepare_pkg_decrypter(client, item).await? else {
+        return Ok(None);
+    };
+    let agent = prepared.initialize().await?;
+    Ok(Some(agent))
+}
+
+/// Synchronously decrypts (when `agent` is `Some`) and XAR-validates a staged macOS
+/// `.pkg` download in place. Intended to run on a blocking worker thread so callers
+/// do not hold async locks while streaming decryption.
+pub fn prepare_staged_macos_pkg_with_agent(
+    staged_partial_path: &Path,
+    agent: Option<crate::sap::machine::store_agent::StoreAgent>,
+    cancel: Option<&CancellationToken>,
+) -> Result<(), IpaError> {
+    prepare_staged_macos_pkg_with_progress(staged_partial_path, agent, cancel, |_, _| {})
+}
+
+/// Same as [`prepare_staged_macos_pkg_with_agent`], invoking `on_progress(done, total)`
+/// as chunks are decrypted.
+pub fn prepare_staged_macos_pkg_with_progress(
+    staged_partial_path: &Path,
+    agent: Option<crate::sap::machine::store_agent::StoreAgent>,
+    cancel: Option<&CancellationToken>,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<(), IpaError> {
+    let Some(agent) = agent else {
+        return crate::sap::assets::xar::validate_archive(staged_partial_path).map_err(|err| {
+            IpaError::Other(format!(
+                "download response does not contain dpInfo and package is not a valid XAR .pkg: {err}"
+            ))
+        });
+    };
+
+    let total_bytes = std::fs::metadata(staged_partial_path)?.len();
+    let decrypted = decrypted_stage_path(staged_partial_path);
+    let _ = std::fs::remove_file(&decrypted);
+
+    let decrypt_res = (|| -> Result<(), IpaError> {
+        let mut src = std::io::BufReader::new(std::fs::File::open(staged_partial_path)?);
+        let mut dst = std::io::BufWriter::new(std::fs::File::create(&decrypted)?);
+        agent.decrypt_stream(&mut src, &mut dst, cancel, |done| {
+            on_progress(done, total_bytes);
+        })?;
+        dst.flush()?;
+        Ok(())
+    })();
+
+    if let Err(err) = decrypt_res {
+        let _ = std::fs::remove_file(&decrypted);
+        return Err(err);
+    }
+
+    if let Err(err) = crate::sap::assets::xar::validate_archive(&decrypted) {
+        let _ = std::fs::remove_file(&decrypted);
+        let _ = std::fs::remove_file(staged_partial_path);
+        return Err(IpaError::Other(format!(
+            "decrypted macOS .pkg failed XAR validation: {err}"
+        )));
+    }
+
+    replace_file(&decrypted, staged_partial_path)?;
+    Ok(())
+}
+
+/// Finalizes a completed `.partial` download into `final_dest_path` using a pre-opened
+/// macOS `.pkg` decrypter (or standard in-place IPA patching for `.ipa` packages).
+#[allow(clippy::too_many_arguments)]
+pub fn finalize_downloaded_package_with_agent(
+    staged_partial_path: &Path,
+    final_dest_path: &Path,
+    item: &DownloadItem,
+    email: &str,
+    platform: Platform,
+    format: PackageFormat,
+    agent: Option<crate::sap::machine::store_agent::StoreAgent>,
+    cancel: Option<&CancellationToken>,
+) -> Result<(), IpaError> {
+    finalize_downloaded_package_with_progress(
+        staged_partial_path,
+        final_dest_path,
+        item,
+        email,
+        platform,
+        format,
+        agent,
+        cancel,
+        |_, _| {},
+    )
+}
+
+/// Same as [`finalize_downloaded_package_with_agent`], invoking `on_progress(done, total)`
+/// while decrypting macOS `.pkg` chunks.
+#[allow(clippy::too_many_arguments)]
+pub fn finalize_downloaded_package_with_progress(
+    staged_partial_path: &Path,
+    final_dest_path: &Path,
+    item: &DownloadItem,
+    email: &str,
+    platform: Platform,
+    format: PackageFormat,
+    agent: Option<crate::sap::machine::store_agent::StoreAgent>,
+    cancel: Option<&CancellationToken>,
+    on_progress: impl FnMut(u64, u64),
+) -> Result<(), IpaError> {
+    match format {
+        PackageFormat::Ipa => {
+            prepare_staged_package(staged_partial_path, item, email, platform, format)?;
+        }
+        PackageFormat::Pkg => {
+            prepare_staged_macos_pkg_with_progress(
+                staged_partial_path,
+                agent,
+                cancel,
+                on_progress,
+            )?;
+        }
+    }
+    replace_file(staged_partial_path, final_dest_path)?;
+    Ok(())
+}
+
+async fn prepare_staged_macos_pkg(
+    client: &AppleClient,
+    staged_partial_path: &Path,
+    item: &DownloadItem,
+    cancel: Option<&CancellationToken>,
+) -> Result<(), IpaError> {
+    let agent = open_pkg_decrypter(client, item).await?;
+    let partial = staged_partial_path.to_path_buf();
+    let cancel_owned = cancel.cloned();
+
+    tokio::task::spawn_blocking(move || {
+        prepare_staged_macos_pkg_with_agent(&partial, agent, cancel_owned.as_ref())
+    })
+    .await
+    .map_err(|e| IpaError::Other(format!("macOS .pkg decrypter panicked: {e}")))?
+}
+
 /// Finalizes a completed `.partial` download into `final_dest_path` by running
 /// [`prepare_staged_package`] in place and atomically renaming `staged_partial_path`
 /// onto `final_dest_path`.
@@ -112,7 +374,7 @@ pub fn finalize_downloaded_package(
     format: PackageFormat,
 ) -> Result<(), IpaError> {
     prepare_staged_package(staged_partial_path, item, email, platform, format)?;
-    std::fs::rename(staged_partial_path, final_dest_path)?;
+    replace_file(staged_partial_path, final_dest_path)?;
     Ok(())
 }
 
@@ -1399,5 +1661,62 @@ mod tests {
 
         std::fs::remove_file(&partial).ok();
         std::fs::remove_file(&existing_dest).ok();
+    }
+
+    #[test]
+    fn mac_dp_info_extracts_unique_and_rejects_conflicting() {
+        assert_eq!(mac_dp_info(&[]).unwrap(), None);
+        assert_eq!(
+            mac_dp_info(&[Sinf {
+                id: 0,
+                sinf: b"ios".to_vec(),
+                dp_info: Vec::new(),
+            }])
+            .unwrap(),
+            None
+        );
+
+        let dp = b"dpinfo-bytes".to_vec();
+        assert_eq!(
+            mac_dp_info(&[
+                Sinf {
+                    id: 0,
+                    sinf: Vec::new(),
+                    dp_info: dp.clone(),
+                },
+                Sinf {
+                    id: 1,
+                    sinf: Vec::new(),
+                    dp_info: dp.clone(),
+                },
+            ])
+            .unwrap(),
+            Some(dp)
+        );
+
+        assert!(
+            mac_dp_info(&[
+                Sinf {
+                    id: 0,
+                    sinf: Vec::new(),
+                    dp_info: b"a".to_vec(),
+                },
+                Sinf {
+                    id: 1,
+                    sinf: Vec::new(),
+                    dp_info: b"b".to_vec(),
+                },
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn prepare_staged_macos_pkg_without_dp_info_rejects_encrypted_bytes() {
+        let partial = temp_path("encrypted-no-dpinfo.pkg.partial");
+        std::fs::write(&partial, [0x5B, 0x08, 0x58, 0xAC, 0x61, 0xDD].repeat(8)).unwrap();
+        let err = prepare_staged_macos_pkg_with_agent(&partial, None, None).unwrap_err();
+        assert!(err.to_string().contains("dpInfo"), "{err}");
+        std::fs::remove_file(&partial).ok();
     }
 }

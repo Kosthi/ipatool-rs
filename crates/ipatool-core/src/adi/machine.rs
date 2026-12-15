@@ -36,7 +36,9 @@ const PAGE_SIZE: u64 = 0x1000;
 const MAX_OUTPUT: u32 = 16 << 20;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
-const CALL_INSTRUCTION_LIMIT: usize = 200_000_000;
+/// `0` lets Unicorn chain translated blocks at full JIT speed while
+/// `CALL_TIMEOUT` still guards against runaway guest execution.
+const CALL_INSTRUCTION_LIMIT: usize = 0;
 
 const ERR_NOT_PROVISIONED: i32 = -45061;
 const ERR_ERASE_NOT_PROVISIONED: i32 = -45062;

@@ -1662,17 +1662,69 @@ async fn run_download_task(
     })
     .ok();
 
+    let pkg_agent = if package_format == PackageFormat::Pkg {
+        let prepared_res = {
+            let c = client.lock().await;
+            ipatool_core::ipa::patch::prepare_pkg_decrypter(&c, &item).await
+        };
+        let prepared = match prepared_res {
+            Ok(p) => p,
+            Err(e) => {
+                tx.send(Action::DownloadError {
+                    id,
+                    error: e.to_string(),
+                })
+                .ok();
+                return;
+            }
+        };
+        match prepared {
+            Some(p) => match p.initialize().await {
+                Ok(agent) => Some(agent),
+                Err(e) => {
+                    tx.send(Action::DownloadError {
+                        id,
+                        error: e.to_string(),
+                    })
+                    .ok();
+                    return;
+                }
+            },
+            None => None,
+        }
+    } else {
+        None
+    };
+
     let part_for_patch = partial_path.clone();
     let dest_for_patch = dest.clone();
     let email_for_patch = shared_account.lock().await.email.clone();
+    let cancel_for_patch = cancel_token.clone();
+    let tx_for_patch = tx.clone();
     let patch_res = tokio::task::spawn_blocking(move || {
-        ipatool_core::ipa::patch::finalize_downloaded_package(
+        let mut last_sent = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        ipatool_core::ipa::patch::finalize_downloaded_package_with_progress(
             &part_for_patch,
             &dest_for_patch,
             &item,
             &email_for_patch,
             platform,
             package_format,
+            pkg_agent,
+            Some(&cancel_for_patch),
+            |done, total| {
+                if done == total || last_sent.elapsed() >= std::time::Duration::from_millis(120) {
+                    last_sent = std::time::Instant::now();
+                    tx_for_patch
+                        .send(Action::DownloadProgress {
+                            id,
+                            stage: DownloadStage::Patching,
+                            progress: done,
+                            total,
+                        })
+                        .ok();
+                }
+            },
         )
     })
     .await;
@@ -1680,11 +1732,15 @@ async fn run_download_task(
     match patch_res {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
-            tx.send(Action::DownloadError {
-                id,
-                error: e.to_string(),
-            })
-            .ok();
+            if cancel_token.is_cancelled() {
+                tx.send(Action::DownloadCancelled(id)).ok();
+            } else {
+                tx.send(Action::DownloadError {
+                    id,
+                    error: e.to_string(),
+                })
+                .ok();
+            }
             return;
         }
         Err(e) => {

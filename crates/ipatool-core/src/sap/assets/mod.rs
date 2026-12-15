@@ -40,12 +40,20 @@ const MAX_TRANSFER: u64 = 256 << 20;
 
 const FRAMEWORKS: &str = "./System/Library/PrivateFrameworks/";
 
+#[derive(Clone, Copy)]
 struct FileSpec {
     name: &'static str,
     path: &'static str,
     size: usize,
     digest: &'static str,
 }
+
+const STORE_AGENT_SPEC: FileSpec = FileSpec {
+    name: "storeagent",
+    path: "CommerceKit.framework/Versions/A/Resources/storeagent",
+    size: 2_580_176,
+    digest: "70ce036f9dbcbc04db9511ebd08de0dd3cbc35ccc9d44b089c90170cb5453c59",
+};
 
 const REQUIRED: &[FileSpec] = &[
     FileSpec {
@@ -74,10 +82,29 @@ const REQUIRED: &[FileSpec] = &[
     },
 ];
 
+const ALL_SPECS: &[FileSpec] = &[
+    REQUIRED[0],
+    REQUIRED[1],
+    STORE_AGENT_SPEC,
+    REQUIRED[2],
+    REQUIRED[3],
+];
+
+const STORE_AGENT_SPECS: &[FileSpec] = &[STORE_AGENT_SPEC, REQUIRED[2], REQUIRED[3]];
+
 #[derive(Debug, Clone)]
 pub struct Bundle {
     pub commerce_kit: Vec<u8>,
     pub commerce_core: Vec<u8>,
+    pub core_fp: Vec<u8>,
+    pub core_fp_icxs: Vec<u8>,
+}
+
+/// Subset of the OS X 10.9 Apple assets required to decrypt FairPlay-protected
+/// macOS App Store `.pkg` downloads (`storeagent` + `CoreFP` + `CoreFP.icxs`).
+#[derive(Debug, Clone)]
+pub struct StoreAgentBundle {
+    pub store_agent: Vec<u8>,
     pub core_fp: Vec<u8>,
     pub core_fp_icxs: Vec<u8>,
 }
@@ -93,17 +120,69 @@ pub async fn load(client: &AppleClient, cache_dir: &Path) -> Result<Bundle, Clie
         Err(e) => tracing::debug!("Apple SAP asset cache unusable: {e}"),
     }
 
-    let bundle = download(client).await?;
+    let found = download_specs(client, ALL_SPECS).await?;
+    write_files(cache_dir, &found)?;
+    let bundle = assemble(found)?;
+    validate(&bundle)?;
 
-    if let Err(e) = write_cache(cache_dir, &bundle) {
-        // A cache miss costs a re-download, not correctness.
-        tracing::warn!("failed to cache Apple SAP assets: {e}");
+    Ok(bundle)
+}
+
+/// Returns the assets required by [`crate::sap::machine::store_agent::StoreAgent`],
+/// reading from `cache_dir` when present. If `CoreFP` and `CoreFP.icxs` are already
+/// cached and only `storeagent` is missing, only the first ~5 MB of the OS X 10.9
+/// update stream is fetched.
+pub async fn load_store_agent(
+    client: &AppleClient,
+    cache_dir: &Path,
+) -> Result<StoreAgentBundle, ClientError> {
+    match read_store_agent_cache(cache_dir) {
+        Ok(bundle) => {
+            tracing::debug!("using cached Apple StoreAgent assets");
+            return Ok(bundle);
+        }
+        Err(e) => tracing::debug!("Apple StoreAgent asset cache unusable: {e}"),
     }
+
+    // Fast path: CoreFP + CoreFP.icxs are already cached (e.g. after sign-in),
+    // so only `storeagent` (~4.8 MB into the stream) needs to be fetched.
+    if let (Ok(core_fp), Ok(core_fp_icxs)) = (
+        read_verified_file(cache_dir, &REQUIRED[2]),
+        read_verified_file(cache_dir, &REQUIRED[3]),
+    ) {
+        let mut only_agent = download_specs(client, &[STORE_AGENT_SPEC]).await?;
+        write_files(cache_dir, &only_agent)?;
+        let store_agent = only_agent
+            .remove(STORE_AGENT_SPEC.name)
+            .ok_or_else(|| ClientError::Sap("Apple update payload has no storeagent".into()))?;
+        let bundle = StoreAgentBundle {
+            store_agent,
+            core_fp,
+            core_fp_icxs,
+        };
+        validate_store_agent(&bundle)?;
+        return Ok(bundle);
+    }
+
+    let found = download_specs(client, ALL_SPECS).await?;
+    write_files(cache_dir, &found)?;
+    let bundle = assemble_store_agent(found)?;
+    validate_store_agent(&bundle)?;
 
     Ok(bundle)
 }
 
 pub async fn download(client: &AppleClient) -> Result<Bundle, ClientError> {
+    let found = download_specs(client, REQUIRED).await?;
+    let bundle = assemble(found)?;
+    validate(&bundle)?;
+    Ok(bundle)
+}
+
+async fn download_specs(
+    client: &AppleClient,
+    specs: &'static [FileSpec],
+) -> Result<HashMap<&'static str, Vec<u8>>, ClientError> {
     let header = xar::parse_header(&range(client, 0, xar::HEADER_LEN as u64 - 1).await?)?;
 
     let toc = xar::inflate_toc(
@@ -129,7 +208,7 @@ pub async fn download(client: &AppleClient) -> Result<Bundle, ClientError> {
         )));
     }
 
-    let wanted: HashMap<String, &FileSpec> = REQUIRED
+    let wanted: HashMap<String, &'static FileSpec> = specs
         .iter()
         .map(|spec| (format!("{FRAMEWORKS}{}", spec.path), spec))
         .collect();
@@ -141,11 +220,11 @@ pub async fn download(client: &AppleClient) -> Result<Bundle, ClientError> {
     feed(&mut decoder, b"BZh9", &mut pending)?;
 
     let mut stream = response.bytes_stream();
-    let mut found: HashMap<&str, Vec<u8>> = HashMap::new();
+    let mut found: HashMap<&'static str, Vec<u8>> = HashMap::new();
     let mut skipped = false;
     let mut transferred = 0u64;
 
-    while found.len() < REQUIRED.len() {
+    while found.len() < specs.len() {
         let Some(chunk) = stream.next().await else {
             break;
         };
@@ -177,15 +256,19 @@ pub async fn download(client: &AppleClient) -> Result<Bundle, ClientError> {
         }
     }
 
-    let bundle = assemble(found)?;
-    validate(&bundle)?;
+    for spec in specs {
+        let data = found.get(spec.name).ok_or_else(|| {
+            ClientError::Sap(format!("Apple update payload has no {}", spec.name))
+        })?;
+        validate_spec(spec, data)?;
+    }
 
     tracing::info!(
         "extracted Apple SAP assets ({} MB transferred)",
         transferred / (1 << 20)
     );
 
-    Ok(bundle)
+    Ok(found)
 }
 
 /// Drains complete CPIO entries from `pending`. Returns true at the trailer.
@@ -283,6 +366,22 @@ fn assemble(mut found: HashMap<&'static str, Vec<u8>>) -> Result<Bundle, ClientE
     })
 }
 
+fn assemble_store_agent(
+    mut found: HashMap<&'static str, Vec<u8>>,
+) -> Result<StoreAgentBundle, ClientError> {
+    let mut take = |name: &str| {
+        found
+            .remove(name)
+            .ok_or_else(|| ClientError::Sap(format!("Apple update payload has no {name}")))
+    };
+
+    Ok(StoreAgentBundle {
+        store_agent: take("storeagent")?,
+        core_fp: take("CoreFP")?,
+        core_fp_icxs: take("CoreFP.icxs")?,
+    })
+}
+
 fn files(bundle: &Bundle) -> Vec<(&'static str, &[u8])> {
     vec![
         ("CommerceKit", bundle.commerce_kit.as_slice()),
@@ -290,6 +389,26 @@ fn files(bundle: &Bundle) -> Vec<(&'static str, &[u8])> {
         ("CoreFP", bundle.core_fp.as_slice()),
         ("CoreFP.icxs", bundle.core_fp_icxs.as_slice()),
     ]
+}
+
+fn validate_spec(spec: &FileSpec, data: &[u8]) -> Result<(), ClientError> {
+    if data.len() != spec.size {
+        return Err(ClientError::Sap(format!(
+            "Apple SAP asset {} has size {}, expected {}",
+            spec.name,
+            data.len(),
+            spec.size
+        )));
+    }
+
+    if hex_digest(data) != spec.digest {
+        return Err(ClientError::Sap(format!(
+            "Apple SAP asset {} failed integrity verification",
+            spec.name
+        )));
+    }
+
+    Ok(())
 }
 
 /// These bytes are executed, so they are checked against known digests on every
@@ -302,28 +421,28 @@ pub fn validate(bundle: &Bundle) -> Result<(), ClientError> {
             .get(spec.name)
             .ok_or_else(|| ClientError::Sap(format!("Apple SAP asset {} is missing", spec.name)))?;
 
-        if data.len() != spec.size {
-            return Err(ClientError::Sap(format!(
-                "Apple SAP asset {} has size {}, expected {}",
-                spec.name,
-                data.len(),
-                spec.size
-            )));
-        }
-
-        if hex_digest(data) != spec.digest {
-            return Err(ClientError::Sap(format!(
-                "Apple SAP asset {} failed integrity verification",
-                spec.name
-            )));
-        }
+        validate_spec(spec, data)?;
     }
 
     Ok(())
 }
 
+pub fn validate_store_agent(bundle: &StoreAgentBundle) -> Result<(), ClientError> {
+    validate_spec(&STORE_AGENT_SPEC, &bundle.store_agent)?;
+    validate_spec(&REQUIRED[2], &bundle.core_fp)?;
+    validate_spec(&REQUIRED[3], &bundle.core_fp_icxs)?;
+    Ok(())
+}
+
 fn cache_path(directory: &Path, name: &str) -> PathBuf {
     directory.join(name)
+}
+
+fn read_verified_file(directory: &Path, spec: &FileSpec) -> Result<Vec<u8>, ClientError> {
+    let data = std::fs::read(cache_path(directory, spec.name))
+        .map_err(|e| ClientError::Sap(format!("read cached Apple SAP asset {}: {e}", spec.name)))?;
+    validate_spec(spec, &data)?;
+    Ok(data)
 }
 
 fn read_cache(directory: &Path) -> Result<Bundle, ClientError> {
@@ -343,6 +462,23 @@ fn read_cache(directory: &Path) -> Result<Bundle, ClientError> {
     Ok(bundle)
 }
 
+fn read_store_agent_cache(directory: &Path) -> Result<StoreAgentBundle, ClientError> {
+    let mut found = HashMap::new();
+
+    for spec in STORE_AGENT_SPECS {
+        let data = std::fs::read(cache_path(directory, spec.name)).map_err(|e| {
+            ClientError::Sap(format!("read cached Apple SAP asset {}: {e}", spec.name))
+        })?;
+
+        found.insert(spec.name, data);
+    }
+
+    let bundle = assemble_store_agent(found)?;
+    validate_store_agent(&bundle)?;
+
+    Ok(bundle)
+}
+
 fn unique_temp_path(path: &Path) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -351,29 +487,31 @@ fn unique_temp_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn write_cache(directory: &Path, bundle: &Bundle) -> Result<(), ClientError> {
-    std::fs::create_dir_all(directory)
-        .map_err(|e| ClientError::Sap(format!("create SAP asset cache: {e}")))?;
+fn write_files(
+    directory: &Path,
+    entries: &HashMap<&'static str, Vec<u8>>,
+) -> Result<(), ClientError> {
+    if let Err(e) = std::fs::create_dir_all(directory) {
+        tracing::warn!("failed to create SAP asset cache: {e}");
+        return Ok(());
+    }
 
-    for (name, data) in files(bundle) {
+    for (&name, data) in entries {
         let path = cache_path(directory, name);
         let temporary = unique_temp_path(&path);
 
         if let Err(e) = std::fs::write(&temporary, data) {
             let _ = std::fs::remove_file(&temporary);
-            return Err(ClientError::Sap(format!(
-                "write cached SAP asset {name}: {e}"
-            )));
+            tracing::warn!("failed to write cached SAP asset {name}: {e}");
+            continue;
         }
 
         if let Err(e) = std::fs::rename(&temporary, &path) {
             let _ = std::fs::remove_file(&temporary);
-            if std::fs::read(&path).is_ok_and(|existing| existing == data) {
+            if std::fs::read(&path).is_ok_and(|existing| existing == *data) {
                 continue;
             }
-            return Err(ClientError::Sap(format!(
-                "install cached SAP asset {name}: {e}"
-            )));
+            tracing::warn!("failed to install cached SAP asset {name}: {e}");
         }
     }
 
@@ -415,6 +553,28 @@ mod tests {
         let found = HashMap::from([("CommerceKit", vec![0u8; 4])]);
 
         assert!(assemble(found).unwrap_err().to_string().contains("has no"));
+    }
+
+    #[test]
+    fn validate_store_agent_rejects_bad_size_and_digest() {
+        let bad_size = StoreAgentBundle {
+            store_agent: vec![0; 16],
+            core_fp: vec![0; 16],
+            core_fp_icxs: vec![0; 16],
+        };
+        assert!(validate_store_agent(&bad_size).is_err());
+
+        let bad_digest = StoreAgentBundle {
+            store_agent: vec![0; STORE_AGENT_SPEC.size],
+            core_fp: vec![0; REQUIRED[2].size],
+            core_fp_icxs: vec![0; REQUIRED[3].size],
+        };
+        assert!(
+            validate_store_agent(&bad_digest)
+                .unwrap_err()
+                .to_string()
+                .contains("failed integrity verification")
+        );
     }
 
     /// Hits Apple's software-update CDN and transfers ~33 MB, so it is opt-in:

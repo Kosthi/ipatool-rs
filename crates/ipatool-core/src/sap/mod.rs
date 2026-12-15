@@ -197,6 +197,33 @@ pub async fn new_default_signer(
     new_signer(client, Arc::new(machine), config, hardware_id).await
 }
 
+/// Loads the `storeagent` assets and Unicorn library without yet running the
+/// CPU-bound FairPlay initialization, so callers holding an `AppleClient` lock
+/// can release it before calling [`machine::store_agent::PreparedStoreAgent::initialize`].
+pub async fn prepare_store_agent(
+    client: &AppleClient,
+    hardware_id: &[u8],
+    dp_info: &[u8],
+) -> Result<machine::store_agent::PreparedStoreAgent, ClientError> {
+    let cache_dir = client.cache_dir().to_path_buf();
+    let bundle = assets::load_store_agent(client, &cache_dir.join("apple-assets")).await?;
+    machine::store_agent::StoreAgent::prepare(client, &cache_dir, bundle, hardware_id, dp_info)
+        .await
+}
+
+/// Opens an emulated `storeagent` + `CoreFP` session to decrypt a FairPlay-protected
+/// macOS App Store `.pkg` download bound to `hardware_id` and `dp_info`.
+pub async fn open_store_agent(
+    client: &AppleClient,
+    hardware_id: &[u8],
+    dp_info: &[u8],
+) -> Result<machine::store_agent::StoreAgent, ClientError> {
+    prepare_store_agent(client, hardware_id, dp_info)
+        .await?
+        .initialize()
+        .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -19,7 +19,7 @@ use ipatool_core::error::{ClientError, StoreError};
 use ipatool_core::fs_util;
 use ipatool_core::guid::{MachineIdentity, generate_machine_identity_in};
 use ipatool_core::ipa::info::inspect_ipa;
-use ipatool_core::ipa::patch::prepare_staged_package;
+use ipatool_core::ipa::patch::prepare_staged_package_with_client;
 use ipatool_core::model::storefront::{STOREFRONTS, country_code_from_store_front};
 use ipatool_core::model::{Account, PackageFormat, Platform};
 use ipatool_core::ota::{OtaCa, OtaServer, OtaServerConfig};
@@ -806,15 +806,24 @@ impl IpatoolCore {
             let email_for_patch = account.email.clone();
             let meta_ver_owned = meta_ver.to_string();
 
-            let finalized = tokio::task::spawn_blocking(move || -> Result<_, FfiError> {
-                prepare_staged_package(
-                    &part_for_patch,
-                    &item,
-                    &email_for_patch,
-                    core_platform,
-                    core_pkg_format,
-                )?;
+            if let Err(err) = prepare_staged_package_with_client(
+                &client,
+                &part_for_patch,
+                &item,
+                &email_for_patch,
+                core_platform,
+                core_pkg_format,
+                Some(&token),
+            )
+            .await
+            {
+                if token.is_cancelled() {
+                    return Err(FfiError::Cancelled);
+                }
+                return Err(err.into());
+            }
 
+            let finalized = tokio::task::spawn_blocking(move || -> Result<_, FfiError> {
                 match core_pkg_format {
                     PackageFormat::Ipa => {
                         let inspected = inspect_ipa(&part_for_patch)?;
