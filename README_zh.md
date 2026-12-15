@@ -2,11 +2,11 @@
   <img src="media/logo.svg" alt="ipatool-rs logo" width="136">
 </p>
 
-<h1 align="center">ipatool-rs — iOS App Store IPA 下载器（TUI & CLI）</h1>
+<h1 align="center">ipatool-rs — Apple App Store 应用下载器（TUI · CLI · iOS 客户端）</h1>
 
 <p align="center">
-  在终端中直接搜索、获取授权并下载 <strong>iOS App Store IPA 安装包</strong>（支持查询与下载<strong>历史旧版本</strong>）。<br>
-  基于 Rust 构建的高性能、低内存 <a href="https://github.com/majd/ipatool">ipatool</a> 替代方案，内置交互式 TUI、流式下载与轻量级 <code>auth/v1/native</code> + <code>X-Apple-AMD</code> 签名引擎。
+  搜索、获取授权并下载 <strong>iOS、iPadOS、tvOS、visionOS（<code>.ipa</code>）与 macOS（<code>.pkg</code>）</strong>应用，支持<strong>历史旧版本</strong>与<strong>已购 / 下架应用</strong>找回。<br>
+  基于 Rust 构建的轻量级 <a href="https://github.com/majd/ipatool">ipatool</a> 替代方案，提供交互式 TUI、命令行工具、局域网扫码安装，以及<strong>免越狱免 JIT 的原生 iOS 客户端</strong>。
 </p>
 
 <p align="center">
@@ -95,7 +95,7 @@ ipatool download -b com.tencent.xin --version-id 865432100
 | **免 JIT 原生 iOS 客户端** | ❌ 仅桌面端 CLI | ✅ 独立 SwiftUI `ipatool-ios.ipa`（Unicorn-TCI 免越狱免 JIT，支持回环 OTA 与 TrollStore） |
 | **凭证安全存储** | 原生系统钥匙串 | ✅ 原生系统钥匙串（macOS / Linux / Windows / iOS） |
 | **可复用核心库** | Go 仓库内部包 | ✅ 独立的异步 `ipatool-core` Crate（`tokio` + `rustls`） |
-| **功能定位** | 多平台包（含 macOS `.pkg`）+ MCP | 极致轻量、高性能的 TUI & CLI，支持 iPhone、iPad、tvOS、visionOS `.ipa` 与 macOS `.pkg` |
+| **功能定位** | 多平台包（含 macOS `.pkg`）+ MCP | 轻量级 TUI、CLI 与免 JIT iOS 客户端，支持 iPhone、iPad、tvOS、visionOS `.ipa` 与 macOS `.pkg` |
 
 ## 功能特性
 
