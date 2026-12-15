@@ -658,8 +658,10 @@ async fn process_action(app: &mut App_, action: Action) {
                                         tx.send(Action::PurchaseSuccess(name)).ok();
                                     }
                                     Err(e) => {
-                                        tx.send(Action::PurchaseError(purchase_error_text(&e)))
-                                            .ok();
+                                        tx.send(Action::PurchaseError(purchase_error_text(
+                                            &e, platform,
+                                        )))
+                                        .ok();
                                     }
                                 }
                             }
@@ -670,7 +672,8 @@ async fn process_action(app: &mut App_, action: Action) {
                         }
                     }
                     Err(e) => {
-                        tx.send(Action::PurchaseError(purchase_error_text(&e))).ok();
+                        tx.send(Action::PurchaseError(purchase_error_text(&e, platform)))
+                            .ok();
                     }
                 }
             });
@@ -1521,13 +1524,21 @@ async fn acquire_download_item(
 }
 
 /// The TUI has no opt-in switch, so a terms block points at the CLI flag
-/// instead of looking like an unexplained failure. Callers prefix this with
-/// "Purchase failed: ", so only the reason is returned.
-fn purchase_error_text(error: &ipatool_core::error::ClientError) -> String {
+/// instead of looking like an unexplained failure. Returns only the reason
+/// without a "purchase failed:" prefix so each caller can supply its own context.
+fn purchase_error_text(error: &ipatool_core::error::ClientError, platform: Platform) -> String {
     if error.is_terms_acceptance_required() {
-        "App Store terms acceptance required; run `ipatool purchase -b <bundle-id> \
-         --accept-terms` from the CLI, or accept the terms in the App Store"
-            .to_string()
+        let command = if platform == Platform::IPhone {
+            "ipatool purchase -b <bundle-id> --accept-terms".to_string()
+        } else {
+            format!(
+                "ipatool purchase -b <bundle-id> -p {} --accept-terms",
+                platform.as_str()
+            )
+        };
+        format!(
+            "App Store terms acceptance required; run `{command}` from the CLI, or accept the terms in the App Store"
+        )
     } else {
         error.to_string()
     }
@@ -1565,11 +1576,46 @@ async fn purchase_for_download(
                 .await
             {
                 Ok(()) => Ok(()),
-                Err(e) if e.is_license_already_exists() => Ok(()),
-                Err(e) => Err(format!("after re-auth: {}", purchase_error_text(&e))),
+                Err(e) => Err(format!(
+                    "purchase failed after re-auth: {}",
+                    purchase_error_text(&e, platform)
+                )),
             }
         }
-        Err(e) if e.is_license_already_exists() => Ok(()),
-        Err(e) => Err(purchase_error_text(&e)),
+        Err(e) => Err(format!(
+            "purchase failed: {}",
+            purchase_error_text(&e, platform)
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ipatool_core::error::{ClientError, StoreError};
+    use ipatool_core::model::Platform;
+
+    use super::purchase_error_text;
+
+    #[test]
+    fn purchase_error_text_formats_terms_hint_per_platform() {
+        let err = ClientError::Store(StoreError::TermsAcceptanceRequired);
+
+        assert_eq!(
+            purchase_error_text(&err, Platform::IPhone),
+            "App Store terms acceptance required; run `ipatool purchase -b <bundle-id> --accept-terms` from the CLI, or accept the terms in the App Store"
+        );
+        assert_eq!(
+            purchase_error_text(&err, Platform::MacOS),
+            "App Store terms acceptance required; run `ipatool purchase -b <bundle-id> -p macos --accept-terms` from the CLI, or accept the terms in the App Store"
+        );
+    }
+
+    #[test]
+    fn purchase_error_text_returns_bare_reason_for_other_errors() {
+        let err = ClientError::Store(StoreError::RateLimited);
+        assert_eq!(
+            purchase_error_text(&err, Platform::IPhone),
+            "rate limited (HTTP 429)"
+        );
     }
 }
