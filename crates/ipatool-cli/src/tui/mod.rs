@@ -658,7 +658,8 @@ async fn process_action(app: &mut App_, action: Action) {
                                         tx.send(Action::PurchaseSuccess(name)).ok();
                                     }
                                     Err(e) => {
-                                        tx.send(Action::PurchaseError(e.to_string())).ok();
+                                        tx.send(Action::PurchaseError(purchase_error_text(&e)))
+                                            .ok();
                                     }
                                 }
                             }
@@ -669,7 +670,7 @@ async fn process_action(app: &mut App_, action: Action) {
                         }
                     }
                     Err(e) => {
-                        tx.send(Action::PurchaseError(e.to_string())).ok();
+                        tx.send(Action::PurchaseError(purchase_error_text(&e))).ok();
                     }
                 }
             });
@@ -1519,6 +1520,17 @@ async fn acquire_download_item(
     ))
 }
 
+/// The TUI has no opt-in switch, so a terms block points at the CLI flag
+/// instead of looking like an unexplained failure.
+fn purchase_error_text(error: &ipatool_core::error::ClientError) -> String {
+    if error.is_terms_acceptance_required() {
+        "App Store terms acceptance required; run `ipatool purchase --accept-terms` from the CLI"
+            .to_string()
+    } else {
+        format!("purchase failed: {error}")
+    }
+}
+
 async fn purchase_for_download(
     client: &Arc<Mutex<AppleClient>>,
     app_id: i64,
@@ -1552,10 +1564,10 @@ async fn purchase_for_download(
             {
                 Ok(()) => Ok(()),
                 Err(e) if e.is_license_already_exists() => Ok(()),
-                Err(e) => Err(format!("purchase failed after re-auth: {e}")),
+                Err(e) => Err(format!("after re-auth: {}", purchase_error_text(&e))),
             }
         }
         Err(e) if e.is_license_already_exists() => Ok(()),
-        Err(e) => Err(format!("purchase failed: {e}")),
+        Err(e) => Err(purchase_error_text(&e)),
     }
 }

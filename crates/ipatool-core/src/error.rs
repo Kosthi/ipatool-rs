@@ -10,6 +10,8 @@ pub enum StoreError {
     PasswordTokenRejected(String),
     #[error("sign-in required")]
     SignInRequired,
+    #[error("Apple requires accepting the updated App Store terms")]
+    TermsAcceptanceRequired,
     #[error("license not found")]
     LicenseNotFound,
     #[error("temporarily unavailable")]
@@ -150,6 +152,10 @@ impl ClientError {
 
     pub fn is_license_already_exists(&self) -> bool {
         matches!(self, Self::Store(StoreError::LicenseAlreadyExists))
+    }
+
+    pub fn is_terms_acceptance_required(&self) -> bool {
+        matches!(self, Self::Store(StoreError::TermsAcceptanceRequired))
     }
 }
 

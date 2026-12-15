@@ -264,6 +264,8 @@ IPA 默认保存在当前目录下，命名格式为 `{bundle_id}_{version_id}_{
 
 下载数据会先写入 `.partial` 文件。若下载中断，再次运行相同的命令即可从已保存的进度继续，无需从头开始。
 
+Apple 有时会要求账号先同意更新后的 App Store 条款才能购买。由于同意条款属于法律行为，ipatool 默认不会代为同意：仅在加上 `--accept-terms` 时，才会代你接受当前版本的条款；不加该参数时命令会停止并说明原因。
+
 ```bash
 # 下载最新版 IPA（未入库则自动获取免费授权）
 ipatool download -b com.tencent.xin --purchase

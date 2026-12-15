@@ -54,6 +54,10 @@ enum Commands {
         bundle_identifier: String,
         #[arg(short = 'p', long, default_value = "iphone")]
         platform: Platform,
+        /// Accept the current App Store terms if the account requires it
+        /// (opts in to Apple's terms on your behalf)
+        #[arg(long)]
+        accept_terms: bool,
     },
     Download {
         #[arg(short = 'b', long)]
@@ -66,6 +70,10 @@ enum Commands {
         output: Option<PathBuf>,
         #[arg(long)]
         purchase: bool,
+        /// Accept the current App Store terms if the account requires it
+        /// (opts in to Apple's terms on your behalf)
+        #[arg(long)]
+        accept_terms: bool,
         #[arg(short = 'p', long, default_value = "iphone")]
         platform: Platform,
     },
@@ -196,6 +204,7 @@ async fn main() -> Result<()> {
         Commands::Purchase {
             bundle_identifier,
             platform,
+            accept_terms,
         } => {
             let account = load_account()?;
             client.set_account(account.clone());
@@ -204,6 +213,7 @@ async fn main() -> Result<()> {
                 &bundle_identifier,
                 platform,
                 &account,
+                accept_terms,
                 cli.format,
             )
             .await?
@@ -214,6 +224,7 @@ async fn main() -> Result<()> {
             version_id,
             output,
             purchase,
+            accept_terms,
             platform,
         } => {
             let account = load_account()?;
@@ -225,6 +236,7 @@ async fn main() -> Result<()> {
                 version_id.as_deref(),
                 output,
                 purchase,
+                accept_terms,
                 platform,
                 &account,
             )

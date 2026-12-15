@@ -34,6 +34,10 @@ pub struct BagConfig {
     pub amd_finish_url: Url,
     pub redownload_url: Option<Url>,
     pub update_url: Option<Url>,
+    /// Apple's terms endpoints; absent from most bags, in which case the caller
+    /// falls back to the endpoints Store clients use today.
+    pub terms_info_url: Option<Url>,
+    pub terms_check_url: Option<Url>,
     pub sap: SapConfig,
 }
 
@@ -84,6 +88,8 @@ fn parse_bag(inner: &HashMap<String, plist::Value>) -> Result<BagConfig, ClientE
 
     let redownload_url = optional_dispatch_url(inner, "redownloadProduct", REDOWNLOAD_PATH)?;
     let update_url = optional_dispatch_url(inner, "updateProduct", UPDATE_PRODUCT_PATH)?;
+    let terms_info_url = optional_terms_url(inner, "getTermsByCountryAndTypeSrv", true)?;
+    let terms_check_url = optional_terms_url(inner, "terms-check", false)?;
 
     // Apple publishes the version as a string.
     let version_str = inner
@@ -109,6 +115,8 @@ fn parse_bag(inner: &HashMap<String, plist::Value>) -> Result<BagConfig, ClientE
         amd_finish_url,
         redownload_url,
         update_url,
+        terms_info_url,
+        terms_check_url,
         sap,
     })
 }
@@ -145,6 +153,57 @@ fn optional_dispatch_url(
             "bag: invalid {key} endpoint {url}"
         )));
     }
+    Ok(Some(url))
+}
+
+/// Reads a terms endpoint from the bag. Values outside the hosts and paths
+/// Apple uses are ignored rather than trusted, so a malformed bag degrades to
+/// the built-in endpoints instead of directing credentials somewhere else.
+fn optional_terms_url(
+    inner: &HashMap<String, plist::Value>,
+    key: &str,
+    info: bool,
+) -> Result<Option<Url>, ClientError> {
+    let Some(raw) = inner
+        .get(key)
+        .and_then(plist::Value::as_string)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+
+    let Ok(url) = Url::parse(raw) else {
+        tracing::warn!(key, "bag: invalid terms URL, ignoring");
+        return Ok(None);
+    };
+
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    let pod_host = host
+        .strip_suffix(AUTH_POD_SUFFIX)
+        .is_some_and(|pod| pod.starts_with('p') && pod[1..].bytes().all(|b| b.is_ascii_digit()));
+    let host_ok = if info {
+        host == "amp-account.itunes.apple.com"
+    } else {
+        host == AUTH_HOST || pod_host
+    };
+    let path_ok = if info {
+        url.path() == "/account/terms/info"
+    } else {
+        url.path() == "/account/terms" || url.path() == "/WebObjects/MZFinance.woa/wa/termsCheckSrv"
+    };
+    if url.scheme() != "https"
+        || !host_ok
+        || !path_ok
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || url.port().is_some_and(|p| p != 443)
+    {
+        tracing::warn!(key, %url, "bag: unsupported terms endpoint, ignoring");
+        return Ok(None);
+    }
+
     Ok(Some(url))
 }
 
@@ -234,6 +293,46 @@ mod tests {
             "https://fpinit.itunes.apple.com/v1/signSapSetup/legacy"
         );
         assert_eq!(config.sap.version, 200);
+    }
+
+    #[test]
+    fn parses_terms_endpoints_when_the_bag_advertises_them() {
+        let mut bag = current_bag();
+        bag.insert(
+            "getTermsByCountryAndTypeSrv".into(),
+            plist::Value::String("https://amp-account.itunes.apple.com/account/terms/info".into()),
+        );
+        bag.insert(
+            "terms-check".into(),
+            plist::Value::String("https://buy.itunes.apple.com/account/terms".into()),
+        );
+
+        let config = parse_bag(&bag).unwrap();
+        assert_eq!(
+            config.terms_info_url.as_ref().map(Url::as_str),
+            Some("https://amp-account.itunes.apple.com/account/terms/info")
+        );
+        assert_eq!(
+            config.terms_check_url.as_ref().map(Url::as_str),
+            Some("https://buy.itunes.apple.com/account/terms")
+        );
+    }
+
+    #[test]
+    fn terms_endpoints_outside_apples_hosts_are_ignored() {
+        let mut bag = current_bag();
+        bag.insert(
+            "getTermsByCountryAndTypeSrv".into(),
+            plist::Value::String("https://evil.test/account/terms/info".into()),
+        );
+        bag.insert(
+            "terms-check".into(),
+            plist::Value::String("https://evil.test/account/terms".into()),
+        );
+
+        let config = parse_bag(&bag).unwrap();
+        assert!(config.terms_info_url.is_none());
+        assert!(config.terms_check_url.is_none());
     }
 
     #[test]

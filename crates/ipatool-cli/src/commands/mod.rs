@@ -24,6 +24,32 @@ pub async fn reauth_or_fail(client: &AppleClient, account: &Account) -> Result<A
     Ok(new_account)
 }
 
+/// Accepts the account's pending App Store terms, renewing an expired session
+/// once. Only call this after the account holder opted in.
+pub async fn accept_terms_or_reauth(client: &AppleClient, account: &mut Account) -> Result<u64> {
+    match ipatool_core::api::purchase::accept_terms(client, account).await {
+        Ok(version) => Ok(version),
+        Err(e) if e.is_token_expired() => {
+            eprintln!("Token expired, re-authenticating...");
+            let renewed = reauth_or_fail(client, account).await?;
+            *account = renewed;
+            ipatool_core::api::purchase::accept_terms(client, account)
+                .await
+                .context("failed to accept App Store terms")
+        }
+        Err(e) => Err(e).context("failed to accept App Store terms"),
+    }
+}
+
+/// The message shown when Apple blocks a purchase behind a terms update and the
+/// caller did not opt in to accepting it.
+pub fn terms_opt_in_error() -> anyhow::Error {
+    anyhow::anyhow!(
+        "Apple requires accepting the updated App Store terms before this purchase can \
+         complete; re-run with --accept-terms to accept them"
+    )
+}
+
 pub fn app_not_found_error(bundle_identifier: &str, country: &str) -> anyhow::Error {
     anyhow::anyhow!(
         "app not found for bundle identifier {bundle_identifier} in storefront {country}; check -b/--bundle-identifier"
