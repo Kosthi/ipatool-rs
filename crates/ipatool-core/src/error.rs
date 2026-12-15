@@ -28,8 +28,44 @@ pub enum StoreError {
     AccountDisabled,
     #[error("rate limited (HTTP 429)")]
     RateLimited,
-    #[error("Apple store error: {code} — {message}")]
+    #[error("{}", format_unknown_store_error(code, message))]
     Unknown { code: String, message: String },
+}
+
+fn format_unknown_store_error(code: &str, message: &str) -> String {
+    match (code.is_empty(), message.is_empty()) {
+        (false, false) => format!("Apple store error: {code} — {message}"),
+        (false, true) => format!("Apple store error: {code}"),
+        (true, false) => format!("Apple store error: {message}"),
+        (true, true) => "Apple store error".to_string(),
+    }
+}
+
+pub(crate) fn dialog_error_message(dict: &HashMap<String, plist::Value>) -> Option<String> {
+    let dialog = dict.get("dialog")?.as_dictionary()?;
+    let message = dialog
+        .get("message")
+        .and_then(|v| v.as_string())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            dict.get("customerMessage")
+                .and_then(|v| v.as_string())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let explanation = dialog
+        .get("explanation")
+        .and_then(|v| v.as_string())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match (message, explanation) {
+        (Some(m), Some(e)) if m != e => Some(format!("{m}: {e}")),
+        (Some(m), _) => Some(m.to_string()),
+        (None, Some(e)) => Some(e.to_string()),
+        (None, None) => None,
+    }
 }
 
 impl StoreError {
@@ -103,12 +139,20 @@ impl StoreError {
 
     pub fn from_plist_dict(dict: &HashMap<String, plist::Value>) -> Option<Self> {
         let customer_message = dict.get("customerMessage").and_then(|v| v.as_string());
+        let detailed_message = dialog_error_message(dict).or_else(|| {
+            customer_message
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
 
         match dict.get("failureType") {
-            Some(plist::Value::String(s)) => Some(Self::from_failure(s, customer_message)),
+            Some(plist::Value::String(s)) => {
+                Some(Self::from_failure(s, detailed_message.as_deref()))
+            }
             Some(plist::Value::Integer(i)) => Some(Self::from_failure(
                 &i.as_signed().map_or_else(String::new, |v| v.to_string()),
-                customer_message,
+                detailed_message.as_deref(),
             )),
             _ => {
                 // Apple's 2FA challenge (`MZFinance.BadLogin.Configurator_message`) and
@@ -215,5 +259,33 @@ mod tests {
             "Apple store error: 2002 — Your password has changed."
         );
         assert!(ClientError::Store(err).is_token_expired());
+    }
+
+    #[test]
+    fn empty_failure_type_includes_dialog_explanation_without_dangling_dash() {
+        let mut dialog = plist::Dictionary::new();
+        dialog.insert(
+            "message".into(),
+            plist::Value::String("App Not Available".into()),
+        );
+        dialog.insert(
+            "explanation".into(),
+            plist::Value::String(
+                "This app is unavailable in the country or region you're in.".into(),
+            ),
+        );
+        let mut dict = HashMap::new();
+        dict.insert("failureType".into(), plist::Value::String(String::new()));
+        dict.insert(
+            "customerMessage".into(),
+            plist::Value::String("App Not Available".into()),
+        );
+        dict.insert("dialog".into(), plist::Value::Dictionary(dialog));
+
+        let err = StoreError::from_plist_dict(&dict).expect("empty failureType should parse");
+        assert_eq!(
+            err.to_string(),
+            "Apple store error: App Not Available: This app is unavailable in the country or region you're in."
+        );
     }
 }

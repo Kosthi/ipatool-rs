@@ -39,6 +39,34 @@ pub fn print_apps(apps: &[ipatool_core::model::App], format: OutputFormat) {
     }
 }
 
+pub fn print_purchased_apps(apps: &[ipatool_core::api::purchases::PurchasedApp]) {
+    for app in apps {
+        let platforms = if app.platforms.is_empty() {
+            "unspecified".to_string()
+        } else {
+            app.platforms
+                .iter()
+                .map(|p| p.display_name())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let date_suffix = app
+            .purchase_date
+            .as_deref()
+            .map(|d| format!(" {}", d.get(..10).unwrap_or(d)))
+            .unwrap_or_default();
+        println!(
+            "{} ({}) - {} [{}] [{}]{}",
+            app.name,
+            app.bundle_id,
+            app.version.as_deref().unwrap_or("?"),
+            app.id,
+            platforms,
+            date_suffix
+        );
+    }
+}
+
 pub fn print_account(account: &AccountSummary, format: OutputFormat) {
     match format {
         OutputFormat::Text => {

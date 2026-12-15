@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use ipatool_core::api::purchases::PurchasedApp;
 use ipatool_core::model::app::App;
 use ipatool_core::model::storefront::country_code_from_store_front;
 use ipatool_core::model::{AccountSummary, PackageFormat, Platform};
@@ -194,6 +195,39 @@ impl FfiApp {
 impl From<App> for FfiApp {
     fn from(app: App) -> Self {
         Self::from_core(app, Platform::IPhone)
+    }
+}
+
+/// Application owned by the signed-in Apple Account (including delisted apps),
+/// returned by Apple's purchase-history DAAP database.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiPurchasedApp {
+    pub id: i64,
+    pub bundle_id: String,
+    pub name: String,
+    pub version: Option<String>,
+    pub artwork_url: Option<String>,
+    pub purchase_date: Option<String>,
+    pub purchase_date_unix: Option<i64>,
+    pub platforms: Vec<FfiPlatform>,
+    pub default_platform: FfiPlatform,
+}
+
+impl From<PurchasedApp> for FfiPurchasedApp {
+    fn from(app: PurchasedApp) -> Self {
+        let default_platform = FfiPlatform::from(app.default_platform());
+        let platforms = app.platforms.into_iter().map(FfiPlatform::from).collect();
+        Self {
+            id: app.id,
+            bundle_id: app.bundle_id,
+            name: app.name,
+            version: app.version,
+            artwork_url: app.artwork_url,
+            purchase_date: app.purchase_date,
+            purchase_date_unix: app.purchase_date_unix,
+            platforms,
+            default_platform,
+        }
     }
 }
 

@@ -256,16 +256,18 @@ fn purchase_outcome(dict: &HashMap<String, plist::Value>) -> Result<(), ClientEr
         return Ok(());
     }
 
-    // Apple's customer message is the only detail available for failures that
+    // Apple's dialog / customerMessage is the only detail available for failures that
     // carry neither a known `failureType` nor a recognised document type.
-    if let Some(message) = dict
-        .get("customerMessage")
-        .and_then(plist::Value::as_string)
-        .filter(|message| !message.is_empty())
-    {
+    if let Some(message) = crate::error::dialog_error_message(dict).or_else(|| {
+        dict.get("customerMessage")
+            .and_then(plist::Value::as_string)
+            .map(str::trim)
+            .filter(|message| !message.is_empty())
+            .map(str::to_string)
+    }) {
         return Err(StoreError::Unknown {
             code: String::new(),
-            message: message.to_string(),
+            message,
         }
         .into());
     }

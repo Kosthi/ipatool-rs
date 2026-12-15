@@ -8,12 +8,11 @@ use ipatool_core::account_store::AccountStore;
 use ipatool_core::api;
 use ipatool_core::client::AppleClient;
 use ipatool_core::ipa::patch;
-use ipatool_core::model::storefront::country_code_from_store_front;
 use ipatool_core::model::{Account, AccountId, PackageFormat, Platform};
 
 use super::{
-    app_not_found_error, is_empty_song_list_error, map_reauth_error_for_refresh,
-    maybe_emit_cross_region_hint, purchase_with_recovery, reauth_or_fail, version_not_found_error,
+    is_empty_song_list_error, map_reauth_error_for_refresh, maybe_emit_cross_region_hint,
+    purchase_with_recovery, reauth_or_fail, resolve_app_id_or_purchased, version_not_found_error,
 };
 
 const MAX_ATTEMPTS: u32 = 3;
@@ -63,32 +62,19 @@ async fn download_inner(
     account: &Account,
 ) -> Result<()> {
     let mut account = account.clone();
-    let country = country_code_from_store_front(&account.store_front).unwrap_or("US");
 
-    let resolved_app_id = match app_id {
-        Some(id) => id,
-        None => {
-            let bid = bundle_identifier.ok_or_else(|| {
-                anyhow::anyhow!("either --bundle-identifier or --app-id is required")
-            })?;
-            let app = api::lookup::lookup(client, bid, country, platform)
-                .await
-                .with_context(|| {
-                    format!(
-                        "lookup failed for bundle identifier {bid} ({}) in storefront {country}",
-                        platform.display_name()
-                    )
-                })?
-                .ok_or_else(|| app_not_found_error(bid, country))?;
-            eprintln!(
-                "Found: {} (app id: {}, platform: {})",
-                app.name,
-                app.id,
-                platform.display_name()
-            );
-            app.id
-        }
-    };
+    let resolved_app_id = resolve_app_id_or_purchased(
+        client,
+        store,
+        account_id,
+        app_id,
+        bundle_identifier,
+        platform,
+        &mut account,
+        "either --bundle-identifier or --app-id is required",
+        true,
+    )
+    .await?;
 
     eprintln!("Requesting download info ({})...", platform.display_name());
     let mut item = None;

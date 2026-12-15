@@ -193,7 +193,7 @@ _ipatool() {
     while [[ $i -lt $cword ]]; do
         local w="${words[$i]}"
         case "$w" in
-            --account|--format|-p|--platform|-o|--output|--country|-l|--limit|-b|--bundle-identifier|-i|--app-id|--version-id|--email|--password|--auth-code|--alias|--host|--port)
+            --account|--format|-p|--platform|-o|--output|--country|-l|--limit|--page|-s|--search|-b|--bundle-identifier|-i|--app-id|--version-id|--email|--password|--auth-code|--alias|--host|--port)
                 if [[ $((i + 1)) -lt $cword && "${words[i+1]}" == "=" ]]; then
                     ((i += 3))
                 else
@@ -246,7 +246,7 @@ _ipatool() {
             COMPREPLY=( $(compgen -f -- "$cur") )
             return 0
             ;;
-        --country|-l|--limit|-b|--bundle-identifier|-i|--app-id|--version-id|--email|--password|--auth-code|--alias|--host|--port)
+        --country|-l|--limit|--page|-s|--search|-b|--bundle-identifier|-i|--app-id|--version-id|--email|--password|--auth-code|--alias|--host|--port)
             return 0
             ;;
     esac
@@ -283,7 +283,7 @@ _ipatool() {
     esac
 
     if [[ -z "$cmd" ]]; then
-        local cmds="auth search purchase download version install completions help"
+        local cmds="auth search purchases list-purchases purchase download version install completions help"
         COMPREPLY=( $(compgen -W "$cmds $global_opts" -- "$cur") )
         return 0
     fi
@@ -335,6 +335,9 @@ _ipatool() {
             ;;
         search)
             COMPREPLY=( $(compgen -W "-l --limit -p --platform --country $global_opts" -- "$cur") )
+            ;;
+        purchases|list-purchases)
+            COMPREPLY=( $(compgen -W "-l --limit --page --all -p --platform -s --search $global_opts" -- "$cur") )
             ;;
         purchase)
             COMPREPLY=( $(compgen -W "-b --bundle-identifier -p --platform --accept-terms $global_opts" -- "$cur") )
@@ -413,6 +416,8 @@ _ipatool() {
             commands=(
                 'auth:Manage Apple ID accounts and credentials'
                 'search:Search the App Store catalog'
+                'purchases:List apps owned by the signed-in Apple ID (including delisted apps)'
+                'list-purchases:List apps owned by the signed-in Apple ID (including delisted apps)'
                 'purchase:Claim a free App Store license'
                 'download:Download an App Store package (.ipa / .pkg)'
                 'version:List or inspect historical app versions'
@@ -498,6 +503,18 @@ _ipatool() {
                         '(-l --limit)'{-l,--limit}'=[Maximum results]:limit:' \
                         '(-p --platform)'{-p,--platform}'=[Target platform]:platform:(iphone ipad tvos macos visionos)' \
                         '--country=[App Store country code]:country:' \
+                        '--account=[Select saved Apple ID account]:account:_ipatool_accounts' \
+                        '--format=[Output format]:format:(text json)' \
+                        '--verbose[Enable debug logging]' \
+                        '--non-interactive[Disable interactive prompts]'
+                    ;;
+                purchases|list-purchases)
+                    _arguments \
+                        '(-l --limit)'{-l,--limit}'=[Maximum items per page]:limit:' \
+                        '--page=[Page number (1-indexed)]:page:' \
+                        '--all[Print every purchased app without pagination]' \
+                        '(-p --platform)'{-p,--platform}'=[Filter by platform]:platform:(iphone ipad tvos macos visionos)' \
+                        '(-s --search)'{-s,--search}'=[Filter by app name, Bundle ID, or numeric App ID]:query:' \
                         '--account=[Select saved Apple ID account]:account:_ipatool_accounts' \
                         '--format=[Output format]:format:(text json)' \
                         '--verbose[Enable debug logging]' \
@@ -605,7 +622,7 @@ function __ipatool_needs_command
             continue
         end
         switch $cmd[$i]
-            case --account --format -p --platform -o --output --country -l --limit -b --bundle-identifier -i --app-id --version-id --email --password --auth-code --alias --host --port
+            case --account --format -p --platform -o --output --country -l --limit --page -s --search -b --bundle-identifier -i --app-id --version-id --email --password --auth-code --alias --host --port
                 set skip_next 1
             case '-*'
                 continue
@@ -627,7 +644,7 @@ function __ipatool_using_subcommand
             continue
         end
         switch $cmd[$i]
-            case --account --format -p --platform -o --output --country -l --limit -b --bundle-identifier -i --app-id --version-id --email --password --auth-code --alias --host --port
+            case --account --format -p --platform -o --output --country -l --limit --page -s --search -b --bundle-identifier -i --app-id --version-id --email --password --auth-code --alias --host --port
                 set skip_next 1
             case '-*'
                 continue
@@ -657,7 +674,7 @@ function __ipatool_using_exact_subcommand
             continue
         end
         switch $cmd[$i]
-            case --account --format -p --platform -o --output --country -l --limit -b --bundle-identifier -i --app-id --version-id --email --password --auth-code --alias --host --port
+            case --account --format -p --platform -o --output --country -l --limit --page -s --search -b --bundle-identifier -i --app-id --version-id --email --password --auth-code --alias --host --port
                 set skip_next 1
             case '-*'
                 continue
@@ -681,6 +698,7 @@ complete -c ipatool -s V -l version -d "Print version"
 # Top-level subcommands
 complete -c ipatool -n "__ipatool_needs_command" -a auth -d "Manage Apple ID accounts and credentials"
 complete -c ipatool -n "__ipatool_needs_command" -a search -d "Search the App Store catalog"
+complete -c ipatool -n "__ipatool_needs_command" -a "purchases list-purchases" -d "List purchased and delisted apps"
 complete -c ipatool -n "__ipatool_needs_command" -a purchase -d "Claim a free App Store license"
 complete -c ipatool -n "__ipatool_needs_command" -a download -d "Download an App Store package (.ipa / .pkg)"
 complete -c ipatool -n "__ipatool_needs_command" -a version -d "List or inspect historical app versions"
@@ -711,6 +729,12 @@ complete -c ipatool -n "__ipatool_using_subcommand auth revoke; or __ipatool_usi
 complete -c ipatool -n "__ipatool_using_subcommand search" -s l -l limit -r -d "Maximum results"
 complete -c ipatool -n "__ipatool_using_subcommand search" -s p -l platform -r -a "iphone ipad tvos macos visionos" -d "Target platform"
 complete -c ipatool -n "__ipatool_using_subcommand search" -l country -r -d "App Store country code"
+
+complete -c ipatool -n "__ipatool_using_subcommand purchases; or __ipatool_using_subcommand list-purchases" -s l -l limit -r -d "Maximum items per page"
+complete -c ipatool -n "__ipatool_using_subcommand purchases; or __ipatool_using_subcommand list-purchases" -l page -r -d "Page number (1-indexed)"
+complete -c ipatool -n "__ipatool_using_subcommand purchases; or __ipatool_using_subcommand list-purchases" -l all -d "Print every purchased app without pagination"
+complete -c ipatool -n "__ipatool_using_subcommand purchases; or __ipatool_using_subcommand list-purchases" -s p -l platform -r -a "iphone ipad tvos macos visionos" -d "Filter by platform"
+complete -c ipatool -n "__ipatool_using_subcommand purchases; or __ipatool_using_subcommand list-purchases" -s s -l search -r -d "Filter by app name, Bundle ID, or numeric App ID"
 
 complete -c ipatool -n "__ipatool_using_subcommand purchase" -s b -l bundle-identifier -r -d "App bundle identifier"
 complete -c ipatool -n "__ipatool_using_subcommand purchase" -s p -l platform -r -a "iphone ipad tvos macos visionos" -d "Target platform"
@@ -856,8 +880,9 @@ check_suite() {{
     auth_cmds="$(run_case 'ipatool --account=alice@example.com auth ' ipatool --account '=' alice @ example.com auth '')"
     [[ " $auth_cmds " == *" revoke "* ]]
 
-    # `-p` completes platforms for `search`/`download`, NOT for `install` (`install -p` is `--port`)
+    # `-p` completes platforms for `search`/`purchases`/`download`, NOT for `install` (`install -p` is `--port`)
     [[ "$(run_case 'ipatool search demo -p ' ipatool search demo -p '')" == "iphone ipad tvos macos visionos" ]]
+    [[ "$(run_case 'ipatool purchases -p ' ipatool purchases -p '')" == "iphone ipad tvos macos visionos" ]]
     [[ "$(run_case 'ipatool install app.ipa -p ' ipatool install app.ipa -p '')" == "" ]]
 
     # `auth alias`: 1st positional arg completes accounts; 2nd positional arg does NOT

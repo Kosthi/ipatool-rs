@@ -3,12 +3,11 @@ use anyhow::{Context, Result};
 use ipatool_core::account_store::AccountStore;
 use ipatool_core::api;
 use ipatool_core::client::AppleClient;
-use ipatool_core::model::storefront::country_code_from_store_front;
 use ipatool_core::model::{Account, AccountId, Platform};
 
 use super::{
-    RegionOrAccountHintError, app_not_found_error, is_empty_song_list_error,
-    maybe_emit_cross_region_hint, reauth_or_fail, version_not_found_error,
+    RegionOrAccountHintError, is_empty_song_list_error, maybe_emit_cross_region_hint,
+    reauth_or_fail, resolve_app_id_or_purchased, version_not_found_error,
 };
 use crate::output::{self, OutputFormat};
 
@@ -51,9 +50,19 @@ async fn list_inner(
     account: &Account,
     format: OutputFormat,
 ) -> Result<()> {
-    let resolved_app_id =
-        resolve_app_id(client, app_id, bundle_identifier, platform, account).await?;
     let mut account = account.clone();
+    let resolved_app_id = resolve_app_id_or_purchased(
+        client,
+        store,
+        account_id,
+        app_id,
+        bundle_identifier,
+        platform,
+        &mut account,
+        "either --app-id or --bundle-identifier is required",
+        false,
+    )
+    .await?;
     let mut result = None;
     let mut last_error = None;
 
@@ -158,9 +167,19 @@ async fn meta_inner(
     account: &Account,
     format: OutputFormat,
 ) -> Result<()> {
-    let resolved_app_id =
-        resolve_app_id(client, app_id, bundle_identifier, platform, account).await?;
     let mut account = account.clone();
+    let resolved_app_id = resolve_app_id_or_purchased(
+        client,
+        store,
+        account_id,
+        app_id,
+        bundle_identifier,
+        platform,
+        &mut account,
+        "either --app-id or --bundle-identifier is required",
+        false,
+    )
+    .await?;
 
     let mut result = None;
     let mut last_error = None;
@@ -224,34 +243,6 @@ async fn meta_inner(
     }
 
     Ok(())
-}
-
-async fn resolve_app_id(
-    client: &AppleClient,
-    app_id: Option<i64>,
-    bundle_identifier: Option<&str>,
-    platform: Platform,
-    account: &Account,
-) -> Result<i64> {
-    match app_id {
-        Some(id) => Ok(id),
-        None => {
-            let bid = bundle_identifier.ok_or_else(|| {
-                anyhow::anyhow!("either --app-id or --bundle-identifier is required")
-            })?;
-            let country = country_code_from_store_front(&account.store_front).unwrap_or("US");
-            let app = api::lookup::lookup(client, bid, country, platform)
-                .await
-                .with_context(|| {
-                    format!(
-                        "lookup failed for bundle identifier {bid} ({}) in storefront {country}",
-                        platform.display_name()
-                    )
-                })?
-                .ok_or_else(|| app_not_found_error(bid, country))?;
-            Ok(app.id)
-        }
-    }
 }
 
 fn license_not_found_error(bundle_identifier: Option<&str>, platform: Platform) -> anyhow::Error {

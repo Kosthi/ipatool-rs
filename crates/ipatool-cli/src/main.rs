@@ -63,6 +63,30 @@ enum Commands {
         #[arg(long)]
         accept_terms: bool,
     },
+    /// List apps owned by the authenticated Apple Account (including delisted apps)
+    #[command(visible_alias = "list-purchases")]
+    Purchases {
+        /// Maximum number of apps per page
+        #[arg(
+            short = 'l',
+            long,
+            alias = "max-results",
+            default_value_t = std::num::NonZeroUsize::new(ipatool_core::api::purchases::DEFAULT_PURCHASES_LIMIT).unwrap()
+        )]
+        limit: std::num::NonZeroUsize,
+        /// Page number (1-based)
+        #[arg(long, default_value_t = std::num::NonZeroUsize::MIN)]
+        page: std::num::NonZeroUsize,
+        /// Return all matching purchased apps without pagination
+        #[arg(long, conflicts_with_all = ["limit", "page"])]
+        all: bool,
+        /// Filter by platform: iphone, ipad, macos, or visionos
+        #[arg(short = 'p', long)]
+        platform: Option<Platform>,
+        /// Filter by app name, bundle identifier, or numeric App ID
+        #[arg(short = 's', long)]
+        search: Option<String>,
+    },
     Download {
         #[arg(short = 'b', long)]
         bundle_identifier: Option<String>,
@@ -360,6 +384,31 @@ async fn main() -> Result<()> {
             .await?;
             client.save_cookies(&cookie_path).ok();
         }
+        Commands::Purchases {
+            limit,
+            page,
+            all,
+            platform,
+            search,
+        } => {
+            let (meta, account, cookie_path, mut client) =
+                prepare_authenticated_session(&data_dir, &store, effective_global_account)?;
+            client.set_account(account.clone());
+            commands::purchases::list(
+                &client,
+                &store,
+                &meta.id,
+                platform,
+                search.as_deref(),
+                page.get(),
+                limit.get(),
+                all,
+                &account,
+                cli.format,
+            )
+            .await?;
+            client.save_cookies(&cookie_path).ok();
+        }
         Commands::Download {
             bundle_identifier,
             app_id,
@@ -596,6 +645,31 @@ mod tests {
                 }) => assert_eq!(platform, expected),
                 _ => panic!("expected Version List"),
             }
+
+            let purchases = Cli::try_parse_from([
+                "ipatool",
+                "list-purchases",
+                "--platform",
+                arg,
+                "--max-results",
+                "20",
+                "--search",
+                "demo",
+            ])
+            .expect("parse purchases alias");
+            match purchases.command {
+                Some(Commands::Purchases {
+                    platform,
+                    limit,
+                    search,
+                    ..
+                }) => {
+                    assert_eq!(platform, Some(expected));
+                    assert_eq!(limit.get(), 20);
+                    assert_eq!(search.as_deref(), Some("demo"));
+                }
+                _ => panic!("expected Purchases"),
+            }
         }
     }
 
@@ -799,5 +873,14 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn purchases_rejects_zero_pagination_and_all_conflicts() {
+        assert!(Cli::try_parse_from(["ipatool", "purchases", "--all"]).is_ok());
+        assert!(Cli::try_parse_from(["ipatool", "purchases", "--all", "--page", "2"]).is_err());
+        assert!(Cli::try_parse_from(["ipatool", "purchases", "--all", "--limit", "10"]).is_err());
+        assert!(Cli::try_parse_from(["ipatool", "purchases", "--page", "0"]).is_err());
+        assert!(Cli::try_parse_from(["ipatool", "purchases", "--limit", "0"]).is_err());
     }
 }

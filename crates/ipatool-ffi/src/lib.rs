@@ -31,7 +31,7 @@ use records::{DownloadRegistry, now_unix};
 pub use types::{
     FfiAccountInfo, FfiApp, FfiCancelToken, FfiDownloadProgressCallback, FfiDownloadStage,
     FfiDownloadedIpa, FfiOtaEvent, FfiOtaEventCallback, FfiOtaServerHandle, FfiOtaSessionInfo,
-    FfiPackageFormat, FfiPlatform, FfiStorefront, FfiVersionEntry, FfiVersionList,
+    FfiPackageFormat, FfiPlatform, FfiPurchasedApp, FfiStorefront, FfiVersionEntry, FfiVersionList,
     FfiVersionMetadata,
 };
 
@@ -585,6 +585,31 @@ impl IpatoolCore {
                 .await?;
             let _ = session.client.save_cookies(&session.cookie_path);
             Ok(())
+        })
+        .await
+    }
+
+    /// Lists all applications owned by the signed-in Apple Account across mobile and Mac
+    /// storefronts (including delisted applications no longer searchable on the App Store),
+    /// ordered newest purchase first.
+    pub async fn list_purchased_apps(self: Arc<Self>) -> Result<Vec<FfiPurchasedApp>, FfiError> {
+        run_on_tokio(async move {
+            let (session, mut account) = self.require_active_session()?;
+            let mut attempt = 0;
+
+            let apps = loop {
+                match api::purchases::list_all_purchases(&session.client, &account).await {
+                    Ok(apps) => break apps,
+                    Err(e) if e.is_token_expired() && attempt + 1 < MAX_COMMERCE_RETRIES => {
+                        attempt += 1;
+                        account = self.refresh_session(&session, &account).await?;
+                    }
+                    Err(e) => return Err(FfiError::from(e)),
+                }
+            };
+            let _ = session.client.save_cookies(&session.cookie_path);
+
+            Ok(apps.into_iter().map(FfiPurchasedApp::from).collect())
         })
         .await
     }

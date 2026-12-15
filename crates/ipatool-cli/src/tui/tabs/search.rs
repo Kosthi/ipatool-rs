@@ -92,11 +92,11 @@ fn render_content(f: &mut Frame, app: &mut App_, area: Rect) {
         } else {
             let action_hint = if app.search_platform.supports_ios_ota_install() {
                 format!(
-                    "  Then d to download .{pkg_ext}, i to OTA install, b to purchase, p to cycle platform"
+                    "  Then d to download .{pkg_ext}, v for older versions, i to OTA install, b to purchase, p to cycle platform"
                 )
             } else {
                 format!(
-                    "  Then d to download .{pkg_ext} ({plat_name}), b to purchase, p to cycle platform"
+                    "  Then d to download .{pkg_ext} ({plat_name}), v for older versions, b to purchase, p to cycle platform"
                 )
             };
             vec![
@@ -234,6 +234,8 @@ fn render_detail(f: &mut Frame, app: &App_, area: Rect) {
             format!(" download .{}  ", app.search_platform.package_extension()),
             theme::label(),
         ),
+        Span::styled("v", accent),
+        Span::styled(" versions  ", theme::label()),
     ];
     if app.search_platform.supports_ios_ota_install() {
         action_spans.push(Span::styled("i", accent));

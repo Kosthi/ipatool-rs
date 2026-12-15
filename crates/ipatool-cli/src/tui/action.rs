@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use tokio::sync::Mutex;
 
+use ipatool_core::api::purchases::PurchasedApp;
 use ipatool_core::client::AppleClient;
 use ipatool_core::credential::StoreLocation;
 use ipatool_core::model::{Account, AccountId, App, Platform};
@@ -10,6 +11,7 @@ use ipatool_core::ota::OtaEvent;
 
 use super::app::{ActiveTab, DownloadStage};
 use super::ota::OtaUiState;
+use super::versions::{ResolvedVersionMeta, VersionItem};
 
 #[derive(Debug)]
 #[allow(dead_code)]
@@ -31,11 +33,27 @@ pub enum Action {
         error: String,
     },
 
+    RefreshLibrary,
+    LibraryLoaded {
+        seq: u64,
+        apps: Vec<PurchasedApp>,
+    },
+    LibraryError {
+        seq: u64,
+        error: String,
+    },
+    CycleLibraryPlatformFilter,
+    CycleLibraryTargetPlatform,
+    InstallSelectedFromLibrary,
+
     StartDownload {
         bundle_id: String,
         app_name: String,
         app_id: i64,
         platform: Platform,
+        external_version_id: Option<String>,
+        is_latest: bool,
+        version_label: Option<String>,
         auto_install: bool,
     },
     ResumeDownload(usize),
@@ -71,6 +89,36 @@ pub enum Action {
     DownloadCancelled(usize),
     ClearFinishedDownloads,
 
+    OpenVersionPicker,
+    ReloadVersionPicker,
+    CloseVersionPicker,
+    VersionPickerLoadingNote {
+        seq: u64,
+        note: String,
+    },
+    VersionsLoaded {
+        seq: u64,
+        versions: Vec<VersionItem>,
+    },
+    VersionsError {
+        seq: u64,
+        error: String,
+    },
+    ResolveSelectedVersionMetadata,
+    VersionMetadataLoaded {
+        seq: u64,
+        external_version_id: String,
+        metadata: ResolvedVersionMeta,
+    },
+    VersionMetadataError {
+        seq: u64,
+        external_version_id: String,
+        error: String,
+    },
+    DownloadSelectedFromVersionPicker {
+        auto_install: bool,
+    },
+
     InstallSelectedFromSearch,
     InstallSelectedFromDownloads,
     OtaStarted {
@@ -101,11 +149,15 @@ pub enum Action {
     },
 
     Purchase {
-        app_id: i64,
-        app_name: String,
+        app: App,
         platform: Platform,
     },
-    PurchaseSuccess(String),
+    LicenseAcquired {
+        account_id: AccountId,
+        app: App,
+        platform: Platform,
+        announce_purchase: bool,
+    },
     PurchaseError(String),
 
     ShowPopup(String),
