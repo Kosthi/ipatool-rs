@@ -101,7 +101,7 @@ While upstream Go [ipatool](https://github.com/majd/ipatool) has also been updat
 - **Interactive TUI mode**: Run `ipatool` with no arguments for Search, Library, Downloads, and Account tabs.
 - **Multi-account profiles & session isolation**: Save multiple Apple IDs across different App Store regions with custom aliases (e.g. `us`, `jp`), isolated per-account cookie jars, instant switching across CLI, TUI, and iOS without interrupting concurrent downloads on other accounts, and automatic crash-safe migration from v0.4.0 single-account credentials.
 - **Signed sign-in & device proof**: Performs Apple's SAP handshake and Store ADI (`X-Apple-AMD`) device provisioning required by `auth/v1/native` since November 2026 — without redistributing Apple binaries.
-- **Multi-storefront search**: Query App Store catalogs across any country code (`--country US`, `JP`, `CN`, etc.), with automatic cross-region retry hints when another saved account is available.
+- **Multi-storefront search**: Query App Store catalogs across any country code (`--country US`, `JP`, `CN`, etc.; defaults to the active or `--account` storefront, or `US` when signed out), with automatic cross-region retry hints when another saved account is available.
 - **Multi-platform downloads**: `--platform` (`-p`) on `search`, `purchase`, `download`, and `version` selects `iphone` (default), `ipad`, `tvos`, `macos`, or `visionos`. macOS apps arrive as `.pkg` installers, the others as `.ipa`; in the TUI, `p` cycles the platform.
 - **Zero-recompression IPA patching**: Injects purchase metadata (`iTunesMetadata.plist`) and SINF authorization data by copying compressed ZIP streams directly without re-deflating the app payload.
 - **Resilient downloads & sessions**: Packages stream into a `.partial` file. Network drops are retried automatically with HTTP `Range` resume, exponential backoff, and a fresh signed CDN URL when the old one expires. An interrupted download continues from the saved bytes when you run the same `ipatool download` again or press `r` in the TUI. Expired sessions are renewed automatically from stored credentials.
@@ -281,6 +281,8 @@ ipatool auth revoke --all
 > **Automatic v0.4.0 migration**: Existing single-account v0.4.0 keychain/file credentials and `cookies.json` are migrated automatically and crash-safely on first launch into `~/.ipatool/accounts.json` and isolated per-account `~/.ipatool/accounts/<id>/` sessions (on both CLI/TUI and iOS).
 
 #### 2. Search the App Store
+
+By default, `search` queries the storefront of your active account (or the account selected via `--account` / `IPATOOL_ACCOUNT`), falling back to `US` when signed out. Pass `--country` to override the storefront explicitly:
 
 ```bash
 ipatool search "WeChat" --limit 10
@@ -479,7 +481,7 @@ Your stored session token has likely expired. Run <code>ipatool auth login</code
 <details>
 <summary><strong>Which App Store countries / storefronts are supported?</strong></summary>
 <br>
-All storefronts supported by the iTunes Search API. Pass <code>--country &lt;ISO-3166-1-alpha-2&gt;</code> (for example <code>--country US</code>, <code>--country JP</code>, <code>--country CN</code>) when searching. Downloads automatically use the storefront associated with your logged-in Apple ID.
+All storefronts supported by the iTunes Search API. By default, <code>ipatool search</code> uses the storefront of your active (or <code>--account</code>) Apple ID and falls back to <code>US</code> when signed out; pass <code>--country &lt;ISO-3166-1-alpha-2&gt;</code> (for example <code>--country US</code>, <code>--country JP</code>, <code>--country CN</code>) to query another region. Downloads automatically use the storefront associated with your logged-in Apple ID.
 </details>
 
 ## Community

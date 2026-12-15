@@ -12,8 +12,8 @@ use ipatool_core::model::storefront::country_code_from_store_front;
 use ipatool_core::model::{Account, AccountId, PackageFormat, Platform};
 
 use super::{
-    app_not_found_error, is_empty_song_list_error, maybe_emit_cross_region_hint,
-    purchase_with_recovery, reauth_or_fail, version_not_found_error,
+    app_not_found_error, is_empty_song_list_error, map_reauth_error_for_refresh,
+    maybe_emit_cross_region_hint, purchase_with_recovery, reauth_or_fail, version_not_found_error,
 };
 
 const MAX_ATTEMPTS: u32 = 3;
@@ -200,7 +200,7 @@ async fn download_inner(
     } else {
         format!("{bid}_{platform}_{filename_version}_{version}.{ext}")
     };
-    let partial_path = staging_path(output.as_deref(), &filename, filename_version);
+    let partial_path = staging_path(output.as_deref(), &filename, account_id, filename_version);
     let dest = output.unwrap_or_else(|| PathBuf::from(&filename));
 
     if partial_path.is_file()
@@ -245,20 +245,7 @@ async fn download_inner(
                         } else {
                             let new_acc = reauth_or_fail(client, store, account_id, &guard)
                                 .await
-                                .map_err(|err| {
-                                let is_transient = err
-                                    .downcast_ref::<ipatool_core::error::ClientError>()
-                                    .is_some_and(|ce| {
-                                        matches!(ce, ipatool_core::error::ClientError::Http(_))
-                                    });
-                                if is_transient {
-                                    ipatool_core::error::ClientError::UnexpectedResponse(format!(
-                                        "{err:#}"
-                                    ))
-                                } else {
-                                    e
-                                }
-                            })?;
+                                .map_err(map_reauth_error_for_refresh)?;
                             *guard = new_acc.clone();
                             new_acc
                         }
@@ -300,12 +287,19 @@ async fn download_inner(
     Ok(())
 }
 
-/// The `.partial` file a download to `output` (or to `filename`) is staged in. A chosen `-o`
-/// path gains the version id, so resuming never splices another build into the file.
-fn staging_path(output: Option<&Path>, filename: &str, version_id: &str) -> PathBuf {
+/// The `.partial` file a download to `output` (or to `filename`) is staged in, isolated by
+/// immutable `account_id` (and `version_id` for `-o`) so concurrent multi-account CLI downloads
+/// never corrupt each other's `.partial` files.
+fn staging_path(
+    output: Option<&Path>,
+    filename: &str,
+    account_id: &AccountId,
+    version_id: &str,
+) -> PathBuf {
+    let acc = account_id.as_str();
     match output {
-        Some(dest) => PathBuf::from(format!("{}.{version_id}.partial", dest.display())),
-        None => PathBuf::from(format!("{filename}.partial")),
+        Some(dest) => PathBuf::from(format!("{}.{acc}.{version_id}.partial", dest.display())),
+        None => PathBuf::from(format!("{filename}.{acc}.partial")),
     }
 }
 
@@ -314,18 +308,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn staging_path_keeps_builds_of_one_output_apart() {
+    fn staging_path_keeps_builds_and_accounts_apart() {
+        let acc1 = AccountId::new("1001").unwrap();
+        let acc2 = AccountId::new("2002").unwrap();
+
         assert_eq!(
-            staging_path(Some(Path::new("out/app.ipa")), "unused", "123"),
-            PathBuf::from("out/app.ipa.123.partial")
+            staging_path(Some(Path::new("out/app.ipa")), "unused", &acc1, "123"),
+            PathBuf::from("out/app.ipa.1001.123.partial")
         );
         assert_ne!(
-            staging_path(Some(Path::new("out/app.ipa")), "unused", "123"),
-            staging_path(Some(Path::new("out/app.ipa")), "unused", "456")
+            staging_path(Some(Path::new("out/app.ipa")), "unused", &acc1, "123"),
+            staging_path(Some(Path::new("out/app.ipa")), "unused", &acc1, "456")
+        );
+        assert_ne!(
+            staging_path(Some(Path::new("out/app.ipa")), "unused", &acc1, "123"),
+            staging_path(Some(Path::new("out/app.ipa")), "unused", &acc2, "123")
         );
         assert_eq!(
-            staging_path(None, "com.example_123_1.0.ipa", "123"),
-            PathBuf::from("com.example_123_1.0.ipa.partial")
+            staging_path(None, "com.example_123_1.0.ipa", &acc1, "123"),
+            PathBuf::from("com.example_123_1.0.ipa.1001.partial")
+        );
+        assert_ne!(
+            staging_path(None, "com.example_123_1.0.ipa", &acc1, "123"),
+            staging_path(None, "com.example_123_1.0.ipa", &acc2, "123")
         );
     }
 }

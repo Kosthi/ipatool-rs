@@ -65,10 +65,7 @@ fn render_account_list(f: &mut Frame, app: &mut App_, area: Rect) {
         .accounts
         .iter()
         .map(|summary| {
-            let is_active = match app.account_id.as_ref() {
-                Some(cur) => *cur == summary.id,
-                None => summary.active,
-            };
+            let is_active = app.account_id.as_ref() == Some(&summary.id);
             let marker = if is_active {
                 Span::styled("* ", theme::success_style().add_modifier(Modifier::BOLD))
             } else {
@@ -124,10 +121,7 @@ fn render_account_detail(f: &mut Frame, app: &App_, area: Rect, border: Borders)
         return;
     };
 
-    let is_active = match app.account_id.as_ref() {
-        Some(cur) => *cur == summary.id,
-        None => summary.active,
-    };
+    let is_active = app.account_id.as_ref() == Some(&summary.id);
 
     let status_line = if is_active {
         Line::from(Span::styled(

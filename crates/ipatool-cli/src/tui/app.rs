@@ -270,9 +270,9 @@ impl App_ {
         Ok(arc)
     }
 
-    /// Atomically flushes every active session client's cookie jar to its respective
-    /// `<data_dir>/accounts/<id>/cookies.json` path upon TUI exit.
-    pub async fn persist_all_session_cookies(&self) {
+    /// Atomically flushes every unlocked active session client's cookie jar to its respective
+    /// `<data_dir>/accounts/<id>/cookies.json` path upon TUI exit without blocking on busy workers.
+    pub fn persist_all_session_cookies(&self) {
         let registered: HashSet<AccountId> = self
             .account_store
             .list()
@@ -283,18 +283,15 @@ impl App_ {
             if !registered.contains(id) {
                 continue;
             }
-            let cookie_path = self.account_store.cookie_path_for(id);
-            let client = client_arc.lock().await;
-            client.save_cookies_to(&cookie_path).ok();
+            if let Ok(client) = client_arc.try_lock() {
+                let cookie_path = self.account_store.cookie_path_for(id);
+                client.save_cookies(&cookie_path).ok();
+            }
         }
     }
 
     pub fn effective_account_id(&self) -> Option<AccountId> {
-        self.account_id.clone().or_else(|| {
-            self.account
-                .as_ref()
-                .and_then(|a| AccountId::from_account(a).ok())
-        })
+        self.account_id.clone()
     }
 
     pub fn selected_account_summary(&self) -> Option<&AccountSummary> {

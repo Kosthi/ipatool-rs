@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum StoreError {
     #[error("invalid credentials")]
     InvalidCredentials,
@@ -91,6 +91,16 @@ impl StoreError {
         )
     }
 
+    pub fn is_unrecoverable_auth(&self) -> bool {
+        matches!(
+            self,
+            Self::InvalidCredentials
+                | Self::AuthCodeRequired
+                | Self::AccountDisabled
+                | Self::TermsAcceptanceRequired
+        )
+    }
+
     pub fn from_plist_dict(dict: &HashMap<String, plist::Value>) -> Option<Self> {
         let customer_message = dict.get("customerMessage").and_then(|v| v.as_string());
 
@@ -140,11 +150,18 @@ pub enum ClientError {
         "Apple requested an unhandled or repeated Store AMD action (X-Apple-AMD-Action: {action})."
     )]
     DeviceProvisioningRequired { action: String },
+    #[error("{0}")]
+    ReauthFailed(String),
 }
 
 impl ClientError {
     pub fn is_token_expired(&self) -> bool {
         matches!(self, Self::Store(e) if e.is_token_expired())
+    }
+
+    pub fn is_unrecoverable_auth(&self) -> bool {
+        matches!(self, Self::ReauthFailed(_))
+            || matches!(self, Self::Store(e) if e.is_unrecoverable_auth())
     }
 
     pub fn is_license_not_found(&self) -> bool {

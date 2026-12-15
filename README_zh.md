@@ -101,7 +101,7 @@ ipatool download -b com.tencent.xin --version-id 865432100
 - **交互式 TUI 模式**：无参数运行 `ipatool`，即刻打开「搜索、资料库、下载、账号」四大标签页。
 - **多账户配置与会话隔离**：支持保存多个不同地区的 Apple ID 并设置易记别名（如 `us`、`jp`），每个账号拥有独立隔离的 Cookie 会话；CLI、TUI 与 iOS 客户端均可秒切活跃账号且绝不中断其他账号正在进行的并发下载，并支持从 v0.4.0 单账号凭证自动无感迁移。
 - **原生级签名登录与设备证明**：自动完成 2026 年 11 月起强制要求的 Apple SAP 握手与 Store ADI（`X-Apple-AMD`）设备预配，且仓库与二进制不分发任何 Apple 版权文件。
-- **多区商店搜索**：支持按任意国家或地区代码（如 `--country CN`、`US`、`JP`）检索对应 App Store 目录，并在跨区应用未找到或未持牌时智能提示本地其他可用账号。
+- **多区商店搜索**：未指定 `--country` 时默认继承当前活跃账号（或 `--account` 指定账号）所属商店区域（未登录时回退为 `US`），也可通过 `--country CN`、`US`、`JP` 等显式检索任意区 App Store 目录，并在跨区应用未找到或未持牌时智能提示本地其他可用账号。
 - **多平台下载**：`search`、`purchase`、`download`、`version` 均支持 `--platform`（`-p`），可选 `iphone`（默认）、`ipad`、`tvos`、`macos`、`visionos`；macOS 应用下载为 `.pkg` 安装包，其余平台为 `.ipa`。TUI 中按 `p` 切换平台。
 - **零重压缩 IPA 修补**：注入购买元数据（`iTunesMetadata.plist`）与 `SC_Info/*.sinf` 授权信息时直接透传原始 ZIP 压缩流，不对数 GB 应用主体做二次解压重编码。
 - **稳健的下载与会话恢复**：应用包先流式写入 `.partial` 文件；网络中断时自动通过 HTTP `Range` 断点续传，配合指数退避重试，并在签名 CDN 链接过期时自动换取新链接。下载中断后，再次运行相同的 `ipatool download` 命令或在 TUI 中按 `r`，即可从已保存的进度继续；过期会话会使用已存凭证自动续期。
@@ -281,6 +281,8 @@ ipatool auth revoke --all
 > **v0.4.0 自动无感迁移**：从 v0.4.0 升级后，首次启动（无论 CLI、TUI 还是 iOS 客户端）均会自动、崩溃安全地将旧版单账户钥匙串/文件凭证与 `cookies.json` 迁移至 `~/.ipatool/accounts.json` 及单账户隔离的 `~/.ipatool/accounts/<id>/` 会话目录。
 
 #### 2. 搜索 App Store 应用
+
+默认情况下，`search` 会自动继承当前活跃账号（或通过 `--account` / `IPATOOL_ACCOUNT` 所选账号）的商店区域，未登录时回退为 `US`；也可传入 `--country` 显式指定区域：
 
 ```bash
 ipatool search "WeChat" --limit 10
@@ -479,7 +481,7 @@ ipatool-rs/
 <details>
 <summary><strong>支持哪些国家或地区的 App Store？</strong></summary>
 <br>
-支持 iTunes Search API 覆盖的所有国家/地区商店。搜索时可通过 <code>--country &lt;两位国家代码&gt;</code> 指定区域（如 <code>--country CN</code>、<code>--country US</code>、<code>--country JP</code>）；下载时会自动使用当前登录 Apple ID 所属的商店区域。
+支持 iTunes Search API 覆盖的所有国家/地区商店。<code>ipatool search</code> 默认使用当前活跃（或 <code>--account</code> 指定）Apple ID 所在的商店区域（未登录时默认 <code>US</code>），也可通过 <code>--country &lt;两位国家代码&gt;</code> 显式指定区域（如 <code>--country CN</code>、<code>--country US</code>、<code>--country JP</code>）；下载时会自动使用当前登录 Apple ID 所属的商店区域。
 </details>
 
 ## 社区交流

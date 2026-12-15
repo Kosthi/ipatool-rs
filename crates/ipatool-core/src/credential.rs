@@ -44,7 +44,7 @@ pub fn legacy_credentials_file(data_dir: &Path) -> PathBuf {
     data_dir.join(CREDENTIALS_FILE_NAME)
 }
 
-/// Where [`store_account`] / [`store_account_secret`] saved the credentials.
+/// Where [`AccountStore`] saved the credentials.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreLocation {
     Native,
@@ -113,22 +113,29 @@ impl NativeStore for PlatformStore {
 }
 
 /// Stores `account` in [`AccountStore`] as the active account using environment defaults.
+#[deprecated(note = "use AccountStore instead")]
+#[allow(deprecated)]
 pub fn store_account(account: &Account) -> Result<StoreLocation, IpaError> {
     store_account_in(&data_dir(), StoreMode::from_env()?, account)
 }
 
 /// Loads the active account from [`AccountStore`] using environment defaults.
+#[deprecated(note = "use AccountStore instead")]
+#[allow(deprecated)]
 pub fn load_account() -> Result<Option<Account>, IpaError> {
     load_account_in(&data_dir(), StoreMode::from_env()?)
 }
 
 /// Revokes the active account in [`AccountStore`] using environment defaults.
+#[deprecated(note = "use AccountStore instead")]
+#[allow(deprecated)]
 pub fn delete_account() -> Result<(), IpaError> {
     delete_account_in(&data_dir(), StoreMode::from_env()?)
 }
 
 /// Backward-compatible wrapper that stores `account` as the active account in `data_dir`'s
 /// [`AccountStore`].
+#[deprecated(note = "use AccountStore instead")]
 pub fn store_account_in(
     data_dir: &Path,
     mode: StoreMode,
@@ -141,6 +148,7 @@ pub fn store_account_in(
 
 /// Backward-compatible wrapper that loads the active account from `data_dir`'s
 /// [`AccountStore`] (performing v0.4.0 lazy migration if needed).
+#[deprecated(note = "use AccountStore instead")]
 pub fn load_account_in(data_dir: &Path, mode: StoreMode) -> Result<Option<Account>, IpaError> {
     let store = AccountStore::open_in_with_mode(data_dir, mode)?;
     store.load_active_account()
@@ -148,52 +156,15 @@ pub fn load_account_in(data_dir: &Path, mode: StoreMode) -> Result<Option<Accoun
 
 /// Backward-compatible wrapper that revokes the active account in `data_dir`'s
 /// [`AccountStore`] (and cleans any legacy single-key residue).
+#[deprecated(note = "use AccountStore instead")]
 pub fn delete_account_in(data_dir: &Path, mode: StoreMode) -> Result<(), IpaError> {
     let store = AccountStore::open_in_with_mode(data_dir, mode)?;
     if let Some(active_id) = store.active_account_id() {
         store.revoke(&active_id)?;
     } else {
-        delete_legacy_account(data_dir, mode)?;
+        delete_legacy_account_with(&PlatformStore, data_dir, mode)?;
     }
     Ok(())
-}
-
-/// Stores the secret record for `id` in `"account:<id>"` (or `<data_dir>/accounts/<id>/credentials.json`).
-pub fn store_account_secret(
-    data_dir: &Path,
-    mode: StoreMode,
-    id: &AccountId,
-    account: &Account,
-) -> Result<StoreLocation, IpaError> {
-    store_account_secret_with(&PlatformStore, data_dir, mode, id, account)
-}
-
-/// Loads the secret record for `id` from `"account:<id>"` (or `<data_dir>/accounts/<id>/credentials.json`).
-pub fn load_account_secret(
-    data_dir: &Path,
-    mode: StoreMode,
-    id: &AccountId,
-) -> Result<Option<Account>, IpaError> {
-    load_account_secret_with(&PlatformStore, data_dir, mode, id)
-}
-
-/// Deletes the secret record for `id` from both `"account:<id>"` and `<data_dir>/accounts/<id>/credentials.json`.
-pub fn delete_account_secret(
-    data_dir: &Path,
-    mode: StoreMode,
-    id: &AccountId,
-) -> Result<(), IpaError> {
-    delete_account_secret_with(&PlatformStore, data_dir, mode, id)
-}
-
-/// Probes legacy v0.4.0 single-account credentials (`"account"` keyring entry or `<data_dir>/credentials.json`).
-pub fn load_legacy_account(data_dir: &Path, mode: StoreMode) -> Result<Option<Account>, IpaError> {
-    load_legacy_account_with(&PlatformStore, data_dir, mode)
-}
-
-/// Cleans legacy v0.4.0 single-account credentials (`"account"` keyring entry and `<data_dir>/credentials.json`).
-pub fn delete_legacy_account(data_dir: &Path, mode: StoreMode) -> Result<(), IpaError> {
-    delete_legacy_account_with(&PlatformStore, data_dir, mode)
 }
 
 pub(crate) fn store_account_secret_with(
@@ -216,7 +187,7 @@ pub(crate) fn load_account_secret_with(
 ) -> Result<Option<Account>, IpaError> {
     let key = account_keyring_key(id);
     let file = account_credentials_file(data_dir, id);
-    load_keyed_with(native, mode, &key, &file)
+    load_keyed_with(native, mode, &key, &file, true)
 }
 
 pub(crate) fn delete_account_secret_with(
@@ -227,7 +198,7 @@ pub(crate) fn delete_account_secret_with(
 ) -> Result<(), IpaError> {
     let key = account_keyring_key(id);
     let file = account_credentials_file(data_dir, id);
-    delete_keyed_with(native, mode, &key, &file)
+    delete_keyed_with(native, mode, &key, &file, true)
 }
 
 pub(crate) fn load_legacy_account_with(
@@ -240,6 +211,7 @@ pub(crate) fn load_legacy_account_with(
         mode,
         LEGACY_ACCOUNT_KEY,
         &legacy_credentials_file(data_dir),
+        false,
     )
 }
 
@@ -253,6 +225,7 @@ pub(crate) fn delete_legacy_account_with(
         mode,
         LEGACY_ACCOUNT_KEY,
         &legacy_credentials_file(data_dir),
+        false,
     )
 }
 
@@ -301,15 +274,36 @@ fn load_keyed_with(
     mode: StoreMode,
     key: &str,
     file: &Path,
+    strict_native_error: bool,
 ) -> Result<Option<Account>, IpaError> {
+    // Since `store_keyed_with` removes `file` whenever `native.store` succeeds, a fallback file on
+    // disk always holds the latest secret (and matches `AccountStore::credential_store_label`),
+    // avoiding unnecessary keyring probes on headless systems.
+    if file.exists()
+        && let Some(raw) = read_file(file)?
+    {
+        return from_json(&raw, &file.display().to_string()).map(Some);
+    }
     if mode == StoreMode::Auto {
         match native.load(key) {
-            Ok(Some(raw)) => return from_json(&raw).map(Some),
-            Ok(None) => {}
-            Err(err) => tracing::debug!("native credential store failed ({err})"),
+            Ok(Some(raw)) => {
+                return from_json(&raw, &format!("native keyring entry '{key}'")).map(Some);
+            }
+            Ok(None) => return Ok(None),
+            Err(err) if strict_native_error => {
+                return Err(IpaError::Credential(format!(
+                    "native credential store unavailable for '{key}': {err}"
+                )));
+            }
+            Err(err) => {
+                tracing::debug!("native credential store failed ({err})");
+                return Ok(None);
+            }
         }
     }
-    read_file(file)?.map(|raw| from_json(&raw)).transpose()
+    read_file(file)?
+        .map(|raw| from_json(&raw, &file.display().to_string()))
+        .transpose()
 }
 
 fn delete_keyed_with(
@@ -317,18 +311,25 @@ fn delete_keyed_with(
     mode: StoreMode,
     key: &str,
     file: &Path,
+    strict_native_error: bool,
 ) -> Result<(), IpaError> {
+    let had_fallback_file = file.exists();
     if mode == StoreMode::Auto
         && let Err(err) = native.delete(key)
     {
+        if !had_fallback_file && strict_native_error {
+            return Err(IpaError::Credential(format!(
+                "native credential store unavailable for '{key}': {err}"
+            )));
+        }
         tracing::warn!("native credential store failed ({err})");
     }
     remove_file(file)
 }
 
-fn from_json(raw: &str) -> Result<Account, IpaError> {
+fn from_json(raw: &str, source: &str) -> Result<Account, IpaError> {
     serde_json::from_str(raw)
-        .map_err(|e| IpaError::Other(format!("failed to parse stored account: {e}")))
+        .map_err(|e| IpaError::Other(format!("failed to parse stored account from {source}: {e}")))
 }
 
 /// Atomically writes the file with `0600` permissions on Unix.
@@ -747,6 +748,7 @@ pub(crate) mod test_support {
     #[derive(Default)]
     pub(crate) struct MockNative {
         values: Mutex<HashMap<String, String>>,
+        delete_counts: Mutex<HashMap<String, usize>>,
         failing: AtomicBool,
     }
 
@@ -756,6 +758,7 @@ pub(crate) mod test_support {
             map.insert(key.to_string(), serde_json::to_string(account).unwrap());
             Self {
                 values: Mutex::new(map),
+                delete_counts: Mutex::new(HashMap::new()),
                 failing: AtomicBool::new(false),
             }
         }
@@ -763,6 +766,7 @@ pub(crate) mod test_support {
         pub(crate) fn failing() -> Self {
             Self {
                 values: Mutex::new(HashMap::new()),
+                delete_counts: Mutex::new(HashMap::new()),
                 failing: AtomicBool::new(true),
             }
         }
@@ -784,6 +788,15 @@ pub(crate) mod test_support {
 
         pub(crate) fn len(&self) -> usize {
             self.values.lock().unwrap().len()
+        }
+
+        pub(crate) fn delete_count(&self, key: &str) -> usize {
+            self.delete_counts
+                .lock()
+                .unwrap()
+                .get(key)
+                .copied()
+                .unwrap_or(0)
         }
 
         fn check(&self) -> Result<(), String> {
@@ -811,6 +824,12 @@ pub(crate) mod test_support {
         }
 
         fn delete(&self, key: &str) -> Result<(), String> {
+            *self
+                .delete_counts
+                .lock()
+                .unwrap()
+                .entry(key.to_string())
+                .or_insert(0) += 1;
             self.check()?;
             self.values.lock().unwrap().remove(key);
             Ok(())
@@ -909,19 +928,30 @@ mod tests {
     }
 
     #[test]
-    fn auto_load_prefers_the_native_entry_over_the_file() {
+    fn auto_load_prefers_existing_fallback_file_over_stale_native_entry() {
         let dir = TempDir::new();
         let data = dir.data_dir();
         let id = AccountId::new("123456789").unwrap();
         let key = account_keyring_key(&id);
         let path = account_credentials_file(&data, &id);
-        let native = MockNative::holding(&key, &sample_account("Native"));
-        write_file(&path, &to_json(&sample_account("File"))).unwrap();
+        let native = MockNative::holding(&key, &sample_account("StaleNative"));
+        write_file(&path, &to_json(&sample_account("FreshFile"))).unwrap();
 
+        // Even when native is unlocked and holds an older entry, an existing fallback file wins.
         assert_eq!(
             name_of(load_account_secret_with(&native, &data, StoreMode::Auto, &id).unwrap()),
-            Some("Native".to_string())
+            Some("FreshFile".to_string())
         );
+
+        // And when native is failing, reading AND deleting an account backed by a fallback file
+        // still succeed without erroring on headless systems.
+        native.set_failing(true);
+        assert_eq!(
+            name_of(load_account_secret_with(&native, &data, StoreMode::Auto, &id).unwrap()),
+            Some("FreshFile".to_string())
+        );
+        delete_account_secret_with(&native, &data, StoreMode::Auto, &id).unwrap();
+        assert!(!path.exists());
     }
 
     #[test]
@@ -953,15 +983,48 @@ mod tests {
     }
 
     #[test]
-    fn auto_load_is_signed_out_while_native_fails_and_there_is_no_file() {
+    fn auto_load_propagates_native_error_for_registered_account_while_legacy_probe_tolerates_it() {
         let dir = TempDir::new();
         let data = dir.data_dir();
         let id = AccountId::new("123456789").unwrap();
+        let failing = MockNative::failing();
 
+        let err = load_account_secret_with(&failing, &data, StoreMode::Auto, &id)
+            .expect_err("registered account load must propagate native keyring error");
+        assert!(err.to_string().contains("account:123456789"));
+        assert!(err.to_string().contains("keyring is locked"));
+
+        let del_err = delete_account_secret_with(&failing, &data, StoreMode::Auto, &id)
+            .expect_err("registered account delete without fallback file must propagate error");
+        assert!(del_err.to_string().contains("account:123456789"));
+
+        // Legacy probe and cleanup remain tolerant on headless environments without Secret Service.
         assert!(
-            load_account_secret_with(&MockNative::failing(), &data, StoreMode::Auto, &id)
+            load_legacy_account_with(&failing, &data, StoreMode::Auto)
                 .unwrap()
                 .is_none()
+        );
+        delete_legacy_account_with(&failing, &data, StoreMode::Auto).unwrap();
+
+        // Corrupt JSON errors include the exact source context (keyring key or file path).
+        let corrupt_native = MockNative::default();
+        corrupt_native.insert_raw("account:123456789", "{bad-json");
+        let parse_err = load_account_secret_with(&corrupt_native, &data, StoreMode::Auto, &id)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            parse_err.contains("native keyring entry 'account:123456789'"),
+            "unexpected error: {parse_err}"
+        );
+
+        let path = account_credentials_file(&data, &id);
+        write_file(&path, "{bad-file-json").unwrap();
+        let file_err = load_account_secret_with(&corrupt_native, &data, StoreMode::File, &id)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            file_err.contains(&path.display().to_string()),
+            "unexpected error: {file_err}"
         );
     }
 
@@ -1033,6 +1096,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn top_level_compat_wrappers_delegate_through_account_store() {
         let dir = TempDir::new();
         let account = sample_account("Scoped");

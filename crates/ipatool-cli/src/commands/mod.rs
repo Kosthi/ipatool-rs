@@ -43,6 +43,31 @@ pub async fn reauth_or_fail(
     Ok(new_account)
 }
 
+/// Maps a re-authentication [`anyhow::Error`] into a [`ClientError`] for resumable download URL
+/// refresh callbacks:
+/// - preserves [`StoreError`] variants (fatal auth/license errors abort immediately; transient store
+///   errors remain retryable);
+/// - keeps transient HTTP failures retryable (`UnexpectedResponse`);
+/// - turns permanent local/credential failures (missing password, revoked account, locked keyring)
+///   into fatal `ReauthFailed` errors with the underlying cause chain preserved.
+pub(crate) fn map_reauth_error_for_refresh(err: anyhow::Error) -> ClientError {
+    for cause in err.chain() {
+        if let Some(ClientError::Store(store_err)) = cause.downcast_ref::<ClientError>() {
+            return ClientError::Store(store_err.clone());
+        }
+        if let Some(store_err) = cause.downcast_ref::<StoreError>() {
+            return ClientError::Store(store_err.clone());
+        }
+        if cause
+            .downcast_ref::<ClientError>()
+            .is_some_and(|ce| matches!(ce, ClientError::Http(_)))
+        {
+            return ClientError::UnexpectedResponse(format!("{err:#}"));
+        }
+    }
+    ClientError::ReauthFailed(format!("{err:#}"))
+}
+
 /// Runs a purchase for an app, allowing at most one re-authentication and one
 /// opt-in acceptance of Apple's terms across the whole flow.
 #[allow(clippy::too_many_arguments)]
@@ -381,5 +406,55 @@ mod tests {
         assert!(!super::is_region_or_ownership_error(&anyhow::anyhow!(
             "either --bundle-identifier or --app-id is required"
         )));
+    }
+
+    #[test]
+    fn map_reauth_error_for_refresh_preserves_fatal_store_errors_and_real_cause_chain() {
+        use ipatool_core::error::{IpaError, StoreError};
+
+        for fatal in [
+            StoreError::InvalidCredentials,
+            StoreError::AuthCodeRequired,
+            StoreError::AccountDisabled,
+            StoreError::TermsAcceptanceRequired,
+        ] {
+            let expected = fatal.to_string();
+            let err =
+                anyhow::Error::new(ClientError::Store(fatal)).context("re-authentication failed");
+            let mapped = super::map_reauth_error_for_refresh(err);
+            assert!(mapped.is_unrecoverable_auth());
+            assert_eq!(mapped.to_string(), expected);
+        }
+
+        // Permanent local/credential failures become fatal `ReauthFailed` with real cause preserved.
+        let no_pw = anyhow::Error::new(ClientError::UnexpectedResponse(
+            "no stored password for re-auth".into(),
+        ))
+        .context("re-authentication failed");
+        let mapped_no_pw = super::map_reauth_error_for_refresh(no_pw);
+        assert!(mapped_no_pw.is_unrecoverable_auth());
+        assert!(
+            mapped_no_pw
+                .to_string()
+                .contains("no stored password for re-auth"),
+            "unexpected mapped error: {mapped_no_pw}"
+        );
+
+        let revoked = anyhow::Error::new(IpaError::Credential(
+            "account '1001' is no longer registered".into(),
+        ))
+        .context("failed to store refreshed credentials");
+        let mapped_revoked = super::map_reauth_error_for_refresh(revoked);
+        assert!(mapped_revoked.is_unrecoverable_auth());
+        assert!(mapped_revoked.to_string().contains("no longer registered"));
+
+        // Transient store errors stay retryable.
+        for transient in [StoreError::TemporarilyUnavailable, StoreError::RateLimited] {
+            let err = anyhow::Error::new(ClientError::Store(transient))
+                .context("re-authentication failed");
+            let mapped = super::map_reauth_error_for_refresh(err);
+            assert!(!mapped.is_unrecoverable_auth());
+            assert!(!mapped.is_token_expired());
+        }
     }
 }

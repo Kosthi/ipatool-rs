@@ -103,11 +103,7 @@ pub fn inspect_ipa(path: &Path) -> Result<IpaMetadata, IpaError> {
         .unwrap_or(&app_folder_stem)
         .to_string();
 
-    let apple_id = itunes_dict.as_ref().and_then(|d| {
-        non_empty_str(d, "apple-id")
-            .or_else(|| non_empty_str(d, "userName"))
-            .map(String::from)
-    });
+    let apple_id = itunes_dict.as_ref().and_then(apple_id_from_itunes_dict);
 
     let external_version_id = itunes_dict
         .as_ref()
@@ -129,57 +125,43 @@ pub fn inspect_ipa(path: &Path) -> Result<IpaMetadata, IpaError> {
     })
 }
 
-/// Reads the `apple-id` string from `iTunesMetadata.plist` inside an `.ipa` archive.
+/// Reads the `apple-id` (or fallback `userName`) string from `iTunesMetadata.plist` inside an `.ipa` archive.
 ///
-/// Matches both the archive entry name (`iTunesMetadata.plist`) and dictionary key
-/// (`apple-id`) case-insensitively, trims surrounding whitespace, and returns `None`
-/// when the file is missing, unreadable, malformed, or lacks a non-empty `apple-id`.
+/// Looks up `iTunesMetadata.plist` in `O(1)` via the ZIP central directory, trims surrounding
+/// whitespace, and returns `None` when the file is missing, unreadable, malformed, or lacks an
+/// Apple ID field.
 pub fn read_ipa_apple_id(path: &Path) -> Option<String> {
     let file = std::fs::File::open(path).ok()?;
     let mut zip = zip::ZipArchive::new(file).ok()?;
+    let dict = read_plist_dict(&mut zip, "iTunesMetadata.plist").ok()?;
+    apple_id_from_itunes_dict(&dict)
+}
 
-    let mut buf = Vec::new();
-    if let Ok(entry) = zip.by_name("iTunesMetadata.plist") {
-        entry.take(8 * 1024 * 1024).read_to_end(&mut buf).ok()?;
-    } else {
-        let mut found_idx = None;
-        for i in 0..zip.len() {
-            if let Ok(entry) = zip.by_index_raw(i)
-                && entry.name().eq_ignore_ascii_case("iTunesMetadata.plist")
-            {
-                found_idx = Some(i);
-                break;
-            }
-        }
-        let idx = found_idx?;
-        zip.by_index(idx)
-            .ok()?
-            .take(8 * 1024 * 1024)
-            .read_to_end(&mut buf)
-            .ok()?;
-    }
-
-    let dict: plist::Dictionary = plist::from_bytes(&buf).ok()?;
-    let raw = dict
-        .get("apple-id")
+fn apple_id_from_itunes_dict(dict: &plist::Dictionary) -> Option<String> {
+    non_empty_str(dict, "apple-id")
+        .or_else(|| non_empty_str(dict, "userName"))
         .or_else(|| {
             dict.iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("apple-id"))
-                .map(|(_, v)| v)
+                .find(|(k, _)| {
+                    k.eq_ignore_ascii_case("apple-id") || k.eq_ignore_ascii_case("userName")
+                })
+                .and_then(|(_, v)| v.as_string())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
         })
-        .and_then(|v| v.as_string())?;
-
-    let trimmed = raw.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
+        .map(String::from)
 }
 
 fn read_plist_dict(
     zip: &mut zip::ZipArchive<std::fs::File>,
     entry_name: &str,
 ) -> Result<plist::Dictionary, String> {
-    let mut entry = zip.by_name(entry_name).map_err(|e| e.to_string())?;
+    let entry = zip.by_name(entry_name).map_err(|e| e.to_string())?;
     let mut buf = Vec::new();
-    entry.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+    entry
+        .take(8 * 1024 * 1024)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
     plist::from_bytes(&buf).map_err(|e| e.to_string())
 }
 
@@ -375,6 +357,30 @@ mod tests {
         assert_eq!(
             crate::ipa::read_ipa_apple_id(&base.join("nonexistent.ipa")),
             None
+        );
+
+        // 5. Fallback to `userName` when `apple-id` is absent.
+        let username_ipa = base.join("username_fallback.ipa");
+        {
+            let mut zip_buf = std::io::Cursor::new(Vec::new());
+            {
+                let mut zip = zip::ZipWriter::new(&mut zip_buf);
+                let mut meta = plist::Dictionary::new();
+                meta.insert(
+                    "userName".into(),
+                    plist::Value::String(" fallback@example.jp ".into()),
+                );
+                let mut plist_bytes = Vec::new();
+                plist::to_writer_binary(&mut plist_bytes, &meta).unwrap();
+                zip.start_file("iTunesMetadata.plist", opts).unwrap();
+                zip.write_all(&plist_bytes).unwrap();
+                zip.finish().unwrap();
+            }
+            std::fs::write(&username_ipa, zip_buf.into_inner()).unwrap();
+        }
+        assert_eq!(
+            crate::ipa::read_ipa_apple_id(&username_ipa).as_deref(),
+            Some("fallback@example.jp")
         );
 
         let _ = std::fs::remove_dir_all(&base);

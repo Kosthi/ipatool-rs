@@ -192,10 +192,6 @@ impl AppleClient {
         cookie_jar::save_cookie_store(&self.cookie_store, path)
     }
 
-    pub fn save_cookies_to(&self, path: &Path) -> Result<(), ClientError> {
-        self.save_cookies(path)
-    }
-
     pub fn adi_state_dir(&self) -> &Path {
         &self.adi_state_dir
     }
@@ -406,7 +402,7 @@ mod tests {
         assert!(!client_b.has_custom_amd());
 
         // Cookie jars remain isolated between `client_a` and `client_b`.
-        client_a.save_cookies_to(&cookie_a).unwrap();
+        client_a.save_cookies(&cookie_a).unwrap();
         assert!(cookie_a.is_file());
         assert!(!cookie_b.exists());
 

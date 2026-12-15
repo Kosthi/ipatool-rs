@@ -265,7 +265,7 @@ final class AppStoreModel: ObservableObject {
         }
 
         let platform = app.platform
-        let taskKey = "\(app.id)-\(platform)-\(externalVersionId ?? "latest")"
+        let taskKey = "\(activeAccount.id)-\(app.id)-\(platform)-\(externalVersionId ?? "latest")"
         if let existingIdx = activeDownloads.firstIndex(where: { $0.id == taskKey }) {
             selectedTab = .downloads
             if activeDownloads[existingIdx].isResumable {

@@ -12,7 +12,7 @@ use tracing_subscriber::EnvFilter;
 use ipatool_core::account_store::AccountStore;
 use ipatool_core::client::AppleClient;
 use ipatool_core::guid;
-use ipatool_core::model::{Account, AccountMetadata, Platform, ProfileAlias};
+use ipatool_core::model::{Account, AccountId, AccountMetadata, Platform, ProfileAlias};
 
 use output::OutputFormat;
 
@@ -49,6 +49,7 @@ enum Commands {
         limit: u32,
         #[arg(short = 'p', long, default_value = "iphone")]
         platform: Platform,
+        /// Two-letter App Store country code (e.g. US, JP, CN); defaults to the selected/active account's storefront, or US when signed out
         #[arg(long)]
         country: Option<String>,
     },
@@ -232,6 +233,35 @@ async fn main() -> Result<()> {
             )
             .await;
         }
+        Commands::Search {
+            term,
+            limit,
+            platform,
+            country,
+        } => {
+            let data_dir = data_dir();
+            std::fs::create_dir_all(&data_dir).ok();
+            let explicit_country = country.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let (resolved_country, current_account_id, saved_accounts) = resolve_search_context(
+                &data_dir,
+                explicit_country,
+                effective_global_account,
+                AccountStore::open_in,
+            )?;
+            let client = build_client(&data_dir, None)?;
+            return commands::search::search(
+                &client,
+                &saved_accounts,
+                current_account_id.as_ref(),
+                &term,
+                limit,
+                platform,
+                &resolved_country,
+                explicit_country.is_some() || account_from_cli,
+                cli.format,
+            )
+            .await;
+        }
         _ => {}
     }
 
@@ -249,6 +279,9 @@ async fn main() -> Result<()> {
                 no_switch,
             } => {
                 let parsed_alias = alias.as_deref().map(ProfileAlias::new).transpose()?;
+                if let Some(ref wanted_alias) = parsed_alias {
+                    commands::auth::ensure_login_alias_available(&store, &email, wanted_alias)?;
+                }
                 // Isolate session cookies during login: only preload an existing cookie jar if
                 // this email is already registered; otherwise start with an empty in-memory jar
                 // so signing into a new account never pollutes another active account's cookies.
@@ -305,33 +338,6 @@ async fn main() -> Result<()> {
                 )?;
             }
         },
-        Commands::Search {
-            term,
-            limit,
-            platform,
-            country,
-        } => {
-            let explicit_country = country
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty());
-            let resolved_country =
-                resolve_search_country(country.as_deref(), effective_global_account, &store)?;
-            let current_account_id = store.resolve(effective_global_account).ok().map(|m| m.id);
-            let client = build_client(&data_dir, None)?;
-            commands::search::search(
-                &client,
-                &store,
-                current_account_id.as_ref(),
-                &term,
-                limit,
-                platform,
-                &resolved_country,
-                explicit_country || account_from_cli,
-                cli.format,
-            )
-            .await?;
-        }
         Commands::Purchase {
             bundle_identifier,
             platform,
@@ -352,7 +358,7 @@ async fn main() -> Result<()> {
                 cli.format,
             )
             .await?;
-            client.save_cookies_to(&cookie_path).ok();
+            client.save_cookies(&cookie_path).ok();
         }
         Commands::Download {
             bundle_identifier,
@@ -381,7 +387,7 @@ async fn main() -> Result<()> {
                 account_from_cli,
             )
             .await?;
-            client.save_cookies_to(&cookie_path).ok();
+            client.save_cookies(&cookie_path).ok();
         }
         Commands::Version { action } => {
             let (meta, account, cookie_path, mut client) =
@@ -427,9 +433,12 @@ async fn main() -> Result<()> {
                     .await?;
                 }
             }
-            client.save_cookies_to(&cookie_path).ok();
+            client.save_cookies(&cookie_path).ok();
         }
-        Commands::Install { .. } | Commands::Completions { .. } | Commands::CompleteAccounts => {
+        Commands::Search { .. }
+        | Commands::Install { .. }
+        | Commands::Completions { .. }
+        | Commands::CompleteAccounts => {
             unreachable!()
         }
     }
@@ -473,6 +482,46 @@ fn prepare_authenticated_session(
     let cookie_path = store.cookie_path_for(&meta.id);
     let client = build_client(data_dir, Some(&cookie_path))?;
     Ok((meta, account, cookie_path, client))
+}
+
+fn resolve_search_context<F>(
+    data_dir: &Path,
+    explicit_country: Option<&str>,
+    account_selector: Option<&str>,
+    open_store: F,
+) -> Result<(String, Option<AccountId>, Vec<AccountMetadata>)>
+where
+    F: FnOnce(&Path) -> std::result::Result<AccountStore, ipatool_core::error::IpaError>,
+{
+    let explicit_country = explicit_country.map(str::trim).filter(|s| !s.is_empty());
+    let account_selector = account_selector.map(str::trim).filter(|s| !s.is_empty());
+
+    match (explicit_country, account_selector) {
+        // Explicit `--country` without `--account` / `IPATOOL_ACCOUNT`: skip opening AccountStore.
+        (Some(cc), None) => Ok((cc.to_string(), None, Vec::new())),
+        (_, Some(sel)) => {
+            let store = open_store(data_dir).context("failed to open account store")?;
+            let meta = store.resolve(Some(sel))?;
+            let cc = explicit_country
+                .or_else(|| meta.country_code())
+                .unwrap_or("US")
+                .to_string();
+            Ok((cc, Some(meta.id), store.list()))
+        }
+        (None, None) => match open_store(data_dir) {
+            Ok(store) => {
+                let cc = resolve_search_country(None, None, &store)?;
+                let cur_id = store.resolve(None).ok().map(|m| m.id);
+                Ok((cc, cur_id, store.list()))
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "failed to open account store, defaulting search country to US: {err}"
+                );
+                Ok(("US".to_string(), None, Vec::new()))
+            }
+        },
+    }
 }
 
 fn resolve_search_country(
@@ -711,6 +760,42 @@ mod tests {
         assert_eq!(
             resolve_search_country(Some("CN"), Some("uk"), &store).unwrap(),
             "CN"
+        );
+
+        // Corrupt `accounts.json`:
+        // 1. Explicit `--country` without `--account` never opens `AccountStore`.
+        std::fs::write(dir.join("accounts.json"), b"{corrupt").unwrap();
+        let opened = std::cell::Cell::new(false);
+        let (cc_explicit, cur_explicit, list_explicit) =
+            resolve_search_context(&dir, Some("JP"), None, |d| {
+                opened.set(true);
+                AccountStore::open_in_with_mode(d, ipatool_core::credential::StoreMode::File)
+            })
+            .unwrap();
+        assert!(
+            !opened.get(),
+            "explicit --country must not open AccountStore"
+        );
+        assert_eq!(cc_explicit, "JP");
+        assert!(cur_explicit.is_none());
+        assert!(list_explicit.is_empty());
+
+        // 2. Inferred default country degrades gracefully to `"US"` + empty account list on corrupt store.
+        let (cc_fallback, cur_fallback, list_fallback) =
+            resolve_search_context(&dir, None, None, |d| {
+                AccountStore::open_in_with_mode(d, ipatool_core::credential::StoreMode::File)
+            })
+            .unwrap();
+        assert_eq!(cc_fallback, "US");
+        assert!(cur_fallback.is_none());
+        assert!(list_fallback.is_empty());
+
+        // 3. Explicit `--account` still surfaces the store error instead of silently ignoring `--account`.
+        assert!(
+            resolve_search_context(&dir, None, Some("uk"), |d| {
+                AccountStore::open_in_with_mode(d, ipatool_core::credential::StoreMode::File)
+            })
+            .is_err()
         );
 
         let _ = std::fs::remove_dir_all(&dir);

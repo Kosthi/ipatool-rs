@@ -96,11 +96,9 @@ impl CliSandbox {
             .upsert_login(&acc, parsed_alias, set_active)
             .expect("seed account");
         let cookie_path = store.cookie_path_for(&outcome.metadata.id);
-        ipatool_core::fs_util::write_private_atomic(
-            &cookie_path,
-            format!("[{{\"dsid\":\"{dsid}\"}}]").as_bytes(),
-        )
-        .expect("seed cookies");
+        let jar = ipatool_core::client::cookie_jar::new_cookie_store(None).expect("new cookie jar");
+        ipatool_core::client::cookie_jar::save_cookie_store(&jar, &cookie_path)
+            .expect("seed cookies");
     }
 }
 
@@ -205,6 +203,18 @@ fn v040_legacy_single_account_credentials_and_cookies_migrate_lazily_and_never_l
         for path in [sb.data_dir().join("accounts.json"), new_cred, new_cookie] {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600, "expected 0600 on {}", path.display());
+        }
+        for dir_path in [
+            sb.data_dir().join("accounts"),
+            sb.data_dir().join("accounts").join("192837465"),
+        ] {
+            let mode = std::fs::metadata(&dir_path).unwrap().permissions().mode();
+            assert_eq!(
+                mode & 0o777,
+                0o700,
+                "expected 0700 on {}",
+                dir_path.display()
+            );
         }
     }
 
@@ -621,9 +631,12 @@ fn four_level_account_resolution_precedence() {
         &[("IPATOOL_ACCOUNT", "env-acc")],
     );
     assert!(rev_pos.status.success());
+    let rev_pos_json: serde_json::Value = serde_json::from_str(&stdout_str(&rev_pos)).unwrap();
+    assert_eq!(rev_pos_json["revoked_id"], "4004");
+    assert_eq!(rev_pos_json["was_active"], false);
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&stdout_str(&rev_pos)).unwrap()["revoked_id"],
-        "4004"
+        rev_pos_json["active_account_id"], "1001",
+        "revoking a non-active account must still report the unchanged active_account_id"
     );
     assert!(sb.run(&["auth", "info", "flag-acc"]).status.success());
     assert!(sb.run(&["auth", "info", "env-acc"]).status.success());
@@ -722,4 +735,83 @@ fn completions_scripts_and_hidden_dynamic_account_completer_work_and_never_leak_
     assert!(corrupt_out.status.success());
     assert!(stdout_str(&corrupt_out).is_empty());
     assert!(stderr_str(&corrupt_out).is_empty());
+
+    // Meanwhile normal CLI account commands (`auth list`) still fail directly on corrupt `accounts.json`.
+    let corrupt_list = sb.run(&["auth", "list"]);
+    assert!(!corrupt_list.status.success());
+}
+
+#[test]
+fn auth_login_preflights_alias_conflict_before_password_prompt_and_allows_country_code_alias() {
+    let sb = CliSandbox::new("login-alias-preflight");
+    // Alice has US storefront (`143441-1,29`) with alias `"work"` (NOT `"us"`).
+    sb.seed_account(
+        "1001",
+        "Alice@Example.com",
+        "Alice US",
+        "143441-1,29",
+        Some("work"),
+        true,
+    );
+
+    // 1. Conflicting alias `"WORK"` for a different email fails BEFORE password check!
+    let conflict = sb.run(&[
+        "auth",
+        "login",
+        "--email",
+        "bob@example.com",
+        "--alias",
+        "WORK",
+        "--non-interactive",
+    ]);
+    assert!(!conflict.status.success());
+    let conflict_err = stderr_str(&conflict);
+    assert!(
+        conflict_err.contains("already in use by Alice@Example.com"),
+        "expected immediate alias conflict error, got: {conflict_err}"
+    );
+    assert!(!conflict_err.contains("password required"));
+
+    // 2. Re-logging into the SAME email (`alice@example.com`) with its own alias `"work"` passes
+    //    alias preflight (stopping only at the non-interactive password prompt).
+    let same_email = sb.run(&[
+        "auth",
+        "login",
+        "--email",
+        "alice@example.com",
+        "--alias",
+        "work",
+        "--non-interactive",
+    ]);
+    assert!(!same_email.status.success());
+    assert!(
+        stderr_str(&same_email).contains("password required in non-interactive mode"),
+        "same email must pass alias preflight, got: {}",
+        stderr_str(&same_email)
+    );
+
+    // 3. Passing `--alias us` when Alice is a US account WITHOUT alias `"us"` must NOT be falsely
+    //    rejected as a conflict (proves `store.resolve(Some("us"))` is not used).
+    let country_alias = sb.run(&[
+        "auth",
+        "login",
+        "--email",
+        "bob@example.com",
+        "--alias",
+        "us",
+        "--non-interactive",
+    ]);
+    assert!(!country_alias.status.success());
+    assert!(
+        stderr_str(&country_alias).contains("password required in non-interactive mode"),
+        "country-code alias 'us' must pass alias preflight, got: {}",
+        stderr_str(&country_alias)
+    );
+
+    // 4. `ipatool search --help` documents `--country` inheriting active/selected storefront or US.
+    let search_help = sb.run(&["search", "--help"]);
+    assert!(search_help.status.success());
+    let search_help_text = stdout_str(&search_help);
+    assert!(search_help_text.contains("--country"));
+    assert!(search_help_text.contains("storefront"));
 }

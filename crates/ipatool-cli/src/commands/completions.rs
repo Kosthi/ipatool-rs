@@ -90,35 +90,155 @@ const BASH_COMPLETION: &str = r#"_ipatool_accounts() {
     "$bin" __complete-accounts 2>/dev/null
 }
 
+_ipatool_ltrim_wordbreaks() {
+    local token="$1"
+    local wb="${COMP_WORDBREAKS-}"
+    if [[ -z "$token" || -z "$wb" ]]; then
+        return 0
+    fi
+    local i=${#token} ch prefix=""
+    while [[ $i -gt 0 ]]; do
+        ((i -= 1))
+        ch="${token:$i:1}"
+        if [[ "$wb" == *"$ch"* ]]; then
+            prefix="${token:0:$((i + 1))}"
+            break
+        fi
+    done
+    if [[ -n "$prefix" ]]; then
+        local idx=0
+        while [[ $idx -lt ${#COMPREPLY[@]} ]]; do
+            COMPREPLY[$idx]="${COMPREPLY[$idx]#"$prefix"}"
+            ((idx += 1))
+        done
+    fi
+}
+
 _ipatool() {
     local cur prev words cword
     if declare -F _init_completion >/dev/null 2>&1; then
-        _init_completion -n : || return
+        _init_completion -s -n : || return
     else
         COMPREPLY=()
-        cur="${COMP_WORDS[COMP_CWORD]}"
-        prev="${COMP_WORDS[COMP_CWORD-1]}"
         words=("${COMP_WORDS[@]}")
         cword=$COMP_CWORD
+        cur="${words[cword]}"
+        prev=""
+        if [[ $cword -ge 1 ]]; then
+            prev="${words[cword-1]}"
+        fi
+    fi
+
+    local raw_len=${#words[@]} idx=0 merge_next=0 need_rejoin=0
+    while [[ $idx -lt $raw_len ]]; do
+        if [[ "${words[$idx]}" == "@" ]]; then
+            need_rejoin=1
+            break
+        fi
+        ((idx += 1))
+    done
+    if [[ $need_rejoin -eq 1 ]]; then
+        local -a merged=()
+        local new_cword=$cword last=-1 w_tok
+        idx=0
+        while [[ $idx -lt $raw_len ]]; do
+            w_tok="${words[$idx]}"
+            if [[ "$w_tok" == "@" && $last -ge 0 && "${merged[$last]}" != "=" && ( -z "${COMP_LINE-}" || "${COMP_LINE}" == *"${merged[$last]}@"* ) ]]; then
+                merged[$last]="${merged[$last]}@"
+                merge_next=1
+                if [[ $idx -eq $cword ]]; then
+                    new_cword=$last
+                fi
+            elif [[ $merge_next -eq 1 && -n "$w_tok" && ( -z "${COMP_LINE-}" || "${COMP_LINE}" == *"${merged[$last]}${w_tok}"* ) ]]; then
+                merged[$last]="${merged[$last]}${w_tok}"
+                merge_next=0
+                if [[ $idx -eq $cword ]]; then
+                    new_cword=$last
+                fi
+            else
+                merge_next=0
+                last=${#merged[@]}
+                merged[$last]="$w_tok"
+                if [[ $idx -eq $cword ]]; then
+                    new_cword=$last
+                fi
+            fi
+            ((idx += 1))
+        done
+        words=("${merged[@]}")
+        cword=$new_cword
+        cur="${words[cword]}"
+        prev=""
+        if [[ $cword -ge 1 ]]; then
+            prev="${words[cword-1]}"
+        fi
+    fi
+
+    if [[ "$cur" == "=" ]]; then
+        cur=""
+        if [[ $cword -ge 1 ]]; then
+            prev="${words[cword-1]}"
+        fi
+    elif [[ "$prev" == "=" ]]; then
+        if [[ $cword -ge 2 ]]; then
+            prev="${words[cword-2]}"
+        fi
     fi
 
     local global_opts="--account --format --verbose --non-interactive --help --version -h -V"
     local platforms="iphone ipad tvos macos visionos"
     local formats="text json"
 
+    local cmd="" subcmd="" pos_args=0 i=1
+    while [[ $i -lt $cword ]]; do
+        local w="${words[$i]}"
+        case "$w" in
+            --account|--format|-p|--platform|-o|--output|--country|-l|--limit|-b|--bundle-identifier|-i|--app-id|--version-id|--email|--password|--auth-code|--alias|--host|--port)
+                if [[ $((i + 1)) -lt $cword && "${words[i+1]}" == "=" ]]; then
+                    ((i += 3))
+                else
+                    ((i += 2))
+                fi
+                continue
+                ;;
+            --*=*)
+                ((i += 1))
+                continue
+                ;;
+            -*)
+                ((i += 1))
+                continue
+                ;;
+        esac
+        if [[ -z "$cmd" ]]; then
+            cmd="$w"
+        elif [[ ( "$cmd" == "auth" || "$cmd" == "version" ) && -z "$subcmd" ]]; then
+            subcmd="$w"
+        else
+            ((pos_args += 1))
+        fi
+        ((i += 1))
+    done
+
     case "$prev" in
         --account)
             local accs
             accs="$(_ipatool_accounts)"
             COMPREPLY=( $(compgen -W "$accs" -- "$cur") )
-            declare -F __ltrim_colon_completions >/dev/null 2>&1 && __ltrim_colon_completions "$cur"
+            _ipatool_ltrim_wordbreaks "$cur"
             return 0
             ;;
         --format)
             COMPREPLY=( $(compgen -W "$formats" -- "$cur") )
             return 0
             ;;
-        -p|--platform)
+        -p)
+            if [[ "$cmd" != "install" ]]; then
+                COMPREPLY=( $(compgen -W "$platforms" -- "$cur") )
+            fi
+            return 0
+            ;;
+        --platform)
             COMPREPLY=( $(compgen -W "$platforms" -- "$cur") )
             return 0
             ;;
@@ -131,34 +251,36 @@ _ipatool() {
             ;;
     esac
 
-    if [[ "$cur" == --account=* ]]; then
-        local prefix="${cur#--account=}"
-        local accs
-        accs="$(_ipatool_accounts)"
-        COMPREPLY=( $(compgen -W "$accs" -- "$prefix") )
-        return 0
-    fi
-
-    local cmd="" subcmd="" i=1
-    while [[ $i -lt $cword ]]; do
-        local w="${words[$i]}"
-        case "$w" in
-            --account|--format|-p|--platform|-o|--output|--country|-l|--limit|-b|--bundle-identifier|-i|--app-id|--version-id|--email|--password|--auth-code|--alias|--host|--port)
-                ((i += 2))
-                continue
-                ;;
-            -*)
-                ((i += 1))
-                continue
-                ;;
-        esac
-        if [[ -z "$cmd" ]]; then
-            cmd="$w"
-        elif [[ -z "$subcmd" ]]; then
-            subcmd="$w"
-        fi
-        ((i += 1))
-    done
+    case "$cur" in
+        --account=*)
+            local prefix="${cur#--account=}" accs m
+            accs="$(_ipatool_accounts)"
+            COMPREPLY=()
+            for m in $(compgen -W "$accs" -- "$prefix"); do
+                COMPREPLY[${#COMPREPLY[@]}]="--account=$m"
+            done
+            _ipatool_ltrim_wordbreaks "$cur"
+            return 0
+            ;;
+        --format=*)
+            local prefix="${cur#--format=}" m
+            COMPREPLY=()
+            for m in $(compgen -W "$formats" -- "$prefix"); do
+                COMPREPLY[${#COMPREPLY[@]}]="--format=$m"
+            done
+            _ipatool_ltrim_wordbreaks "$cur"
+            return 0
+            ;;
+        --platform=*)
+            local prefix="${cur#--platform=}" m
+            COMPREPLY=()
+            for m in $(compgen -W "$platforms" -- "$prefix"); do
+                COMPREPLY[${#COMPREPLY[@]}]="--platform=$m"
+            done
+            _ipatool_ltrim_wordbreaks "$cur"
+            return 0
+            ;;
+    esac
 
     if [[ -z "$cmd" ]]; then
         local cmds="auth search purchase download version install completions help"
@@ -182,28 +304,31 @@ _ipatool() {
                 switch|use|info)
                     if [[ "$cur" == -* ]]; then
                         COMPREPLY=( $(compgen -W "$global_opts" -- "$cur") )
-                    else
+                    elif [[ $pos_args -eq 0 ]]; then
                         local accs
                         accs="$(_ipatool_accounts)"
                         COMPREPLY=( $(compgen -W "$accs" -- "$cur") )
+                        _ipatool_ltrim_wordbreaks "$cur"
                     fi
                     ;;
                 alias)
                     if [[ "$cur" == -* ]]; then
                         COMPREPLY=( $(compgen -W "--unset $global_opts" -- "$cur") )
-                    else
+                    elif [[ $pos_args -eq 0 ]]; then
                         local accs
                         accs="$(_ipatool_accounts)"
                         COMPREPLY=( $(compgen -W "$accs" -- "$cur") )
+                        _ipatool_ltrim_wordbreaks "$cur"
                     fi
                     ;;
                 revoke|logout)
                     if [[ "$cur" == -* ]]; then
                         COMPREPLY=( $(compgen -W "--all $global_opts" -- "$cur") )
-                    else
+                    elif [[ $pos_args -eq 0 ]]; then
                         local accs
                         accs="$(_ipatool_accounts)"
                         COMPREPLY=( $(compgen -W "$accs" -- "$cur") )
+                        _ipatool_ltrim_wordbreaks "$cur"
                     fi
                     ;;
             esac
@@ -661,5 +786,124 @@ mod tests {
         assert!(collect_account_candidates_from_json("").is_empty());
         assert!(collect_account_candidates_from_json("{invalid").is_empty());
         assert!(collect_account_candidates_from_json("{}").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_completion_script_syntax_and_interactive_wordbreak_cases_work() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let script = completion_script(Shell::Bash);
+
+        // 1. Validate `bash -n` syntax check.
+        let mut syntax = Command::new("bash")
+            .arg("-n")
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn bash -n");
+        syntax
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        let syntax_out = syntax.wait_with_output().unwrap();
+        assert!(
+            syntax_out.status.success(),
+            "bash -n failed: {}",
+            String::from_utf8_lossy(&syntax_out.stderr)
+        );
+
+        // 2. Exercise `_ipatool` across real Bash 3.2+ COMP_WORDBREAKS (`@` and `=` wordbreaks),
+        //    both without `_init_completion` and with a simulated `_init_completion`.
+        let harness = format!(
+            r#"set -eu
+{script}
+_ipatool_accounts() {{
+    printf '%s\n' jp us alice@example.com bob@example.jp
+}}
+export COMP_WORDBREAKS=$' \t\n"\'@><=;|&(:'
+
+run_case() {{
+    local line="$1"
+    shift
+    COMP_LINE="$line"
+    COMP_POINT=${{#line}}
+    COMP_WORDS=("$@")
+    COMP_CWORD=$(( ${{#COMP_WORDS[@]}} - 1 ))
+    COMPREPLY=()
+    _ipatool
+    printf '%s\n' "${{COMPREPLY[*]}}"
+}}
+
+check_suite() {{
+    # Email completion after `@` trims up to `@` so readline never duplicates `alice@`
+    [[ "$(run_case 'ipatool auth switch alice@ex' ipatool auth switch alice @ ex)" == "example.com" ]]
+    [[ "$(run_case 'ipatool auth switch alice@' ipatool auth switch alice @)" == "example.com" ]]
+    [[ "$(run_case 'ipatool --account alice@ex' ipatool --account alice @ ex)" == "example.com" ]]
+
+    # `--account=<TAB>` and `--account=alice@ex<TAB>`
+    [[ "$(run_case 'ipatool --account=' ipatool --account '=')" == "jp us alice@example.com bob@example.jp" ]]
+    [[ "$(run_case 'ipatool --account=u' ipatool --account '=' u)" == "us" ]]
+    [[ "$(run_case 'ipatool --account=alice@ex' ipatool --account '=' alice @ ex)" == "example.com" ]]
+
+    # Subcommand scan across `--opt = val` and `--opt=alice@example.com`
+    local auth_cmds
+    auth_cmds="$(run_case 'ipatool --account=us auth ' ipatool --account '=' us auth '')"
+    [[ " $auth_cmds " == *" switch "* && " $auth_cmds " == *" login "* ]]
+    auth_cmds="$(run_case 'ipatool --account=alice@example.com auth ' ipatool --account '=' alice @ example.com auth '')"
+    [[ " $auth_cmds " == *" revoke "* ]]
+
+    # `-p` completes platforms for `search`/`download`, NOT for `install` (`install -p` is `--port`)
+    [[ "$(run_case 'ipatool search demo -p ' ipatool search demo -p '')" == "iphone ipad tvos macos visionos" ]]
+    [[ "$(run_case 'ipatool install app.ipa -p ' ipatool install app.ipa -p '')" == "" ]]
+
+    # `auth alias`: 1st positional arg completes accounts; 2nd positional arg does NOT
+    [[ "$(run_case 'ipatool auth alias ' ipatool auth alias '')" == "jp us alice@example.com bob@example.jp" ]]
+    [[ "$(run_case 'ipatool auth alias us ' ipatool auth alias us '')" == "" ]]
+    [[ "$(run_case 'ipatool auth alias alice@example.com ' ipatool auth alias alice @ example.com '')" == "" ]]
+    local alias_flags
+    alias_flags="$(run_case 'ipatool auth alias us --u' ipatool auth alias us --u)"
+    [[ "$alias_flags" == "--unset" ]]
+}}
+
+# Mode A: fallback path (no `_init_completion`)
+check_suite
+
+# Mode B: with `_init_completion` simulated (`_init_completion -s -n :`)
+_init_completion() {{
+    COMPREPLY=()
+    words=("${{COMP_WORDS[@]}}")
+    cword=$COMP_CWORD
+    cur="${{words[cword]}}"
+    prev=""
+    if [[ $cword -ge 1 ]]; then
+        prev="${{words[cword-1]}}"
+    fi
+    if [[ "$cur" == "=" && $cword -ge 1 ]]; then
+        cur=""
+        prev="${{words[cword-1]}}"
+    elif [[ "$prev" == "=" && $cword -ge 2 ]]; then
+        prev="${{words[cword-2]}}"
+    fi
+    return 0
+}}
+check_suite
+"#
+        );
+
+        let out = Command::new("bash")
+            .arg("-c")
+            .arg(&harness)
+            .output()
+            .expect("execute bash completion test suite");
+        assert!(
+            out.status.success(),
+            "bash completion behavioral test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

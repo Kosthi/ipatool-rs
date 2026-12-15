@@ -52,10 +52,43 @@ fn env_dir_override(raw: Option<OsString>) -> Option<PathBuf> {
     raw.filter(|s| !s.is_empty()).map(PathBuf::from)
 }
 
+/// Creates `dir` and any missing parent directories with `0700` permissions on Unix
+/// (without altering permissions of already-existing ancestor directories).
+pub fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        if dir.is_dir() {
+            return Ok(());
+        }
+        let mut missing = Vec::new();
+        let mut cur = Some(dir);
+        while let Some(p) = cur {
+            if p.as_os_str().is_empty() || p.exists() {
+                break;
+            }
+            missing.push(p.to_path_buf());
+            cur = p.parent();
+        }
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(dir)?;
+        for created in &missing {
+            std::fs::set_permissions(created, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
 /// Atomically writes `bytes` to `path` with private permissions (`0600` on Unix).
 ///
-/// Creates parent directories if missing, writes to `.{filename}.{pid}.{seq}.tmp` in the
-/// same directory, flushes with `sync_all`, and renames into place. Cleans up the temporary
+/// Creates parent directories (`0700` on Unix) if missing, writes to `.{filename}.{pid}.{seq}.tmp`
+/// in the same directory, flushes with `sync_all`, and renames into place. Cleans up the temporary
 /// file if any step fails.
 pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let file_name = path.file_name().ok_or_else(|| {
@@ -67,7 +100,7 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(parent_dir) = parent {
-        std::fs::create_dir_all(parent_dir)?;
+        create_private_dir_all(parent_dir)?;
     }
 
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -122,7 +155,7 @@ impl FileLockGuard {
         if let Some(parent) = lock_path.parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent)?;
+            create_private_dir_all(parent)?;
         }
         let mut opts = OpenOptions::new();
         opts.read(true).write(true).create(true).truncate(false);
@@ -238,6 +271,11 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&target).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
+            let parent_mode = std::fs::metadata(dir.join("nested"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(parent_mode & 0o777, 0o700);
         }
 
         let entries: Vec<_> = std::fs::read_dir(dir.join("nested")).unwrap().collect();

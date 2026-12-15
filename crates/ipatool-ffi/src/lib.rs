@@ -186,7 +186,8 @@ impl IpatoolCore {
         let downloads_dir = data_dir.join("downloads");
 
         let machine = generate_machine_identity_in(&data_dir)?;
-        let account_store = AccountStore::open_in_with_mode(&data_dir, credential_mode)?;
+        let account_store =
+            AccountStore::open_recovering_corrupt_in_with_mode(&data_dir, credential_mode)?;
         let shared_amd = SharedAmdState::new();
         let anonymous_client = Arc::new(build_apple_client(
             &machine,
@@ -868,14 +869,14 @@ impl IpatoolCore {
                 .clone()
                 .or_else(|| item.latest_external_version_id());
 
-            let safe_bid = sanitize_filename_component(&resolved_bid);
-            let safe_ver_id = sanitize_filename_component(pinned_ver.as_deref().unwrap_or("latest"));
-            let safe_ver = sanitize_filename_component(meta_ver);
-            let filename = if core_platform == Platform::IPhone {
-                format!("{safe_bid}_{safe_ver_id}_{safe_ver}.{ext}")
-            } else {
-                format!("{safe_bid}_{core_platform}_{safe_ver_id}_{safe_ver}.{ext}")
-            };
+            let filename = format_download_filename(
+                &resolved_bid,
+                &session.account_id,
+                pinned_ver.as_deref(),
+                meta_ver,
+                core_platform,
+                ext,
+            );
 
             let downloads_dir = self.registry.lock().unwrap().downloads_dir().to_path_buf();
             std::fs::create_dir_all(&downloads_dir)?;
@@ -1451,7 +1452,20 @@ fn map_ffi_reauth_error(err: FfiError) -> ClientError {
         FfiError::NotAuthenticated => ClientError::Store(StoreError::SignInRequired),
         FfiError::InvalidCredentials { .. } => ClientError::Store(StoreError::InvalidCredentials),
         FfiError::AuthCodeRequired => ClientError::Store(StoreError::AuthCodeRequired),
-        other => ClientError::UnexpectedResponse(other.to_string()),
+        FfiError::LicenseRequired { .. } => ClientError::Store(StoreError::LicenseNotFound),
+        FfiError::Network { message } => ClientError::UnexpectedResponse(message),
+        FfiError::Store { ref message } if message == &StoreError::AccountDisabled.to_string() => {
+            ClientError::Store(StoreError::AccountDisabled)
+        }
+        FfiError::Store { ref message }
+            if message == &StoreError::TemporarilyUnavailable.to_string() =>
+        {
+            ClientError::Store(StoreError::TemporarilyUnavailable)
+        }
+        FfiError::Store { ref message } if message == &StoreError::RateLimited.to_string() => {
+            ClientError::Store(StoreError::RateLimited)
+        }
+        other => ClientError::ReauthFailed(other.to_string()),
     }
 }
 
@@ -1492,6 +1506,25 @@ fn normalize_country(requested: &str, fallback_account_cc: Option<&str>) -> Stri
         return cc.to_string();
     }
     "US".to_string()
+}
+
+fn format_download_filename(
+    bundle_id: &str,
+    account_id: &AccountId,
+    version_id: Option<&str>,
+    version: &str,
+    platform: Platform,
+    ext: &str,
+) -> String {
+    let safe_bid = sanitize_filename_component(bundle_id);
+    let safe_acc = sanitize_filename_component(account_id.as_str());
+    let safe_ver_id = sanitize_filename_component(version_id.unwrap_or("latest"));
+    let safe_ver = sanitize_filename_component(version);
+    if platform == Platform::IPhone {
+        format!("{safe_bid}_{safe_acc}_{safe_ver_id}_{safe_ver}.{ext}")
+    } else {
+        format!("{safe_bid}_{platform}_{safe_acc}_{safe_ver_id}_{safe_ver}.{ext}")
+    }
 }
 
 fn sanitize_filename_component(raw: &str) -> String {
@@ -1888,11 +1921,10 @@ mod tests {
         assert!(core.current_account().is_none());
         assert!(core.list_accounts().is_empty());
         assert!(!migrated_cookie.exists());
-        assert!(
-            ipatool_core::credential::load_account_in(&data_dir, StoreMode::File)
-                .unwrap()
-                .is_none()
-        );
+        #[allow(deprecated)]
+        let legacy_loaded =
+            ipatool_core::credential::load_account_in(&data_dir, StoreMode::File).unwrap();
+        assert!(legacy_loaded.is_none());
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -2281,6 +2313,224 @@ mod tests {
             ClientError::Store(StoreError::SignInRequired)
         ));
         assert!(signed_out_err.is_token_expired());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ffi_account_isolated_filenames_preserve_registry_invariants_and_legacy_records() {
+        let root = temp_test_root("isolated-filenames");
+        let downloads_dir = root.join("downloads");
+        let registry = DownloadRegistry::new(downloads_dir.clone()).unwrap();
+
+        let id_us = AccountId::new("1001").unwrap();
+        let id_jp = AccountId::new("2002").unwrap();
+        let id_hash = AccountId::new("email_a1b2c3d4e5f60708").unwrap();
+
+        let f_us = format_download_filename(
+            "com.example.app",
+            &id_us,
+            Some("850000"),
+            "2.1.0",
+            Platform::IPhone,
+            "ipa",
+        );
+        let f_jp = format_download_filename(
+            "com.example.app",
+            &id_jp,
+            Some("850000"),
+            "2.1.0",
+            Platform::IPhone,
+            "ipa",
+        );
+        let f_mac = format_download_filename(
+            "com.apple.dt.Xcode",
+            &id_hash,
+            Some("893468794"),
+            "16.2",
+            Platform::MacOS,
+            "pkg",
+        );
+        let f_ipad = format_download_filename(
+            "com.example.tablet",
+            &id_us,
+            None,
+            "1.0",
+            Platform::IPad,
+            "ipa",
+        );
+
+        assert_eq!(f_us, "com.example.app_1001_850000_2.1.0.ipa");
+        assert_eq!(f_jp, "com.example.app_2002_850000_2.1.0.ipa");
+        assert_ne!(f_us, f_jp);
+        assert_eq!(
+            f_mac,
+            "com.apple.dt.Xcode_macos_email_a1b2c3d4e5f60708_893468794_16.2.pkg"
+        );
+        assert_eq!(f_ipad, "com.example.tablet_ipad_1001_latest_1.0.ipa");
+
+        // Seed Account A and Account B downloads of the exact same app + version + legacy record
+        // with a stale container path to verify UUID re-anchoring and orphan `.pkg` parsing.
+        let path_us = downloads_dir.join(&f_us);
+        let path_jp = downloads_dir.join(&f_jp);
+        let path_mac = downloads_dir.join(&f_mac);
+        let legacy_name = "com.example.legacy_42_1.0.ipa";
+        let path_legacy = downloads_dir.join(legacy_name);
+
+        write_sample_ipa(&path_us, Some("iPhoneOS"));
+        write_sample_ipa(&path_jp, Some("iPhoneOS"));
+        std::fs::write(&path_mac, b"pkg-bytes").unwrap();
+        write_sample_ipa(&path_legacy, Some("iPhoneOS"));
+
+        let make_rec = |id: &str, file_path: String, apple_id: &str| FfiDownloadedIpa {
+            id: id.to_string(),
+            app_id: 123,
+            display_name: "App".into(),
+            bundle_id: "com.example.app".into(),
+            version: "2.1.0".into(),
+            build_version: None,
+            external_version_id: Some("850000".into()),
+            artwork_url: None,
+            apple_id: Some(apple_id.into()),
+            file_path,
+            file_size: 10,
+            downloaded_at_unix: 100,
+            has_sinf: false,
+            platform: FfiPlatform::Iphone,
+            package_format: FfiPackageFormat::Ipa,
+            supports_local_ios_install: true,
+        };
+
+        registry
+            .upsert(make_rec(
+                &f_us,
+                path_us.to_string_lossy().into_owned(),
+                "us@example.com",
+            ))
+            .unwrap();
+        registry
+            .upsert(make_rec(
+                &f_jp,
+                path_jp.to_string_lossy().into_owned(),
+                "jp@example.jp",
+            ))
+            .unwrap();
+        // Simulate iOS app upgrade changing container UUID on a legacy record (`record.id == filename`).
+        registry
+            .upsert(make_rec(
+                legacy_name,
+                "/var/mobile/Containers/Data/Application/OLD-UUID/Library/Application Support/ipatool/downloads/com.example.legacy_42_1.0.ipa".into(),
+                "legacy@example.com",
+            ))
+            .unwrap();
+
+        let listed = registry.list().unwrap();
+        assert_eq!(listed.len(), 4);
+        assert!(
+            listed
+                .iter()
+                .any(|r| r.id == f_us && r.apple_id.as_deref() == Some("us@example.com"))
+        );
+        assert!(
+            listed
+                .iter()
+                .any(|r| r.id == f_jp && r.apple_id.as_deref() == Some("jp@example.jp"))
+        );
+        let reanchored = listed.iter().find(|r| r.id == legacy_name).unwrap();
+        assert_eq!(reanchored.file_path, path_legacy.to_string_lossy());
+
+        // Orphan `.pkg` with `email_<hash>` AccountId parses `bundle_id` (first segment) and `version` (last segment).
+        let adopted_pkg = listed.iter().find(|r| r.id == f_mac).unwrap();
+        assert_eq!(adopted_pkg.bundle_id, "com.apple.dt.Xcode");
+        assert_eq!(adopted_pkg.version, "16.2");
+        assert_eq!(adopted_pkg.platform, FfiPlatform::Macos);
+        assert_eq!(adopted_pkg.package_format, FfiPackageFormat::Pkg);
+
+        registry.delete(&f_us).unwrap();
+        assert!(!path_us.exists());
+        assert!(path_jp.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ffi_new_recovers_corrupt_accounts_json_but_rejects_newer_schema_version() {
+        // 1. Corrupt JSON syntax in `accounts.json` is quarantined to `accounts.json.corrupt`.
+        let root = temp_test_root("corrupt-recovery");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let index_path = data_dir.join("accounts.json");
+        std::fs::write(&index_path, b"{truncated-corrupt-json").unwrap();
+
+        let core = core_in(&root);
+        assert!(core.list_accounts().is_empty());
+        assert!(core.current_account().is_none());
+        assert!(!index_path.exists());
+        assert!(data_dir.join("accounts.json.corrupt").is_file());
+
+        // 2. Structural corruption (missing `schema_version`) is also quarantined cleanly.
+        std::fs::write(&index_path, br#"{"unexpected": true}"#).unwrap();
+        let core2 = core_in(&root);
+        assert!(core2.list_accounts().is_empty());
+        assert!(data_dir.join("accounts.json.corrupt").is_file());
+
+        // 2b. Non-UTF-8 binary garbage in `accounts.json` is also classified as Corrupt (not Io)
+        //     and quarantined cleanly.
+        std::fs::write(&index_path, [0xffu8, 0xfe, 0x00, 0x80]).unwrap();
+        let core_bin = core_in(&root);
+        assert!(core_bin.list_accounts().is_empty());
+        assert!(!index_path.exists());
+        assert!(data_dir.join("accounts.json.corrupt").is_file());
+
+        // 3. `schema_version > 1` MUST NOT be quarantined or overwritten — startup fails safely.
+        let future_json = r#"{"schema_version": 2, "active_account_id": "1", "accounts": []}"#;
+        std::fs::write(&index_path, future_json).unwrap();
+        let err = IpatoolCore::new(
+            Some(data_dir.to_string_lossy().into_owned()),
+            Some(root.join("cache").to_string_lossy().into_owned()),
+        )
+        .err()
+        .expect("schema_version 2 must fail FFI init without renaming accounts.json");
+        assert!(err.to_string().contains("schema_version 2"));
+        assert!(
+            index_path.is_file(),
+            "newer schema_version accounts.json must remain untouched"
+        );
+
+        // Also verify `map_ffi_reauth_error` preserves fatal vs transient classification.
+        assert!(
+            map_ffi_reauth_error(FfiError::Store {
+                message: StoreError::AccountDisabled.to_string()
+            })
+            .is_unrecoverable_auth()
+        );
+        assert!(map_ffi_reauth_error(FfiError::AuthCodeRequired).is_unrecoverable_auth());
+        assert!(
+            map_ffi_reauth_error(FfiError::InvalidCredentials {
+                message: "bad".into()
+            })
+            .is_unrecoverable_auth()
+        );
+        assert!(
+            map_ffi_reauth_error(FfiError::Internal {
+                message: "no stored password for re-auth".into()
+            })
+            .is_unrecoverable_auth()
+        );
+        assert!(
+            map_ffi_reauth_error(FfiError::Store {
+                message: StoreError::TermsAcceptanceRequired.to_string()
+            })
+            .is_unrecoverable_auth()
+        );
+        let transient_net = map_ffi_reauth_error(FfiError::Network {
+            message: "connection reset".into(),
+        });
+        assert!(!transient_net.is_unrecoverable_auth() && !transient_net.is_token_expired());
+        let transient_store = map_ffi_reauth_error(FfiError::Store {
+            message: StoreError::TemporarilyUnavailable.to_string(),
+        });
+        assert!(!transient_store.is_unrecoverable_auth() && !transient_store.is_token_expired());
 
         let _ = std::fs::remove_dir_all(&root);
     }

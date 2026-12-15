@@ -2,9 +2,7 @@ use std::sync::Arc;
 
 use ipatool_core::model::app::App;
 use ipatool_core::model::storefront::country_code_from_store_front;
-use ipatool_core::model::{
-    Account, AccountId, AccountMetadata, AccountSummary, PackageFormat, Platform,
-};
+use ipatool_core::model::{AccountSummary, PackageFormat, Platform};
 use ipatool_core::ota::{OtaEvent, OtaServer, OtaSessionInfo};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -89,55 +87,6 @@ pub struct FfiAccountInfo {
     pub country_code: String,
     pub pod: Option<String>,
     pub active: bool,
-}
-
-impl FfiAccountInfo {
-    pub fn from_account(
-        account: &Account,
-        id: &AccountId,
-        alias: Option<String>,
-        active: bool,
-    ) -> Self {
-        let country_code = country_code_from_store_front(&account.store_front)
-            .unwrap_or("US")
-            .to_string();
-        let display_name = if account.name.trim().is_empty() {
-            account.email.clone()
-        } else {
-            account.name.clone()
-        };
-        Self {
-            id: id.as_str().to_string(),
-            alias,
-            email: account.email.clone(),
-            name: display_name,
-            directory_services_id: account.directory_services_id.clone(),
-            store_front: account.store_front.clone(),
-            country_code,
-            pod: account.pod.clone(),
-            active,
-        }
-    }
-
-    pub fn from_metadata(meta: &AccountMetadata, active: bool) -> Self {
-        let country_code = meta.country_code().unwrap_or("US").to_string();
-        let display_name = if meta.name.trim().is_empty() {
-            meta.email.clone()
-        } else {
-            meta.name.clone()
-        };
-        Self {
-            id: meta.id.as_str().to_string(),
-            alias: meta.alias.clone(),
-            email: meta.email.clone(),
-            name: display_name,
-            directory_services_id: meta.directory_services_id.clone(),
-            store_front: meta.store_front.clone(),
-            country_code,
-            pod: meta.pod.clone(),
-            active,
-        }
-    }
 }
 
 impl From<&AccountSummary> for FfiAccountInfo {

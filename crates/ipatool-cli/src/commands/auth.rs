@@ -22,6 +22,10 @@ pub async fn login(
     non_interactive: bool,
     format: OutputFormat,
 ) -> Result<()> {
+    if let Some(ref wanted_alias) = alias {
+        ensure_login_alias_available(store, email, wanted_alias)?;
+    }
+
     let password = match password {
         Some(p) => p.to_string(),
         None => {
@@ -106,7 +110,7 @@ pub async fn login(
         .context("failed to store credentials")?;
 
     let target_cookie_path = store.cookie_path_for(&outcome.metadata.id);
-    client.save_cookies_to(&target_cookie_path).ok();
+    client.save_cookies(&target_cookie_path).ok();
     client.set_account(account);
 
     eprintln!("Logged in as {}", outcome.metadata.name);
@@ -251,12 +255,35 @@ pub fn revoke(
     }
 
     if format == OutputFormat::Json {
+        let active_account_id = store.active_account_id().map(AccountId::into_inner);
         print_json(&serde_json::json!({
             "revoked_id": outcome.revoked.id,
             "email": outcome.revoked.email,
             "was_active": outcome.was_active,
-            "active_account_id": outcome.new_active.as_ref().map(|a| a.id.as_str()),
+            "active_account_id": active_account_id,
         }));
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_login_alias_available(
+    store: &AccountStore,
+    email: &str,
+    alias: &ProfileAlias,
+) -> Result<()> {
+    let clean_email = email.trim();
+    if let Some(conflict) = store.list().into_iter().find(|m| {
+        m.alias
+            .as_deref()
+            .is_some_and(|existing| existing.eq_ignore_ascii_case(alias.as_str()))
+            && !m.email.eq_ignore_ascii_case(clean_email)
+    }) {
+        bail!(
+            "alias '{}' is already in use by {} (dsid: {})",
+            alias.as_str(),
+            conflict.email,
+            conflict.id
+        );
     }
     Ok(())
 }

@@ -1011,7 +1011,7 @@ mod tests {
         }
 
         // Flushing cookies on exit writes isolated per-account `cookies.json` files.
-        app.persist_all_session_cookies().await;
+        app.persist_all_session_cookies();
         assert!(app.account_store.cookie_path_for(&id_us).is_file());
         assert!(app.account_store.cookie_path_for(&id_jp).is_file());
 
@@ -1470,6 +1470,319 @@ mod tests {
         let guest_view = render_to_string(&mut app, 100, 24);
         assert!(guest_view.contains("[iPhone] [US] [Guest]"));
 
+        // 6. Account tab when credentials failed to load (`app.account_id == None`, even though
+        //    `summary.active == true` in `accounts.json`) MUST NOT claim `* Active Session`.
+        app.active_tab = ActiveTab::Account;
+        let unloaded_account_view = render_to_string(&mut app, 100, 24);
+        assert!(!unloaded_account_view.contains("* Active Session"));
+        assert!(!unloaded_account_view.contains("* [US]"));
+        assert!(unloaded_account_view.contains("Saved Account (press Enter to switch)"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_saved_ipa_recognizes_account_isolated_and_legacy_names_without_cross_platform_false_matches()
+     {
+        let dir = temp_dir("saved-account-isolated");
+
+        // Account-isolated iPad IPA must NOT match an iPhone lookup (`middle = "ipad_111_42"`).
+        let ipad_isolated = dir.join("com.example.app_ipad_111_42_1.0.ipa");
+        write_ipa_with_apple_id(&ipad_isolated, Some("alice@example.com"));
+        assert_eq!(
+            crate::tui::find_saved_ipa(
+                &dir,
+                "com.example.app",
+                "1.0",
+                Platform::IPhone,
+                Some("alice@example.com"),
+            ),
+            None
+        );
+        assert_eq!(
+            crate::tui::find_saved_ipa(
+                &dir,
+                "com.example.app",
+                "1.0",
+                Platform::IPad,
+                Some("alice@example.com"),
+            ),
+            Some(ipad_isolated)
+        );
+
+        // Sibling bundle IDs sharing an underscore prefix (e.g. `com.example.app_lite`) must NOT
+        // falsely match `com.example.app`, even when licensed to the same Apple ID.
+        let sibling_isolated = dir.join("com.example.app_lite_111_850000_1.0.ipa");
+        let sibling_legacy = dir.join("com.example.app_lite_850000_1.0.ipa");
+        write_ipa_with_apple_id(&sibling_isolated, Some("carol@example.com"));
+        write_ipa_with_apple_id(&sibling_legacy, Some("carol@example.com"));
+        assert_eq!(
+            crate::tui::find_saved_ipa(
+                &dir,
+                "com.example.app",
+                "1.0",
+                Platform::IPhone,
+                Some("carol@example.com"),
+            ),
+            None
+        );
+
+        // Two different accounts saving the same app + version in the same directory:
+        // `find_saved_ipa` skips Account A's file and finds Account B's FairPlay-matching file
+        // (including deterministic `email_<hash>` AccountIds).
+        let alice_iphone = dir.join("com.example.app_111_850000_1.0.ipa");
+        let bob_iphone = dir.join("com.example.app_email_a1b2c3d4e5f60708_850000_1.0.ipa");
+        write_ipa_with_apple_id(&alice_iphone, Some("alice@example.com"));
+        write_ipa_with_apple_id(&bob_iphone, Some("bob@example.jp"));
+
+        assert_eq!(
+            crate::tui::find_saved_ipa(
+                &dir,
+                "com.example.app",
+                "1.0",
+                Platform::IPhone,
+                Some("alice@example.com"),
+            ),
+            Some(alice_iphone)
+        );
+        assert_eq!(
+            crate::tui::find_saved_ipa(
+                &dir,
+                "com.example.app",
+                "1.0",
+                Platform::IPhone,
+                Some("bob@example.jp"),
+            ),
+            Some(bob_iphone)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn tui_download_guards_allow_cross_account_concurrency_block_same_account_resume_race_protect_shared_partial_and_evict_overwritten_complete()
+     {
+        let dir = temp_dir("dl-guards");
+        let store = AccountStore::open_in_with_mode(&dir, StoreMode::File).unwrap();
+        let us = sample_account("111", "alice@example.com", "143441-1,29", "tok-us");
+        let jp = sample_account("222", "bob@example.jp", "143462-9,29", "tok-jp");
+        let id_us = store
+            .upsert_login(&us, Some(ProfileAlias::new("us").unwrap()), true)
+            .unwrap()
+            .metadata
+            .id;
+        let id_jp = store
+            .upsert_login(&jp, Some(ProfileAlias::new("jp").unwrap()), false)
+            .unwrap()
+            .metadata
+            .id;
+
+        let (mut app, _rx) = test_app_in_dir(&dir);
+        // Saturate semaphore so workers stay cleanly in `Queued` without network calls.
+        let _permits = Arc::clone(&app.download_semaphore)
+            .acquire_many_owned(3)
+            .await
+            .unwrap();
+
+        // 1. Account A (`111`) enqueues app 900; switching to Account B (`222`) allows Account B
+        //    to enqueue app 900 concurrently because `default_download_dest` isolates paths by AccountId.
+        crate::tui::enqueue_download(
+            &mut app,
+            "com.example.dual".into(),
+            "Dual App".into(),
+            900,
+            Platform::IPhone,
+            false,
+        );
+        assert_eq!(app.downloads.len(), 1);
+        crate::tui::process_action(&mut app, Action::SwitchAccount(id_jp.clone())).await;
+        crate::tui::enqueue_download(
+            &mut app,
+            "com.example.dual".into(),
+            "Dual App".into(),
+            900,
+            Platform::IPhone,
+            false,
+        );
+        assert_eq!(app.downloads.len(), 2);
+        assert_eq!(app.downloads[0].account_id, id_us);
+        assert_eq!(app.downloads[1].account_id, id_jp);
+
+        // 2. If a Failed task exists for the SAME `(app_id, platform, account_id)` while an active
+        //    task for that account is already running, `ResumeDownload` must reject the duplicate!
+        let shared_part = dir.join("com.example.dual_111_42_1.0.ipa.partial");
+        std::fs::write(&shared_part, b"partial-bytes").unwrap();
+        app.downloads.push(DownloadTask {
+            id: 99,
+            account_id: id_us.clone(),
+            account_email: "alice@example.com".into(),
+            account_label: "us".into(),
+            app_id: 900,
+            bundle_id: "com.example.dual".into(),
+            app_name: "Dual App".into(),
+            platform: Platform::IPhone,
+            stage: DownloadStage::Failed,
+            progress: 13,
+            total: 100,
+            output_path: None,
+            partial_path: Some(shared_part.clone()),
+            external_version_id: Some("42".into()),
+            auto_install: false,
+            retry_status: None,
+            error: Some("network drop".into()),
+            cancel_token: CancellationToken::new(),
+        });
+
+        crate::tui::process_action(&mut app, Action::ResumeDownload(99)).await;
+        assert_eq!(
+            app.download_by_id_mut(99).unwrap().stage,
+            DownloadStage::Failed,
+            "ResumeDownload must not start a second concurrent writer for the same account+app"
+        );
+        assert!(app.status_message.contains("already downloading"));
+
+        // 3. `CancelDownload(99)` while task 0 (same `(app_id, platform, account_id)`, `partial_path == None`)
+        //    is still active removes list entry 99 WITHOUT deleting `shared_part` on disk!
+        crate::tui::process_action(&mut app, Action::CancelDownload(99)).await;
+        assert!(app.download_by_id_mut(99).is_none());
+        assert!(
+            shared_part.is_file(),
+            "CancelDownload must preserve .partial when a sibling active task for the same account+app is queued"
+        );
+
+        // 4. `DownloadComplete` evicts older `Complete` entries sharing the exact same `output_path`
+        //    while keeping Account B's distinct `output_path` intact.
+        let out_us = dir.join("com.example.dual_111_42_1.0.ipa");
+        let out_jp = dir.join("com.example.dual_222_42_1.0.ipa");
+        app.downloads.insert(
+            0,
+            DownloadTask {
+                id: 50,
+                account_id: id_us.clone(),
+                account_email: "alice@example.com".into(),
+                account_label: "us".into(),
+                app_id: 900,
+                bundle_id: "com.example.dual".into(),
+                app_name: "Dual App (old)".into(),
+                platform: Platform::IPhone,
+                stage: DownloadStage::Complete,
+                progress: 100,
+                total: 100,
+                output_path: Some(out_us.clone()),
+                partial_path: None,
+                external_version_id: Some("42".into()),
+                auto_install: false,
+                retry_status: None,
+                error: None,
+                cancel_token: CancellationToken::new(),
+            },
+        );
+        let us_active_id = app
+            .downloads
+            .iter()
+            .find(|d| d.id != 50 && d.account_id == id_us)
+            .unwrap()
+            .id;
+        let jp_active_id = app
+            .downloads
+            .iter()
+            .find(|d| d.account_id == id_jp)
+            .unwrap()
+            .id;
+
+        crate::tui::process_action(
+            &mut app,
+            Action::DownloadComplete {
+                id: jp_active_id,
+                path: out_jp.clone(),
+            },
+        )
+        .await;
+        assert!(app.download_by_id_mut(50).is_some());
+
+        crate::tui::process_action(
+            &mut app,
+            Action::DownloadComplete {
+                id: us_active_id,
+                path: out_us.clone(),
+            },
+        )
+        .await;
+        assert!(
+            app.download_by_id_mut(50).is_none(),
+            "stale Complete entry pointing to overwritten output_path must be evicted"
+        );
+        assert!(app.download_by_id_mut(us_active_id).is_some());
+        assert!(app.download_by_id_mut(jp_active_id).is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn main_loop_actions_and_exit_cookie_flush_never_block_when_client_mutex_is_held() {
+        let dir = temp_dir("nonblocking-loop");
+        let store = AccountStore::open_in_with_mode(&dir, StoreMode::File).unwrap();
+        let us = sample_account("111", "alice@example.com", "143441-1,29", "tok-us");
+        let jp = sample_account("222", "bob@example.jp", "143462-9,29", "tok-jp");
+        let id_us = store
+            .upsert_login(&us, Some(ProfileAlias::new("us").unwrap()), true)
+            .unwrap()
+            .metadata
+            .id;
+        let id_jp = store
+            .upsert_login(&jp, Some(ProfileAlias::new("jp").unwrap()), false)
+            .unwrap()
+            .metadata
+            .id;
+
+        let (mut app, _rx) = test_app_in_dir(&dir);
+        let c_us = app.session_client_for(&id_us, &us).unwrap();
+        let c_jp = app.session_client_for(&id_jp, &jp).unwrap();
+
+        // Hold BOTH session client locks to simulate long-running background network/SAP operations.
+        let _guard_us = c_us.lock().await;
+        let _guard_jp = c_jp.lock().await;
+
+        let fast = std::time::Duration::from_millis(200);
+
+        tokio::time::timeout(
+            fast,
+            crate::tui::process_action(
+                &mut app,
+                Action::AccountRefreshed {
+                    account_id: id_us.clone(),
+                    account: sample_account("111", "alice@example.com", "143441-1,29", "tok-us-2"),
+                },
+            ),
+        )
+        .await
+        .expect("AccountRefreshed must not block on held client lock");
+        assert_eq!(
+            app.account.as_ref().map(|a| a.password_token.as_str()),
+            Some("tok-us-2")
+        );
+
+        tokio::time::timeout(
+            fast,
+            crate::tui::process_action(&mut app, Action::SwitchAccount(id_jp.clone())),
+        )
+        .await
+        .expect("SwitchAccount must not block on held client lock");
+        assert_eq!(app.account_id.as_ref(), Some(&id_jp));
+
+        tokio::time::timeout(
+            fast,
+            crate::tui::process_action(&mut app, Action::RevokeAccount(id_jp.clone())),
+        )
+        .await
+        .expect("RevokeAccount fallback must not block on held client lock");
+        assert_eq!(app.account_id.as_ref(), Some(&id_us));
+
+        // Synchronous `persist_all_session_cookies()` returns immediately via `try_lock()`.
+        app.persist_all_session_cookies();
+
+        drop(_guard_us);
+        drop(_guard_jp);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

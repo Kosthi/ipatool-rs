@@ -3,7 +3,7 @@
 //! atomic account state transitions.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -92,7 +92,6 @@ pub struct AccountStore {
     data_dir: PathBuf,
     mode: StoreMode,
     native: Arc<dyn NativeStore>,
-    index: RwLock<AccountsIndex>,
 }
 
 impl AccountStore {
@@ -111,6 +110,16 @@ impl AccountStore {
         Self::open_with_native(data_dir, mode, Arc::new(PlatformStore))
     }
 
+    /// Opens the account store in `data_dir`, recovering from JSON syntax/structure corruption in
+    /// `accounts.json` by renaming the broken file to `accounts.json.corrupt` while still strictly
+    /// rejecting newer `schema_version` files and propagating I/O errors.
+    pub fn open_recovering_corrupt_in_with_mode(
+        data_dir: &Path,
+        mode: StoreMode,
+    ) -> Result<Self, IpaError> {
+        Self::open_recovering_corrupt_with_native(data_dir, mode, Arc::new(PlatformStore))
+    }
+
     pub(crate) fn open_with_native<N: NativeStore + 'static>(
         data_dir: &Path,
         mode: StoreMode,
@@ -120,11 +129,45 @@ impl AccountStore {
             data_dir: data_dir.to_path_buf(),
             mode,
             native,
-            index: RwLock::new(AccountsIndex::default()),
         };
-        let initial = store.load_or_migrate_on_open()?;
-        *store.index.write().unwrap() = initial;
+        store.load_or_migrate_on_open()?;
         Ok(store)
+    }
+
+    pub(crate) fn open_recovering_corrupt_with_native<N: NativeStore + 'static>(
+        data_dir: &Path,
+        mode: StoreMode,
+        native: Arc<N>,
+    ) -> Result<Self, IpaError> {
+        let index_path = data_dir.join(ACCOUNTS_FILE_NAME);
+        if index_path.exists()
+            && let Err(IndexReadError::Corrupt(_)) = read_index_file_classified(&index_path)
+        {
+            let _lock = FileLockGuard::acquire_accounts_lock(data_dir).map_err(|e| {
+                IpaError::Credential(format!(
+                    "failed to acquire accounts lock in {}: {e}",
+                    data_dir.display()
+                ))
+            })?;
+            if index_path.exists()
+                && let Err(IndexReadError::Corrupt(err)) = read_index_file_classified(&index_path)
+            {
+                let corrupt_path = data_dir.join(format!("{ACCOUNTS_FILE_NAME}.corrupt"));
+                std::fs::rename(&index_path, &corrupt_path).map_err(|e| {
+                    IpaError::Credential(format!(
+                        "failed to quarantine corrupt accounts index {} to {}: {e}",
+                        index_path.display(),
+                        corrupt_path.display()
+                    ))
+                })?;
+                tracing::warn!(
+                    "quarantined corrupt accounts index {} to {}: {err}",
+                    index_path.display(),
+                    corrupt_path.display()
+                );
+            }
+        }
+        Self::open_with_native(data_dir, mode, native)
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -194,7 +237,7 @@ impl AccountStore {
     /// Resolves an optional selector (`None` -> `active_account_id`) to [`AccountMetadata`]
     /// without touching the native keyring.
     pub fn resolve(&self, selector: Option<&str>) -> Result<AccountMetadata, IpaError> {
-        let snap = self.latest_index_snapshot();
+        let snap = self.read_disk_index_or_default()?;
         let cleaned = selector.map(str::trim).filter(|s| !s.is_empty());
 
         match cleaned {
@@ -293,7 +336,11 @@ impl AccountStore {
             meta
         };
 
-        if set_active {
+        let has_valid_active = index
+            .active_account_id
+            .as_deref()
+            .is_some_and(|act| index.accounts.iter().any(|a| a.id.as_str() == act));
+        if set_active || !has_valid_active {
             index.active_account_id = Some(id.as_str().to_string());
         }
 
@@ -402,9 +449,6 @@ impl AccountStore {
     /// Revokes `id`, removing its keyring secret, fallback credentials file, `cookies.json`,
     /// and empty account directory. If `id` was the active default account, automatically falls
     /// back to the remaining account with the most recent `last_used_at_unix`.
-    ///
-    /// Also idempotently cleans legacy v0.4.0 `"account"` / `<data_dir>/credentials.json`
-    /// entries to prevent zombie resurrection.
     pub fn revoke(&self, id: &AccountId) -> Result<RevokeOutcome, IpaError> {
         let _lock = self.acquire_lock()?;
         let mut index = self.read_disk_index_or_default()?;
@@ -427,12 +471,10 @@ impl AccountStore {
             None
         };
 
-        self.write_index_locked(&index)?;
-
         delete_account_secret_with(self.native.as_ref(), &self.data_dir, self.mode, id)?;
         remove_file_if_exists(&self.cookie_path_for(id))?;
+        self.write_index_locked(&index)?;
         let _ = std::fs::remove_dir(self.account_dir(id));
-        let _ = delete_legacy_account_with(self.native.as_ref(), &self.data_dir, self.mode);
 
         Ok(RevokeOutcome {
             revoked,
@@ -442,25 +484,62 @@ impl AccountStore {
     }
 
     /// Revokes all accounts, cleaning all per-account secrets, cookies, and legacy v0.4.0 residue.
+    ///
+    /// Deletes each registered account's secret before removing it from `accounts.json`; if any
+    /// account's native keyring entry cannot be deleted (e.g. locked keyring), that account stays
+    /// in `accounts.json` so a later `revoke_all` after unlocking can still clean it, and the
+    /// error is returned.
     pub fn revoke_all(&self) -> Result<usize, IpaError> {
         let _lock = self.acquire_lock()?;
         let mut index = self.read_disk_index_or_default()?;
 
-        let ids: Vec<AccountId> = index.accounts.iter().map(|a| a.id.clone()).collect();
-        let count = ids.len();
+        let processed_ids: Vec<AccountId> = index.accounts.iter().map(|a| a.id.clone()).collect();
+        let initial_count = processed_ids.len();
 
-        index.active_account_id = None;
-        index.accounts.clear();
-        if self.accounts_file().exists() || count > 0 {
-            self.write_index_locked(&index)?;
-        } else {
-            *self.index.write().unwrap() = index;
+        let mut remaining = Vec::new();
+        let mut removed = 0usize;
+        let mut first_err: Option<IpaError> = None;
+
+        for meta in index.accounts.drain(..) {
+            match delete_account_secret_with(
+                self.native.as_ref(),
+                &self.data_dir,
+                self.mode,
+                &meta.id,
+            ) {
+                Ok(()) => {
+                    let _ = remove_file_if_exists(&self.cookie_path_for(&meta.id));
+                    let _ = std::fs::remove_dir(self.account_dir(&meta.id));
+                    removed += 1;
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    remaining.push(meta);
+                }
+            }
         }
 
-        for id in &ids {
-            let _ = delete_account_secret_with(self.native.as_ref(), &self.data_dir, self.mode, id);
-            let _ = remove_file_if_exists(&self.cookie_path_for(id));
-            let _ = std::fs::remove_dir(self.account_dir(id));
+        index.accounts = remaining;
+        if index.accounts.is_empty() {
+            index.active_account_id = None;
+        } else {
+            let active_survived = index
+                .active_account_id
+                .as_deref()
+                .is_some_and(|act| index.accounts.iter().any(|a| a.id.as_str() == act));
+            if !active_survived {
+                index.active_account_id = index
+                    .accounts
+                    .iter()
+                    .max_by_key(|a| a.last_used_at_unix)
+                    .map(|a| a.id.as_str().to_string());
+            }
+        }
+
+        if self.accounts_file().exists() || initial_count > 0 {
+            self.write_index_locked(&index)?;
         }
 
         // Also sweep any orphaned valid account directories under `<data_dir>/accounts/`.
@@ -469,6 +548,9 @@ impl AccountStore {
                 if let Some(name) = entry.file_name().to_str()
                     && let Ok(orphan_id) = AccountId::new(name)
                 {
+                    if processed_ids.contains(&orphan_id) {
+                        continue;
+                    }
                     let _ = delete_account_secret_with(
                         self.native.as_ref(),
                         &self.data_dir,
@@ -484,7 +566,11 @@ impl AccountStore {
         let _ = delete_legacy_account_with(self.native.as_ref(), &self.data_dir, self.mode);
         let _ = remove_file_if_exists(&self.data_dir.join(COOKIES_FILE_NAME));
 
-        Ok(count)
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+
+        Ok(removed)
     }
 
     fn acquire_lock(&self) -> Result<FileLockGuard, IpaError> {
@@ -508,6 +594,21 @@ impl AccountStore {
             return read_index_file(&index_path);
         }
 
+        match self.try_migrate_legacy_v040(&index_path) {
+            Ok(index) => Ok(index),
+            Err(err) => {
+                // Degrade gracefully without writing an empty `accounts.json` to disk when legacy
+                // v0.4.0 files or keyring entries are corrupt or unreadable.
+                tracing::warn!(
+                    "skipping legacy v0.4.0 credential migration in {}: {err}",
+                    self.data_dir.display()
+                );
+                Ok(AccountsIndex::default())
+            }
+        }
+    }
+
+    fn try_migrate_legacy_v040(&self, index_path: &Path) -> Result<AccountsIndex, IpaError> {
         let Some(legacy_account) =
             load_legacy_account_with(self.native.as_ref(), &self.data_dir, self.mode)?
         else {
@@ -515,7 +616,24 @@ impl AccountStore {
             return Ok(AccountsIndex::default());
         };
 
-        let id = AccountId::from_account(&legacy_account)?;
+        let id = AccountId::from_account(&legacy_account).map_err(|e| {
+            IpaError::Credential(format!(
+                "invalid legacy account in {}: {e}",
+                self.data_dir.display()
+            ))
+        })?;
+
+        let legacy_cookies = self.data_dir.join(COOKIES_FILE_NAME);
+        let legacy_cookie_bytes = if legacy_cookies.is_file() {
+            Some(std::fs::read(&legacy_cookies).map_err(|e| {
+                IpaError::Credential(format!(
+                    "failed to read legacy cookies {}: {e}",
+                    legacy_cookies.display()
+                ))
+            })?)
+        } else {
+            None
+        };
 
         // Step 1: Write secret into the new multi-account slot (`account:<id>` or `accounts/<id>/credentials.json`).
         store_account_secret_with(
@@ -527,14 +645,7 @@ impl AccountStore {
         )?;
 
         // Step 2: Copy legacy `<data_dir>/cookies.json` to `<data_dir>/accounts/<id>/cookies.json` (`0600`) if present.
-        let legacy_cookies = self.data_dir.join(COOKIES_FILE_NAME);
-        if legacy_cookies.is_file() {
-            let cookie_bytes = std::fs::read(&legacy_cookies).map_err(|e| {
-                IpaError::Credential(format!(
-                    "failed to read legacy cookies {}: {e}",
-                    legacy_cookies.display()
-                ))
-            })?;
+        if let Some(cookie_bytes) = legacy_cookie_bytes {
             let new_cookies = self.cookie_path_for(&id);
             write_private_atomic(&new_cookies, &cookie_bytes).map_err(|e| {
                 IpaError::Credential(format!(
@@ -562,7 +673,7 @@ impl AccountStore {
             active_account_id: Some(id.as_str().to_string()),
             accounts: vec![meta],
         };
-        write_index_file(&index_path, &migrated_index)?;
+        write_index_file(index_path, &migrated_index)?;
 
         // Step 4: Best-effort cleanup of legacy v0.4.0 single-account state.
         let _ = delete_legacy_account_with(self.native.as_ref(), &self.data_dir, self.mode);
@@ -572,14 +683,16 @@ impl AccountStore {
     }
 
     fn latest_index_snapshot(&self) -> AccountsIndex {
-        let index_path = self.accounts_file();
-        if index_path.exists()
-            && let Ok(fresh) = read_index_file(&index_path)
-        {
-            *self.index.write().unwrap() = fresh.clone();
-            return fresh;
+        match self.read_disk_index_or_default() {
+            Ok(index) => index,
+            Err(err) => {
+                tracing::warn!(
+                    "failed to read accounts index {}: {err}",
+                    self.accounts_file().display()
+                );
+                AccountsIndex::default()
+            }
         }
-        self.index.read().unwrap().clone()
     }
 
     fn read_disk_index_or_default(&self) -> Result<AccountsIndex, IpaError> {
@@ -592,52 +705,68 @@ impl AccountStore {
     }
 
     fn write_index_locked(&self, index: &AccountsIndex) -> Result<(), IpaError> {
-        write_index_file(&self.accounts_file(), index)?;
-        *self.index.write().unwrap() = index.clone();
-        Ok(())
+        write_index_file(&self.accounts_file(), index)
+    }
+}
+
+enum IndexReadError {
+    Io(IpaError),
+    NewerSchema(IpaError),
+    Corrupt(IpaError),
+}
+
+impl IndexReadError {
+    fn into_ipa_error(self) -> IpaError {
+        match self {
+            Self::Io(err) | Self::NewerSchema(err) | Self::Corrupt(err) => err,
+        }
     }
 }
 
 fn read_index_file(path: &Path) -> Result<AccountsIndex, IpaError> {
-    let raw = std::fs::read_to_string(path).map_err(|e| {
-        IpaError::Credential(format!(
+    read_index_file_classified(path).map_err(IndexReadError::into_ipa_error)
+}
+
+fn read_index_file_classified(path: &Path) -> Result<AccountsIndex, IndexReadError> {
+    let raw = std::fs::read(path).map_err(|e| {
+        IndexReadError::Io(IpaError::Credential(format!(
             "failed to read accounts index {}: {e}",
             path.display()
-        ))
+        )))
     })?;
-    let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
-        IpaError::Credential(format!(
+    let val: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| {
+        IndexReadError::Corrupt(IpaError::Credential(format!(
             "failed to parse accounts index {}: {e}",
             path.display()
-        ))
+        )))
     })?;
 
     let Some(version) = val.get("schema_version").and_then(|v| v.as_u64()) else {
-        return Err(IpaError::Credential(format!(
+        return Err(IndexReadError::Corrupt(IpaError::Credential(format!(
             "invalid accounts index {}: missing numeric 'schema_version'",
             path.display()
-        )));
+        ))));
     };
 
     if version > u64::from(ACCOUNTS_SCHEMA_VERSION) {
-        return Err(IpaError::Credential(format!(
+        return Err(IndexReadError::NewerSchema(IpaError::Credential(format!(
             "accounts index {} uses schema_version {version}, which is newer than supported version {}; please upgrade ipatool",
             path.display(),
             ACCOUNTS_SCHEMA_VERSION
-        )));
+        ))));
     }
     if version != u64::from(ACCOUNTS_SCHEMA_VERSION) {
-        return Err(IpaError::Credential(format!(
+        return Err(IndexReadError::Corrupt(IpaError::Credential(format!(
             "unsupported schema_version {version} in {}",
             path.display()
-        )));
+        ))));
     }
 
     serde_json::from_value(val).map_err(|e| {
-        IpaError::Credential(format!(
+        IndexReadError::Corrupt(IpaError::Credential(format!(
             "invalid account metadata in {}: {e}",
             path.display()
-        ))
+        )))
     })
 }
 
@@ -1153,12 +1282,12 @@ mod tests {
         assert!(!cookies3.exists());
         assert!(!store.account_dir(&id3).exists());
         assert!(native.get(&account_keyring_key(&id3)).is_none());
-        assert!(native.get(LEGACY_ACCOUNT_KEY).is_none());
-        assert!(!legacy_credentials_file(&dir.0).exists());
 
         // Revoke remaining accounts and verify re-opening does NOT resurrect any zombie account.
         let count = store.revoke_all().unwrap();
         assert_eq!(count, 2);
+        assert!(native.get(LEGACY_ACCOUNT_KEY).is_none());
+        assert!(!legacy_credentials_file(&dir.0).exists());
         assert!(store.list().is_empty());
         assert!(store.active_account_id().is_none());
 
@@ -1255,5 +1384,145 @@ mod tests {
         assert!(!rev.was_active);
         assert!(rev.new_active.is_none());
         assert_eq!(store.active_account_id(), Some(active));
+    }
+
+    #[test]
+    fn corrupt_v040_legacy_degrades_gracefully_without_creating_empty_accounts_json() {
+        // 1. Malformed legacy `credentials.json` on disk.
+        let dir = TempDir::new("corrupt-legacy-file");
+        std::fs::write(legacy_credentials_file(&dir.0), b"{broken-legacy-json").unwrap();
+        let native = Arc::new(MockNative::default());
+        let store = AccountStore::open_with_native(&dir.0, StoreMode::File, native).unwrap();
+        assert!(store.list().is_empty());
+        assert!(store.active_account_id().is_none());
+        assert!(
+            !store.accounts_file().exists(),
+            "must never write an empty accounts.json when legacy migration degrades"
+        );
+
+        // 2. Malformed legacy keyring entry + invalid empty-DSID/empty-email legacy record.
+        let dir2 = TempDir::new("corrupt-legacy-native");
+        let native2 = Arc::new(MockNative::default());
+        native2.insert_raw(LEGACY_ACCOUNT_KEY, "not-json");
+        let store2 =
+            AccountStore::open_with_native(&dir2.0, StoreMode::Auto, Arc::clone(&native2)).unwrap();
+        assert!(store2.list().is_empty());
+        assert!(!store2.accounts_file().exists());
+
+        let blank = make_account("  ", "  ", "Blank", "143441");
+        native2.insert_raw(LEGACY_ACCOUNT_KEY, &serde_json::to_string(&blank).unwrap());
+        let store3 = AccountStore::open_with_native(&dir2.0, StoreMode::Auto, native2).unwrap();
+        assert!(store3.list().is_empty());
+        assert!(!store3.accounts_file().exists());
+    }
+
+    #[test]
+    fn revoke_aborts_before_updating_index_on_locked_keyring_and_revoke_all_deduplicates_orphans() {
+        let dir = TempDir::new("revoke-order-and-orphans");
+        let native = Arc::new(MockNative::default());
+        let store =
+            AccountStore::open_with_native(&dir.0, StoreMode::Auto, Arc::clone(&native)).unwrap();
+
+        let acc1 = make_account("1001", "a@example.com", "A", "143441");
+        let acc2 = make_account("2002", "b@example.jp", "B", "143462");
+        store.upsert_login(&acc1, None, true).unwrap();
+        store.upsert_login(&acc2, None, false).unwrap();
+
+        let id1 = AccountId::new("1001").unwrap();
+        let id2 = AccountId::new("2002").unwrap();
+        // Lock the keyring (no fallback file exists for `1001` or `2002`).
+        native.set_failing(true);
+        let err = store
+            .revoke(&id1)
+            .expect_err("revoke must fail when native keyring delete fails without fallback file");
+        assert!(err.to_string().contains("account:1001"));
+        // `accounts.json` must remain intact because secret deletion runs BEFORE index write!
+        assert_eq!(store.list().len(), 2);
+        assert_eq!(store.active_account_id(), Some(id1.clone()));
+
+        // `revoke_all` with locked keyring must also preserve failed native accounts in `accounts.json`
+        // (while still cleaning any file-backed account whose secret can be removed).
+        let acc3 = make_account("3003", "c@example.uk", "C", "143444");
+        store.upsert_login(&acc3, None, false).unwrap(); // falls back to file while native fails
+        let id3 = AccountId::new("3003").unwrap();
+        assert!(store.list().len() == 3);
+
+        let err_all = store
+            .revoke_all()
+            .expect_err("revoke_all must return Err when native keyring secrets cannot be deleted");
+        assert!(err_all.to_string().contains("account:1001"));
+        let remaining_ids: Vec<AccountId> = store.list().into_iter().map(|m| m.id).collect();
+        assert_eq!(
+            remaining_ids,
+            vec![id1.clone(), id2],
+            "failed native accounts stay indexed for retry, while file-backed 3003 was cleanly removed"
+        );
+        assert!(!account_credentials_file(&dir.0, &id3).exists());
+
+        // Unlock keyring. Leave an extra file inside `accounts/1001/` so `remove_dir` in the
+        // registered loop leaves `accounts/1001/` on disk, and also create a genuine orphan `accounts/9999/`.
+        native.set_failing(false);
+        std::fs::create_dir_all(store.account_dir(&id1)).unwrap();
+        std::fs::write(store.account_dir(&id1).join("keep.tmp"), b"x").unwrap();
+
+        let orphan_id = AccountId::new("9999").unwrap();
+        std::fs::create_dir_all(store.account_dir(&orphan_id)).unwrap();
+        write_private_atomic(&store.cookie_path_for(&orphan_id), b"orphan-cookies").unwrap();
+
+        // Reset delete counters by inspecting delta around `revoke_all()`.
+        let before_1001 = native.delete_count("account:1001");
+        let before_2002 = native.delete_count("account:2002");
+        let before_9999 = native.delete_count("account:9999");
+
+        let removed = store.revoke_all().unwrap();
+        assert_eq!(removed, 2);
+        assert_eq!(
+            native.delete_count("account:1001") - before_1001,
+            1,
+            "registered account directory left on disk must not be deleted a second time in orphan sweep"
+        );
+        assert_eq!(native.delete_count("account:2002") - before_2002, 1);
+        assert_eq!(
+            native.delete_count("account:9999") - before_9999,
+            1,
+            "genuine orphan directory must still be swept"
+        );
+        assert!(!store.account_dir(&orphan_id).exists());
+    }
+
+    #[test]
+    fn first_login_with_no_switch_activates_automatically_and_resolve_propagates_corrupt_index() {
+        let dir = TempDir::new("first-no-switch");
+        let native = Arc::new(MockNative::default());
+        let store =
+            AccountStore::open_with_native(&dir.0, StoreMode::Auto, Arc::clone(&native)).unwrap();
+
+        let acc1 = make_account("1001", "first@example.com", "First", "143441");
+        let acc2 = make_account("2002", "second@example.jp", "Second", "143462");
+
+        // First login with `set_active = false` (`--no-switch`) still becomes active!
+        let out1 = store.upsert_login(&acc1, None, false).unwrap();
+        assert!(out1.active);
+        assert_eq!(
+            store.active_account_id(),
+            Some(AccountId::new("1001").unwrap())
+        );
+
+        // Second login with `set_active = false` preserves `1001` as active.
+        let out2 = store.upsert_login(&acc2, None, false).unwrap();
+        assert!(!out2.active);
+        assert_eq!(
+            store.active_account_id(),
+            Some(AccountId::new("1001").unwrap())
+        );
+
+        // Corrupting `accounts.json` on disk: `list()` / `summaries()` / `active_account_id()`
+        // degrade without panicking, while `resolve()` propagates `Err` (no stale RwLock cache).
+        std::fs::write(store.accounts_file(), b"{corrupt").unwrap();
+        assert!(store.list().is_empty());
+        assert!(store.summaries().is_empty());
+        assert!(store.active_account_id().is_none());
+        assert!(store.resolve(None).is_err());
+        assert!(store.resolve(Some("1001")).is_err());
     }
 }

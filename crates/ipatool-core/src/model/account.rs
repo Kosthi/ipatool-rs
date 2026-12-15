@@ -1,6 +1,5 @@
 use std::fmt;
 use std::str::FromStr;
-use std::sync::atomic::{Ordering, compiler_fence};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
@@ -32,30 +31,6 @@ impl fmt::Debug for Account {
             .field("password", &"[REDACTED]")
             .finish()
     }
-}
-
-impl Drop for Account {
-    fn drop(&mut self) {
-        zeroize_string(&mut self.password_token);
-        if let Some(ref mut pw) = self.password {
-            zeroize_string(pw);
-        }
-    }
-}
-
-fn zeroize_string(s: &mut String) {
-    // SAFETY: Overwriting `0..capacity` with zero bytes and clearing the length
-    // preserves UTF-8 and Vec allocation invariants while wiping heap contents.
-    unsafe {
-        let vec = s.as_mut_vec();
-        let ptr = vec.as_mut_ptr();
-        let cap = vec.capacity();
-        for i in 0..cap {
-            std::ptr::write_volatile(ptr.add(i), 0);
-        }
-    }
-    compiler_fence(Ordering::SeqCst);
-    s.clear();
 }
 
 /// Validated account identifier (`[A-Za-z0-9_-]{1,64}`), safe for filesystem paths
@@ -330,18 +305,6 @@ mod tests {
         assert!(!pretty_dbg.contains("super-secret-token-xyz"));
         assert!(!pretty_dbg.contains("hunter2-password!"));
         assert!(dbg.contains("Alice@Example.com"));
-    }
-
-    #[test]
-    fn zeroize_string_wipes_allocated_bytes() {
-        let mut secret = String::from("top-secret-password-buffer");
-        let ptr = secret.as_ptr();
-        let len = secret.len();
-        zeroize_string(&mut secret);
-        assert!(secret.is_empty());
-        // The underlying allocation is still owned by `secret` (capacity preserved) and zeroed.
-        let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
-        assert!(slice.iter().all(|&b| b == 0));
     }
 
     #[test]
