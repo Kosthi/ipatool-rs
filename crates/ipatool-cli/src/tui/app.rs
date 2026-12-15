@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -14,6 +15,7 @@ use ipatool_core::ota::OtaServer;
 
 use super::action::Action;
 use super::ota::OtaUiState;
+use super::versions::VersionPickerState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
@@ -50,6 +52,7 @@ pub enum InputMode {
     LoginAuthCode,
     Popup(String),
     OtaInstall,
+    VersionPicker,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,10 +105,35 @@ pub struct DownloadTask {
     pub partial_path: Option<PathBuf>,
     /// The build being downloaded, so a resume continues the same one.
     pub external_version_id: Option<String>,
+    /// True when downloading the storefront/latest build rather than an older build.
+    pub is_latest: bool,
+    /// Optional version/build label shown on the Downloads tab (e.g. `v1.2 (#865432100)`).
+    pub version_label: Option<String>,
     pub auto_install: bool,
     pub retry_status: Option<String>,
     pub error: Option<String>,
     pub cancel_token: CancellationToken,
+}
+
+impl DownloadTask {
+    pub fn matches_target(
+        &self,
+        app_id: i64,
+        platform: Platform,
+        external_version_id: Option<&str>,
+        is_latest: bool,
+    ) -> bool {
+        if self.app_id != app_id || self.platform != platform {
+            return false;
+        }
+        if self.is_latest && is_latest {
+            return true;
+        }
+        match (self.external_version_id.as_deref(), external_version_id) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        }
+    }
 }
 
 pub struct App_ {
@@ -128,6 +156,10 @@ pub struct App_ {
     pub download_list_state: ListState,
     pub download_semaphore: Arc<Semaphore>,
     pub next_download_id: usize,
+    pub inflight_partials: Arc<std::sync::Mutex<HashSet<PathBuf>>>,
+
+    pub version_picker: Option<VersionPickerState>,
+    pub version_picker_seq: u64,
 
     pub account: Option<Account>,
     pub login_email: Input,
@@ -183,6 +215,10 @@ impl App_ {
             download_list_state: ListState::default(),
             download_semaphore: Arc::new(Semaphore::new(3)),
             next_download_id: 0,
+            inflight_partials: Arc::new(std::sync::Mutex::new(HashSet::new())),
+
+            version_picker: None,
+            version_picker_seq: 0,
 
             account,
             login_email: Input::default(),

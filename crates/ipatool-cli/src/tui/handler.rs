@@ -37,13 +37,18 @@ pub fn handle_key(app: &mut App_, key: KeyEvent) {
         return;
     }
 
+    if app.input_mode == InputMode::VersionPicker {
+        handle_version_picker(app, key);
+        return;
+    }
+
     match &app.input_mode {
         InputMode::SearchInput => handle_search_input(app, key),
         InputMode::LoginEmail => handle_login_email(app, key),
         InputMode::LoginPassword => handle_login_password(app, key),
         InputMode::LoginAuthCode => handle_login_auth_code(app, key),
         InputMode::Normal => handle_normal(app, key),
-        InputMode::Popup(_) | InputMode::OtaInstall => unreachable!(),
+        InputMode::Popup(_) | InputMode::OtaInstall | InputMode::VersionPicker => unreachable!(),
     }
 }
 
@@ -141,9 +146,17 @@ fn handle_search_normal(app: &mut App_, key: KeyEvent) {
                         app_name: selected.name.clone(),
                         app_id: selected.id,
                         platform: app.search_platform,
+                        external_version_id: None,
+                        is_latest: true,
+                        version_label: None,
                         auto_install: false,
                     })
                     .ok();
+            }
+        }
+        KeyCode::Char('v') => {
+            if app.selected_app().is_some() {
+                app.action_tx.send(Action::OpenVersionPicker).ok();
             }
         }
         KeyCode::Char('i') => {
@@ -230,6 +243,93 @@ fn handle_account_normal(app: &mut App_, key: KeyEvent) {
         }
         KeyCode::Char('r') if app.account.is_some() => {
             app.action_tx.send(Action::Logout).ok();
+        }
+        _ => {}
+    }
+}
+
+fn handle_version_picker(app: &mut App_, key: KeyEvent) {
+    let Some(ref mut picker) = app.version_picker else {
+        app.action_tx.send(Action::CloseVersionPicker).ok();
+        return;
+    };
+
+    if picker.is_filtering {
+        match key.code {
+            KeyCode::Enter | KeyCode::Down => {
+                picker.is_filtering = false;
+                picker.clamp_selection();
+            }
+            KeyCode::Esc => {
+                picker.filter_input.reset();
+                picker.is_filtering = false;
+                picker.clamp_selection();
+            }
+            _ => {
+                picker
+                    .filter_input
+                    .handle_event(&crossterm::event::Event::Key(key));
+                picker.clamp_selection();
+            }
+        }
+        return;
+    }
+
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        match key.code {
+            KeyCode::Char('d') => picker.move_selection(10, false),
+            KeyCode::Char('u') => picker.move_selection(-10, false),
+            _ => {}
+        }
+        return;
+    }
+
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('v') => {
+            app.action_tx.send(Action::CloseVersionPicker).ok();
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            picker.move_selection(1, true);
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            picker.move_selection(-1, true);
+        }
+        KeyCode::PageDown => {
+            picker.move_selection(10, false);
+        }
+        KeyCode::PageUp => {
+            picker.move_selection(-10, false);
+        }
+        KeyCode::Home | KeyCode::Char('g') => {
+            picker.select_first();
+        }
+        KeyCode::End | KeyCode::Char('G') => {
+            picker.select_last();
+        }
+        KeyCode::Char('/') => {
+            if !picker.is_loading && !picker.versions.is_empty() {
+                picker.is_filtering = true;
+            }
+        }
+        KeyCode::Char('m') | KeyCode::Char(' ') => {
+            app.action_tx
+                .send(Action::ResolveSelectedVersionMetadata)
+                .ok();
+        }
+        KeyCode::Char('r') => {
+            app.action_tx.send(Action::ReloadVersionPicker).ok();
+        }
+        KeyCode::Enter | KeyCode::Char('d') => {
+            app.action_tx
+                .send(Action::DownloadSelectedFromVersionPicker {
+                    auto_install: false,
+                })
+                .ok();
+        }
+        KeyCode::Char('i') => {
+            app.action_tx
+                .send(Action::DownloadSelectedFromVersionPicker { auto_install: true })
+                .ok();
         }
         _ => {}
     }
@@ -363,6 +463,9 @@ mod tests {
             download_list_state: ListState::default(),
             download_semaphore: Arc::new(Semaphore::new(3)),
             next_download_id: 0,
+            inflight_partials: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            version_picker: None,
+            version_picker_seq: 0,
             account: None,
             login_email: Input::default(),
             login_password: String::new(),
@@ -487,6 +590,8 @@ mod tests {
             output_path: None,
             partial_path: None,
             external_version_id: None,
+            is_latest: true,
+            version_label: None,
             auto_install: false,
             retry_status: None,
             error: Some("connection reset".into()),
@@ -514,6 +619,8 @@ mod tests {
             output_path: None,
             partial_path: None,
             external_version_id: None,
+            is_latest: true,
+            version_label: None,
             auto_install: false,
             retry_status: None,
             error: None,
@@ -548,6 +655,9 @@ mod tests {
             "Demo".into(),
             100,
             Platform::AppleTV,
+            None,
+            true,
+            None,
             true,
         );
 
@@ -714,6 +824,9 @@ mod tests {
             "Queued App".into(),
             999,
             Platform::IPhone,
+            None,
+            true,
+            None,
             false,
         );
         assert_eq!(app.downloads.len(), 1);
@@ -728,5 +841,404 @@ mod tests {
             .expect("queued download must cancel promptly without waiting for semaphore")
             .expect("action channel open");
         assert!(matches!(action, Action::DownloadCancelled(id) if id == task_id));
+    }
+
+    fn dummy_account() -> ipatool_core::model::Account {
+        ipatool_core::model::Account {
+            email: "user@example.com".into(),
+            password_token: "token".into(),
+            directory_services_id: "1".into(),
+            name: "User".into(),
+            store_front: "143441-1,29".into(),
+            pod: None,
+            password: None,
+        }
+    }
+
+    fn demo_app() -> ipatool_core::model::App {
+        ipatool_core::model::App {
+            id: 100,
+            bundle_id: "com.example.app".into(),
+            name: "Demo".into(),
+            version: Some("2.0".into()),
+            price: 0.0,
+            extra: std::collections::HashMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn v_key_opens_version_picker_and_requires_login_when_signed_out() {
+        let (mut app, mut rx) = test_app_with_rx();
+        app.search_results.push(demo_app());
+        app.search_table_state.select(Some(0));
+
+        handle_key(&mut app, key(KeyCode::Char('v'), KeyEventKind::Press));
+        assert!(matches!(rx.try_recv(), Ok(Action::OpenVersionPicker)));
+
+        // Without an account, OpenVersionPicker stays in Normal mode with a login prompt.
+        crate::tui::process_action(&mut app, Action::OpenVersionPicker).await;
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert!(app.version_picker.is_none());
+        assert_eq!(app.status_message, "Login required to list versions");
+    }
+
+    #[tokio::test]
+    async fn version_picker_keys_navigate_filter_resolve_download_and_close() {
+        use crate::tui::versions::{ResolvedVersionMeta, VersionItem, VersionPickerState};
+
+        let (mut app, mut rx) = test_app_with_rx();
+        app.account = Some(dummy_account());
+
+        let mut picker = VersionPickerState::new(1, demo_app(), Platform::IPhone);
+        picker.is_loading = false;
+        picker.versions = vec![
+            VersionItem {
+                rank: 1,
+                external_version_id: "830003".into(),
+                initial_version_string: None,
+                is_latest: true,
+            },
+            VersionItem {
+                rank: 2,
+                external_version_id: "820002".into(),
+                initial_version_string: None,
+                is_latest: false,
+            },
+            VersionItem {
+                rank: 3,
+                external_version_id: "810001".into(),
+                initial_version_string: None,
+                is_latest: false,
+            },
+        ];
+        picker.clamp_selection();
+        app.version_picker = Some(picker);
+        app.version_picker_seq = 1;
+        app.input_mode = InputMode::VersionPicker;
+
+        // Navigate down with `j`, jump to end with `G`, back to top with `g`.
+        handle_key(&mut app, key(KeyCode::Char('j'), KeyEventKind::Press));
+        assert_eq!(
+            app.version_picker
+                .as_ref()
+                .unwrap()
+                .selected_item()
+                .unwrap()
+                .external_version_id,
+            "820002"
+        );
+        handle_key(&mut app, key(KeyCode::Char('G'), KeyEventKind::Press));
+        assert_eq!(
+            app.version_picker
+                .as_ref()
+                .unwrap()
+                .selected_item()
+                .unwrap()
+                .external_version_id,
+            "810001"
+        );
+        handle_key(&mut app, key(KeyCode::Char('g'), KeyEventKind::Press));
+        assert_eq!(
+            app.version_picker
+                .as_ref()
+                .unwrap()
+                .selected_item()
+                .unwrap()
+                .external_version_id,
+            "830003"
+        );
+
+        // `/` enters filter mode; typing "820" narrows to 820002; Enter applies.
+        handle_key(&mut app, key(KeyCode::Char('/'), KeyEventKind::Press));
+        assert!(app.version_picker.as_ref().unwrap().is_filtering);
+        for ch in ['8', '2', '0'] {
+            handle_key(&mut app, key(KeyCode::Char(ch), KeyEventKind::Press));
+        }
+        handle_key(&mut app, key(KeyCode::Enter, KeyEventKind::Press));
+        assert!(!app.version_picker.as_ref().unwrap().is_filtering);
+        assert_eq!(
+            app.version_picker
+                .as_ref()
+                .unwrap()
+                .selected_item()
+                .unwrap()
+                .external_version_id,
+            "820002"
+        );
+
+        // `m` dispatches metadata resolution, `r` reloads, `Enter` downloads, `i` installs, `Esc` closes.
+        handle_key(&mut app, key(KeyCode::Char('m'), KeyEventKind::Press));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::ResolveSelectedVersionMetadata)
+        ));
+
+        // Simulate metadata arriving for seq 1 (and verify stale seq 99 is ignored).
+        crate::tui::process_action(
+            &mut app,
+            Action::VersionMetadataLoaded {
+                seq: 99,
+                external_version_id: "820002".into(),
+                metadata: ResolvedVersionMeta {
+                    bundle_short_version: Some("9.9.9".into()),
+                    bundle_version: None,
+                    release_date: None,
+                },
+            },
+        )
+        .await;
+        assert!(
+            !app.version_picker
+                .as_ref()
+                .unwrap()
+                .resolved_meta
+                .contains_key("820002")
+        );
+
+        crate::tui::process_action(
+            &mut app,
+            Action::VersionMetadataLoaded {
+                seq: 1,
+                external_version_id: "820002".into(),
+                metadata: ResolvedVersionMeta {
+                    bundle_short_version: Some("1.5.0".into()),
+                    bundle_version: Some("150".into()),
+                    release_date: Some("2024-05-01T00:00:00Z".into()),
+                },
+            },
+        )
+        .await;
+        assert_eq!(
+            app.version_picker
+                .as_ref()
+                .unwrap()
+                .resolved_meta
+                .get("820002")
+                .and_then(|m| m.bundle_short_version.as_deref()),
+            Some("1.5.0")
+        );
+
+        handle_key(&mut app, key(KeyCode::Char('r'), KeyEventKind::Press));
+        assert!(matches!(rx.try_recv(), Ok(Action::ReloadVersionPicker)));
+
+        handle_key(&mut app, key(KeyCode::Enter, KeyEventKind::Press));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::DownloadSelectedFromVersionPicker {
+                auto_install: false
+            })
+        ));
+
+        handle_key(&mut app, key(KeyCode::Char('i'), KeyEventKind::Press));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Action::DownloadSelectedFromVersionPicker { auto_install: true })
+        ));
+
+        handle_key(&mut app, key(KeyCode::Esc, KeyEventKind::Press));
+        assert!(matches!(rx.try_recv(), Ok(Action::CloseVersionPicker)));
+
+        // Closing aborts any background tasks and returns to Normal mode.
+        let dummy_list = tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        });
+        let dummy_meta = tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        });
+        let list_abort = dummy_list.abort_handle();
+        let meta_abort = dummy_meta.abort_handle();
+        if let Some(ref mut p) = app.version_picker {
+            p.list_task = Some(dummy_list);
+            p.meta_tasks.insert("810001".into(), dummy_meta);
+        }
+
+        crate::tui::process_action(&mut app, Action::CloseVersionPicker).await;
+        tokio::task::yield_now().await;
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert!(app.version_picker.is_none());
+        assert!(list_abort.is_finished());
+        assert!(meta_abort.is_finished());
+    }
+
+    #[tokio::test]
+    async fn older_version_downloads_coexist_with_latest_and_deduplicate_per_build() {
+        use crate::tui::versions::{VersionItem, VersionPickerState};
+
+        let (mut app, _rx) = test_app_with_rx();
+        app.account = Some(dummy_account());
+
+        // Hold all semaphore permits so spawned workers stay cleanly in `Queued` without network I/O.
+        let _permits = Arc::clone(&app.download_semaphore)
+            .acquire_many_owned(3)
+            .await
+            .unwrap();
+
+        // 1. Start downloading Latest from Search.
+        crate::tui::enqueue_download(
+            &mut app,
+            "com.example.app".into(),
+            "Demo".into(),
+            100,
+            Platform::IPhone,
+            None,
+            true,
+            None,
+            false,
+        );
+        assert_eq!(app.downloads.len(), 1);
+        assert!(app.downloads[0].is_latest);
+        assert_eq!(app.downloads[0].external_version_id, None);
+
+        // 2. Picking an older version (#810001) enqueues a separate task instead of joining Latest.
+        let mut picker = VersionPickerState::new(1, demo_app(), Platform::IPhone);
+        picker.is_loading = false;
+        picker.versions = vec![
+            VersionItem {
+                rank: 1,
+                external_version_id: "830003".into(),
+                initial_version_string: None,
+                is_latest: true,
+            },
+            VersionItem {
+                rank: 2,
+                external_version_id: "810001".into(),
+                initial_version_string: Some("1.0".into()),
+                is_latest: false,
+            },
+        ];
+        picker.table_state.select(Some(1));
+        app.version_picker = Some(picker);
+        app.input_mode = InputMode::VersionPicker;
+
+        crate::tui::process_action(
+            &mut app,
+            Action::DownloadSelectedFromVersionPicker {
+                auto_install: false,
+            },
+        )
+        .await;
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert!(app.version_picker.is_none());
+        assert_eq!(app.downloads.len(), 2);
+        assert!(!app.downloads[1].is_latest);
+        assert_eq!(
+            app.downloads[1].external_version_id.as_deref(),
+            Some("810001")
+        );
+        assert_eq!(
+            app.downloads[1].version_label.as_deref(),
+            Some("v1.0 (#810001)")
+        );
+
+        // 3. Enqueuing the same older version again joins it (promoting auto_install) without adding #3.
+        crate::tui::enqueue_download(
+            &mut app,
+            "com.example.app".into(),
+            "Demo".into(),
+            100,
+            Platform::IPhone,
+            Some("810001".into()),
+            false,
+            Some("v1.0 (#810001)".into()),
+            true,
+        );
+        assert_eq!(app.downloads.len(), 2);
+        assert!(app.downloads[1].auto_install);
+
+        // 4. Enqueuing `[latest]` (#830003, is_latest = true) from Version Picker joins task #0.
+        crate::tui::enqueue_download(
+            &mut app,
+            "com.example.app".into(),
+            "Demo".into(),
+            100,
+            Platform::IPhone,
+            Some("830003".into()),
+            true,
+            Some("#830003 (latest)".into()),
+            true,
+        );
+        assert_eq!(app.downloads.len(), 2);
+        assert!(app.downloads[0].auto_install);
+        assert_eq!(
+            app.downloads[0].version_label.as_deref(),
+            Some("#830003 (latest)")
+        );
+
+        // Clean up queued workers.
+        for id in [0, 1] {
+            crate::tui::process_action(&mut app, Action::CancelDownload(id)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn macos_ota_in_version_picker_keeps_modal_open_with_hint() {
+        use crate::tui::versions::{VersionItem, VersionPickerState};
+
+        let (mut app, _rx) = test_app_with_rx();
+        app.account = Some(dummy_account());
+
+        let mut picker = VersionPickerState::new(1, demo_app(), Platform::MacOS);
+        picker.is_loading = false;
+        picker.versions = vec![VersionItem {
+            rank: 1,
+            external_version_id: "850001".into(),
+            initial_version_string: None,
+            is_latest: true,
+        }];
+        picker.clamp_selection();
+        app.version_picker = Some(picker);
+        app.input_mode = InputMode::VersionPicker;
+
+        crate::tui::process_action(
+            &mut app,
+            Action::DownloadSelectedFromVersionPicker { auto_install: true },
+        )
+        .await;
+        assert_eq!(app.input_mode, InputMode::VersionPicker);
+        assert!(app.version_picker.is_some());
+        assert!(app.downloads.is_empty());
+        assert!(app.status_message.contains("download .pkg"));
+    }
+
+    #[test]
+    fn saved_packages_are_found_by_exact_external_version_id_and_platform() {
+        let dir = temp_dir("saved-vid");
+        for name in [
+            "com.example.app_810001_1.0.ipa",
+            "com.example.app_820002_1.0.ipa.partial",
+            "com.example.app_ipad_810001_1.0.ipa",
+        ] {
+            std::fs::write(dir.join(name), b"").unwrap();
+        }
+
+        assert_eq!(
+            crate::tui::find_saved_ipa_by_version_id(
+                &dir,
+                "com.example.app",
+                "810001",
+                Platform::IPhone
+            ),
+            Some(dir.join("com.example.app_810001_1.0.ipa"))
+        );
+        assert_eq!(
+            crate::tui::find_saved_ipa_by_version_id(
+                &dir,
+                "com.example.app",
+                "810001",
+                Platform::IPad
+            ),
+            Some(dir.join("com.example.app_ipad_810001_1.0.ipa"))
+        );
+        assert_eq!(
+            crate::tui::find_saved_ipa_by_version_id(
+                &dir,
+                "com.example.app",
+                "820002",
+                Platform::IPhone
+            ),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

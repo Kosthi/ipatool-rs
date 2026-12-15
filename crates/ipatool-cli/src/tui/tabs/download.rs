@@ -19,7 +19,7 @@ pub fn render(f: &mut Frame, app: &mut App_, area: Rect) {
             Line::from(""),
             Line::from(Span::styled("  No active downloads.", theme::label())),
             Line::from(Span::styled(
-                "  Search for an app and press d to download or i to install.",
+                "  Search for an app and press d to download, v for older versions, or i to install.",
                 theme::label(),
             )),
         ];
@@ -32,7 +32,10 @@ pub fn render(f: &mut Frame, app: &mut App_, area: Rect) {
         .iter()
         .map(|dl| {
             let available_width = area.width.saturating_sub(4) as usize;
-            let platform_tag = format!("[{}]", dl.platform.display_name());
+            let platform_tag = match dl.version_label.as_deref() {
+                Some(ver) => format!("[{} · {ver}]", dl.platform.display_name()),
+                None => format!("[{}]", dl.platform.display_name()),
+            };
 
             match dl.stage {
                 DownloadStage::Downloading | DownloadStage::Retrying if dl.total > 0 => {
