@@ -67,16 +67,16 @@ enum Commands {
             short = 'l',
             long,
             alias = "max-results",
-            default_value_t = ipatool_core::api::purchases::DEFAULT_PURCHASES_LIMIT
+            default_value_t = std::num::NonZeroUsize::new(ipatool_core::api::purchases::DEFAULT_PURCHASES_LIMIT).unwrap()
         )]
-        limit: usize,
+        limit: std::num::NonZeroUsize,
         /// Page number (1-based)
-        #[arg(long, default_value_t = 1)]
-        page: usize,
+        #[arg(long, default_value_t = std::num::NonZeroUsize::MIN)]
+        page: std::num::NonZeroUsize,
         /// Return all matching purchased apps without pagination
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["limit", "page"])]
         all: bool,
-        /// Filter by platform: iphone, ipad, tvos, macos, or visionos
+        /// Filter by platform: iphone, ipad, macos, or visionos
         #[arg(short = 'p', long)]
         platform: Option<Platform>,
         /// Filter by app name, bundle identifier, or numeric App ID
@@ -255,8 +255,8 @@ async fn main() -> Result<()> {
                 &client,
                 platform,
                 search.as_deref(),
-                page,
-                limit,
+                page.get(),
+                limit.get(),
                 all,
                 &account,
                 cli.format,
@@ -415,7 +415,7 @@ mod tests {
                     ..
                 }) => {
                     assert_eq!(platform, Some(expected));
-                    assert_eq!(limit, 20);
+                    assert_eq!(limit.get(), 20);
                     assert_eq!(search.as_deref(), Some("demo"));
                 }
                 _ => panic!("expected Purchases"),
@@ -457,5 +457,14 @@ mod tests {
             }
             _ => panic!("expected Download"),
         }
+    }
+
+    #[test]
+    fn purchases_rejects_zero_pagination_and_all_conflicts() {
+        assert!(Cli::try_parse_from(["ipatool", "purchases", "--all"]).is_ok());
+        assert!(Cli::try_parse_from(["ipatool", "purchases", "--all", "--page", "2"]).is_err());
+        assert!(Cli::try_parse_from(["ipatool", "purchases", "--all", "--limit", "10"]).is_err());
+        assert!(Cli::try_parse_from(["ipatool", "purchases", "--page", "0"]).is_err());
+        assert!(Cli::try_parse_from(["ipatool", "purchases", "--limit", "0"]).is_err());
     }
 }

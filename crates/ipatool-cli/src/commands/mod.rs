@@ -134,29 +134,27 @@ pub async fn resolve_app_id_or_purchased(
     eprintln!(
         "Not found in public {country} storefront; checking account purchase history for delisted app..."
     );
-    let owned =
-        match api::purchases::find_purchased_app_by_bundle_id(client, account, bid, Some(platform))
-            .await
-        {
-            Ok(found) => found,
-            Err(e) if e.is_token_expired() => {
-                eprintln!("Token expired, re-authenticating...");
-                *account = reauth_or_fail(client, account).await?;
-                api::purchases::find_purchased_app_by_bundle_id(
-                    client,
-                    account,
-                    bid,
-                    Some(platform),
-                )
+    let owned = match api::purchases::find_purchased_app_by_bundle_id(
+        client,
+        account,
+        bid,
+        Some(platform),
+    )
+    .await
+    {
+        Err(e) if e.is_token_expired() => {
+            eprintln!("Token expired, re-authenticating...");
+            *account = reauth_or_fail(client, account).await?;
+            api::purchases::find_purchased_app_by_bundle_id(client, account, bid, Some(platform))
                 .await
-                .ok()
-                .flatten()
-            }
-            Err(e) => {
-                tracing::debug!("purchase history fallback failed ({e}); returning not found");
-                None
-            }
-        };
+        }
+        other => other,
+    }
+    .with_context(|| {
+        format!(
+            "{bid} was not found in the public {country} storefront, and querying account purchase history failed"
+        )
+    })?;
 
     if let Some(purchased) = owned {
         eprintln!(

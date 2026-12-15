@@ -12,7 +12,7 @@ const MAX_REDIRECTS: u32 = 5;
 const AUTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Header carrying the SAP signature over the request body.
-const ACTION_SIGNATURE_HEADER: &str = "X-Apple-ActionSignature";
+pub(crate) const ACTION_SIGNATURE_HEADER: &str = "X-Apple-ActionSignature";
 
 pub async fn login(
     client: &AppleClient,

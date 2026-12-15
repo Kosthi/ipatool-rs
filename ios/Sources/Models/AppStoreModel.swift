@@ -71,7 +71,6 @@ final class AppStoreModel: ObservableObject {
     @Published var purchasedApps: [FfiPurchasedApp] = []
     @Published var isLoadingPurchases: Bool = false
     @Published var hasLoadedPurchases: Bool = false
-    @Published var purchasesNeedsRefresh: Bool = false
     @Published var purchasesError: String?
     @Published var cacheBytes: UInt64 = 0
     @Published var otaCaFingerprint: String = ""
@@ -80,9 +79,7 @@ final class AppStoreModel: ObservableObject {
 
     private var runningTasks: [String: (seq: UInt64, task: Task<Void, Never>)] = [:]
     private var downloadTaskSeq: UInt64 = 0
-    private var purchasesTask: Task<Void, Never>?
     private var purchasesSeq: UInt64 = 0
-    private var sessionPurchasedApps: [FfiPurchasedApp] = []
 
     static let popularCountryCodes: [String] = [
         "US", "CN", "HK", "TW", "JP", "KR", "SG", "GB", "DE", "FR", "CA", "AU",
@@ -169,19 +166,15 @@ final class AppStoreModel: ObservableObject {
     }
 
     private func resetPurchasedApps() {
-        purchasesTask?.cancel()
-        purchasesTask = nil
         purchasesSeq &+= 1
         purchasedApps = []
-        sessionPurchasedApps = []
         isLoadingPurchases = false
         hasLoadedPurchases = false
-        purchasesNeedsRefresh = false
         purchasesError = nil
     }
 
-    func recordNewlyPurchasedApp(app: FfiApp) {
-        recordNewlyPurchasedApp(
+    func insertPurchasedAppIfLoaded(app: FfiApp) {
+        insertPurchasedAppIfLoaded(
             id: app.id,
             bundleId: app.bundleId,
             name: app.name,
@@ -190,85 +183,40 @@ final class AppStoreModel: ObservableObject {
         )
     }
 
-    /// Records an app as newly purchased only if it is not already in the loaded library
-    /// (used when `listVersions(autoPurchase: true)` may have auto-claimed an unowned free app).
-    func recordOwnedIfMissing(app: FfiApp) {
-        if let idx = purchasedApps.firstIndex(where: { $0.id == app.id }) {
-            if !purchasedApps[idx].platforms.contains(app.platform) {
-                purchasedApps[idx].platforms.append(app.platform)
-                purchasesNeedsRefresh = true
-            }
-            return
-        }
-        recordNewlyPurchasedApp(app: app)
-    }
-
-    private func recordNewlyPurchasedApp(
+    private func insertPurchasedAppIfLoaded(
         id: Int64,
         bundleId: String,
         name: String,
         version: String?,
         platform: FfiPlatform
     ) {
+        guard account != nil, hasLoadedPurchases else { return }
+        guard !purchasedApps.contains(where: { $0.id == id }) else { return }
+
         let now = Date()
-        let unix = Int64(now.timeIntervalSince1970)
-        let iso = ISO8601DateFormatter().string(from: now)
         let entry = FfiPurchasedApp(
             id: id,
             bundleId: bundleId,
             name: name,
             version: version,
-            purchaseDate: iso,
-            purchaseDateUnix: unix,
+            purchaseDate: ISO8601DateFormatter().string(from: now),
+            purchaseDateUnix: Int64(now.timeIntervalSince1970),
             platforms: [platform],
             defaultPlatform: platform
         )
-
-        Self.upsertPurchasedEntry(&sessionPurchasedApps, entry: entry)
-        if hasLoadedPurchases {
-            Self.upsertPurchasedEntry(&purchasedApps, entry: entry)
-        }
-        purchasesNeedsRefresh = true
-        if selectedTab == .library && !isLoadingPurchases {
-            loadPurchasedApps(forceRefresh: true)
-        }
-    }
-
-    private static func upsertPurchasedEntry(_ list: inout [FfiPurchasedApp], entry: FfiPurchasedApp) {
-        if let idx = list.firstIndex(where: { $0.id == entry.id }) {
-            for plat in entry.platforms where !list[idx].platforms.contains(plat) {
-                list[idx].platforms.append(plat)
-            }
-            if list[idx].version == nil, let ver = entry.version {
-                list[idx].version = ver
-            }
-        } else {
-            list.insert(entry, at: 0)
-        }
+        purchasedApps.insert(entry, at: 0)
     }
 
     func loadPurchasedApps(forceRefresh: Bool = false) {
-        guard core != nil else {
-            purchasesError = startupError ?? L10n.tr("error.core_not_ready")
-            return
-        }
-        guard account != nil else {
-            purchasesError = L10n.tr("error.not_authenticated")
-            return
-        }
-        if !forceRefresh && !purchasesNeedsRefresh && (isLoadingPurchases || hasLoadedPurchases) {
-            return
-        }
-        if isLoadingPurchases && !forceRefresh {
-            return
-        }
-        purchasesTask?.cancel()
-        purchasesTask = Task { [weak self] in
-            await self?.reloadPurchasedAppsAsync()
+        Task { [weak self] in
+            await self?.reloadPurchasedAppsAsync(forceRefresh: forceRefresh)
         }
     }
 
-    func reloadPurchasedAppsAsync() async {
+    func reloadPurchasedAppsAsync(forceRefresh: Bool = true) async {
+        guard forceRefresh || (!isLoadingPurchases && !hasLoadedPurchases && purchasesError == nil) else {
+            return
+        }
         guard let core else {
             purchasesError = startupError ?? L10n.tr("error.core_not_ready")
             return
@@ -281,28 +229,18 @@ final class AppStoreModel: ObservableObject {
         purchasesSeq &+= 1
         let seq = purchasesSeq
         isLoadingPurchases = true
-        purchasesNeedsRefresh = false
         purchasesError = nil
 
         do {
-            var items = try await core.listPurchasedApps()
-            guard seq == purchasesSeq, !Task.isCancelled else { return }
-            for local in sessionPurchasedApps.reversed() {
-                if let idx = items.firstIndex(where: { $0.id == local.id }) {
-                    for plat in local.platforms where !items[idx].platforms.contains(plat) {
-                        items[idx].platforms.append(plat)
-                    }
-                } else {
-                    items.insert(local, at: 0)
-                }
-            }
+            let items = try await core.listPurchasedApps()
+            guard seq == purchasesSeq else { return }
             purchasedApps = items
             hasLoadedPurchases = true
             isLoadingPurchases = false
             cacheBytes = core.cacheSizeBytes()
             account = core.currentAccount()
         } catch {
-            guard seq == purchasesSeq, !Task.isCancelled else { return }
+            guard seq == purchasesSeq else { return }
             isLoadingPurchases = false
             purchasesError = Formatters.friendlyError(error)
         }
@@ -509,7 +447,7 @@ final class AppStoreModel: ObservableObject {
             if activeDownloads[idx].didPurchaseLicense {
                 activeDownloads[idx].didPurchaseLicense = false
                 let snap = activeDownloads[idx]
-                recordNewlyPurchasedApp(
+                insertPurchasedAppIfLoaded(
                     id: snap.appId,
                     bundleId: snap.bundleId,
                     name: snap.appName,

@@ -3,14 +3,13 @@
 use anyhow::{Context, Result, bail};
 
 use ipatool_core::api;
-use ipatool_core::api::purchases::MAX_PURCHASES_LIMIT;
 use ipatool_core::client::AppleClient;
 use ipatool_core::model::{Account, Platform};
 
 use super::reauth_or_fail;
 use crate::output::{self, OutputFormat};
 
-const MAX_PURCHASES_ATTEMPTS: u32 = 3;
+const MAX_REAUTH_RETRIES: u32 = 2;
 
 pub async fn list(
     client: &AppleClient,
@@ -22,46 +21,26 @@ pub async fn list(
     account: &Account,
     format: OutputFormat,
 ) -> Result<()> {
-    if page == 0 {
-        bail!("--page must be greater than 0");
-    }
-    if !all {
-        if limit == 0 {
-            bail!("--limit must be greater than 0");
-        }
-        if limit > MAX_PURCHASES_LIMIT {
-            bail!("--limit must not exceed {MAX_PURCHASES_LIMIT} (or pass --all)");
-        }
+    if platform == Some(Platform::AppleTV) {
+        bail!(
+            "Apple's purchase history does not tag tvOS apps separately; \
+             omit --platform (or use --search) to locate the app, then download with `-i <app-id> -p tvos`"
+        );
     }
 
     let mut account = account.clone();
-    let mut all_apps = None;
-    let mut last_error = None;
-
-    for attempt in 0..MAX_PURCHASES_ATTEMPTS {
+    let mut reauths = 0u32;
+    let all_apps = loop {
         match api::purchases::list_all_purchases(client, &account).await {
-            Ok(apps) => {
-                all_apps = Some(apps);
-                break;
-            }
-            Err(e) if e.is_token_expired() && attempt + 1 < MAX_PURCHASES_ATTEMPTS => {
-                last_error = Some(e.to_string());
-                eprintln!(
-                    "Token expired, re-authenticating (attempt {})...",
-                    attempt + 1
-                );
+            Ok(apps) => break apps,
+            Err(e) if e.is_token_expired() && reauths < MAX_REAUTH_RETRIES => {
+                reauths += 1;
+                eprintln!("Token expired, re-authenticating (attempt {reauths})...");
                 account = reauth_or_fail(client, &account).await?;
             }
             Err(e) => return Err(e).context("failed to list purchased apps"),
         }
-    }
-
-    let all_apps = all_apps.with_context(|| {
-        last_error.map_or_else(
-            || "failed to list purchased apps after retries".to_string(),
-            |e| format!("failed to list purchased apps after retries: {e}"),
-        )
-    })?;
+    };
 
     let effective_limit = if all { None } else { Some(limit) };
     let result = api::purchases::filter_and_paginate_purchases(
@@ -88,4 +67,44 @@ pub async fn list(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn tvos_filter_bails_with_clear_guidance() {
+        let client = AppleClient::new(
+            ipatool_core::guid::MachineIdentity {
+                guid: "AABBCCDDEEFF".into(),
+                hardware_id: vec![0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF],
+            },
+            None,
+            std::env::temp_dir().join("ipatool-rs-test-cache"),
+        )
+        .unwrap();
+        let account = Account {
+            email: "user@example.com".into(),
+            password_token: "token".into(),
+            directory_services_id: "123".into(),
+            name: "Test".into(),
+            store_front: "143441-1,29".into(),
+            pod: None,
+            password: None,
+        };
+        let err = list(
+            &client,
+            Some(Platform::AppleTV),
+            None,
+            1,
+            25,
+            false,
+            &account,
+            OutputFormat::Text,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("does not tag tvOS"));
+    }
 }

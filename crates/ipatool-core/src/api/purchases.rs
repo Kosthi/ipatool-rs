@@ -16,6 +16,7 @@ use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use time::{Month, OffsetDateTime, UtcOffset, Weekday};
 
+use super::auth::ACTION_SIGNATURE_HEADER;
 use crate::client::AppleClient;
 use crate::error::{ClientError, StoreError};
 use crate::model::app::{App, UNKNOWN_PRICE};
@@ -28,8 +29,6 @@ const DAAP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_DAAP_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_DMAP_DEPTH: usize = 16;
 
-const ACTION_SIGNATURE_HEADER: &str = "X-Apple-ActionSignature";
-
 const MEDIA_KIND_IOS_APP: u64 = 131_072;
 const MEDIA_KIND_ARCADE_APP: u64 = 262_144;
 const MEDIA_KIND_MAC_APP: u64 = 67_108_864;
@@ -39,7 +38,6 @@ const MEDIA_KIND_MAC_APP: u64 = 67_108_864;
 const PURCHASE_STOREFRONT_FLAVORS: [&str; 2] = ["34", "13"];
 
 pub const DEFAULT_PURCHASES_LIMIT: usize = 25;
-pub const MAX_PURCHASES_LIMIT: usize = 500;
 
 /// An application owned by the authenticated Apple Account, as reported by
 /// Apple's purchase-history DAAP database (including delisted apps).
@@ -90,31 +88,13 @@ impl PurchasedApp {
     /// Converts this purchased record into a core [`App`] suitable for download
     /// and version-history flows without requiring a public storefront lookup.
     pub fn to_app(&self) -> App {
-        let mut extra = HashMap::new();
-        if let Some(ref date) = self.purchase_date {
-            extra.insert(
-                "purchaseDate".to_string(),
-                serde_json::Value::String(date.clone()),
-            );
-        }
-        if !self.platforms.is_empty() {
-            extra.insert(
-                "platforms".to_string(),
-                serde_json::Value::Array(
-                    self.platforms
-                        .iter()
-                        .map(|p| serde_json::Value::String(p.as_str().to_string()))
-                        .collect(),
-                ),
-            );
-        }
         App {
             id: self.id,
             bundle_id: self.bundle_id.clone(),
             name: self.name.clone(),
             version: self.version.clone(),
             price: UNKNOWN_PRICE,
-            extra,
+            extra: HashMap::new(),
         }
     }
 }
@@ -136,50 +116,39 @@ pub async fn list_all_purchases(
     client: &AppleClient,
     account: &Account,
 ) -> Result<Vec<PurchasedApp>, ClientError> {
+    list_all_purchases_at(client, account, PURCHASE_DAAP_BASE_URL, None).await
+}
+
+async fn list_all_purchases_at(
+    client: &AppleClient,
+    account: &Account,
+    base_url: &str,
+    provided_signer: Option<&dyn ActionSigner>,
+) -> Result<Vec<PurchasedApp>, ClientError> {
     let base_sf = storefront_base(&account.store_front)?;
     let sf_mobile = format!("{base_sf},{}", PURCHASE_STOREFRONT_FLAVORS[0]);
     let sf_mac = format!("{base_sf},{}", PURCHASE_STOREFRONT_FLAVORS[1]);
 
-    let (mobile_session, mac_session, signer) = tokio::try_join!(
-        daap_login(client, account, &sf_mobile),
-        daap_login(client, account, &sf_mac),
+    let (mobile_session, mac_session, owned_signer) = tokio::try_join!(
+        daap_login_at(client, account, &sf_mobile, base_url),
+        daap_login_at(client, account, &sf_mac, base_url),
         async {
+            if provided_signer.is_some() {
+                return Ok(None);
+            }
             let bag = crate::api::bag::fetch_bag(client).await?;
-            crate::sap::new_default_signer(client, &bag.sap, client.hardware_id()).await
+            let signer =
+                crate::sap::new_default_signer(client, &bag.sap, client.hardware_id()).await?;
+            Ok(Some(signer))
         }
     )?;
 
-    let (mobile_apps, mac_apps) = tokio::try_join!(
-        fetch_storefront_items(client, account, &sf_mobile, mobile_session, &signer),
-        fetch_storefront_items(client, account, &sf_mac, mac_session, &signer),
-    )?;
-
-    Ok(finalize_purchased_apps(mobile_apps, mac_apps))
-}
-
-/// Variant of [`list_all_purchases`] using an already-established [`ActionSigner`].
-pub async fn list_all_purchases_with_signer(
-    client: &AppleClient,
-    account: &Account,
-    signer: &dyn ActionSigner,
-) -> Result<Vec<PurchasedApp>, ClientError> {
-    list_all_purchases_at_base_url(client, account, signer, PURCHASE_DAAP_BASE_URL).await
-}
-
-async fn list_all_purchases_at_base_url(
-    client: &AppleClient,
-    account: &Account,
-    signer: &dyn ActionSigner,
-    base_url: &str,
-) -> Result<Vec<PurchasedApp>, ClientError> {
-    let base_sf = storefront_base(&account.store_front)?;
-    let sf_mobile = format!("{base_sf},{}", PURCHASE_STOREFRONT_FLAVORS[0]);
-    let sf_mac = format!("{base_sf},{}", PURCHASE_STOREFRONT_FLAVORS[1]);
-
-    let (mobile_session, mac_session) = tokio::try_join!(
-        daap_login_at(client, account, &sf_mobile, base_url),
-        daap_login_at(client, account, &sf_mac, base_url),
-    )?;
+    let signer: &dyn ActionSigner = match provided_signer {
+        Some(s) => s,
+        None => owned_signer
+            .as_ref()
+            .expect("default signer initialized when none provided"),
+    };
 
     let (mobile_apps, mac_apps) = tokio::try_join!(
         fetch_storefront_items_at(
@@ -240,13 +209,13 @@ pub fn filter_and_paginate_purchases(
     page: usize,
     limit: Option<usize>,
 ) -> ListPurchasesOutput {
-    let page = page.max(1);
+    let page = if limit.is_none() { 1 } else { page.max(1) };
     let query = search
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
+        .map(str::to_lowercase);
 
-    let filtered: Vec<PurchasedApp> = apps
+    let filtered: Vec<&PurchasedApp> = apps
         .iter()
         .filter(|app| match platform {
             Some(p) => app.supports_platform(p),
@@ -254,26 +223,30 @@ pub fn filter_and_paginate_purchases(
         })
         .filter(|app| match query.as_deref() {
             Some(q) => {
-                app.name.to_ascii_lowercase().contains(q)
-                    || app.bundle_id.to_ascii_lowercase().contains(q)
+                app.name.to_lowercase().contains(q)
+                    || app.bundle_id.to_lowercase().contains(q)
                     || app.id.to_string().contains(q)
             }
             None => true,
         })
-        .cloned()
         .collect();
 
     let total_count = filtered.len();
     let paged = match limit {
-        Some(lim) if lim > 0 => paginate_slice(&filtered, page, lim),
-        Some(_) => Vec::new(),
-        None => {
-            if page == 1 {
-                filtered
-            } else {
-                Vec::new()
-            }
+        Some(lim) if lim > 0 => {
+            let start = page
+                .saturating_sub(1)
+                .checked_mul(lim)
+                .unwrap_or(total_count);
+            filtered
+                .into_iter()
+                .skip(start)
+                .take(lim)
+                .cloned()
+                .collect()
         }
+        Some(_) => Vec::new(),
+        None => filtered.into_iter().cloned().collect(),
     };
 
     ListPurchasesOutput {
@@ -282,20 +255,6 @@ pub fn filter_and_paginate_purchases(
         page,
         apps: paged,
     }
-}
-
-fn paginate_slice(apps: &[PurchasedApp], page: usize, limit: usize) -> Vec<PurchasedApp> {
-    if page == 0 || limit == 0 {
-        return Vec::new();
-    }
-    let Some(start) = page.checked_sub(1).and_then(|idx| idx.checked_mul(limit)) else {
-        return Vec::new();
-    };
-    if start >= apps.len() {
-        return Vec::new();
-    }
-    let end = start.saturating_add(limit).min(apps.len());
-    apps[start..end].to_vec()
 }
 
 fn storefront_base(store_front: &str) -> Result<&str, ClientError> {
@@ -314,14 +273,6 @@ fn media_kind_query() -> String {
          'com.apple.itunes.extended\\-media\\-kind:{MEDIA_KIND_ARCADE_APP}',\
          'com.apple.itunes.extended\\-media\\-kind:{MEDIA_KIND_MAC_APP}')"
     )
-}
-
-async fn daap_login(
-    client: &AppleClient,
-    account: &Account,
-    store_front: &str,
-) -> Result<u32, ClientError> {
-    daap_login_at(client, account, store_front, PURCHASE_DAAP_BASE_URL).await
 }
 
 async fn daap_login_at(
@@ -351,24 +302,6 @@ async fn daap_login_at(
         )
     })?;
     Ok(session_id)
-}
-
-async fn fetch_storefront_items(
-    client: &AppleClient,
-    account: &Account,
-    store_front: &str,
-    session_id: u32,
-    signer: &dyn ActionSigner,
-) -> Result<Vec<PurchasedApp>, ClientError> {
-    fetch_storefront_items_at(
-        client,
-        account,
-        store_front,
-        session_id,
-        signer,
-        PURCHASE_DAAP_BASE_URL,
-    )
-    .await
 }
 
 async fn fetch_storefront_items_at(
@@ -472,7 +405,7 @@ async fn send_daap_post(
 
     let resp = req.body(body).send().await?;
     let status = resp.status();
-    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+    if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(ClientError::Store(StoreError::PasswordTokenExpired));
     }
     if status != reqwest::StatusCode::OK {
@@ -496,12 +429,7 @@ async fn send_daap_post(
     let data = if is_gzip {
         decompress_gzip_bounded(&raw)?
     } else {
-        if raw.len() > MAX_DAAP_RESPONSE_BYTES {
-            return Err(ClientError::UnexpectedResponse(
-                "purchase history response exceeds 32 MiB limit".into(),
-            ));
-        }
-        raw.to_vec()
+        Vec::from(raw)
     };
 
     check_dmap_status(label, &data)?;
@@ -561,7 +489,7 @@ fn push_dmap_u32(buf: &mut Vec<u8>, tag: [u8; 4], value: u32) {
 
 fn check_dmap_status(label: &str, data: &[u8]) -> Result<(), ClientError> {
     if let Some(status) = first_dmap_u64(data, *b"mstt")? {
-        if status == 401 || status == 403 {
+        if status == 401 {
             return Err(ClientError::Store(StoreError::PasswordTokenExpired));
         }
         if status != 200 {
@@ -591,17 +519,7 @@ fn first_dmap_u64(data: &[u8], target: [u8; 4]) -> Result<Option<u64>, ClientErr
         if found.is_some() || tag != target {
             return Ok(());
         }
-        let val = match payload.len() {
-            4 => u64::from(u32::from_be_bytes(payload.try_into().unwrap())),
-            8 => u64::from_be_bytes(payload.try_into().unwrap()),
-            other => {
-                return Err(ClientError::UnexpectedResponse(format!(
-                    "DMAP tag {} has invalid integer length {other}",
-                    String::from_utf8_lossy(&target)
-                )));
-            }
-        };
-        found = Some(val);
+        found = Some(decode_dmap_uint(tag, payload)?);
         Ok(())
     })?;
     Ok(found)
@@ -619,7 +537,7 @@ pub(crate) fn parse_purchased_apps(data: &[u8]) -> Result<Vec<PurchasedApp>, Cli
         }
         Ok(())
     })?;
-    Ok(merge_purchased_apps(items))
+    Ok(items)
 }
 
 fn parse_single_purchased_app(data: &[u8]) -> Result<PurchasedApp, ClientError> {
@@ -657,14 +575,10 @@ fn parse_single_purchased_app(data: &[u8]) -> Result<PurchasedApp, ClientError> 
                 version = (!s.is_empty()).then_some(s);
             }
             b"asdp" => {
-                if payload.len() != 4 {
-                    return Err(ClientError::UnexpectedResponse(format!(
-                        "owned app purchase date has invalid length {}",
-                        payload.len()
-                    )));
-                }
-                let secs = i64::from(u32::from_be_bytes(payload.try_into().unwrap()));
-                if secs > 0 {
+                if let Ok(raw) = decode_dmap_uint(tag, payload)
+                    && let Ok(secs) = i64::try_from(raw)
+                    && secs > 0
+                {
                     purchase_date_unix = Some(secs);
                 }
             }
@@ -825,12 +739,6 @@ where
         }
 
         let tag: [u8; 4] = data[offset..offset + 4].try_into().unwrap();
-        if !tag.iter().all(|&b| (0x20..=0x7E).contains(&b)) {
-            return Err(ClientError::UnexpectedResponse(format!(
-                "invalid DMAP tag at byte {offset}"
-            )));
-        }
-
         let len = u32::from_be_bytes(data[offset + 4..offset + 8].try_into().unwrap()) as usize;
         let payload_start = offset + 8;
         let remaining = data.len() - payload_start;
@@ -867,7 +775,6 @@ const fn is_dmap_container(tag: &[u8; 4]) -> bool {
             | b"mcty"
             | b"mdcl"
             | b"mlcl"
-            | b"mlit"
             | b"mlog"
             | b"msrv"
             | b"mupd"
@@ -1111,10 +1018,15 @@ mod tests {
     }
 
     #[test]
-    fn maps_dmap_401_and_403_status_to_token_expired_and_rejects_malformed_frames() {
+    fn maps_dmap_401_to_token_expired_keeps_403_as_refusal_and_handles_edge_frames() {
+        let unauthorized = dmap_tag(*b"mlog", &dmap_u32(*b"mstt", 401));
+        let err = check_dmap_status("login", &unauthorized).unwrap_err();
+        assert!(err.is_token_expired());
+
         let forbidden = dmap_tag(*b"mlog", &dmap_u32(*b"mstt", 403));
         let err = check_dmap_status("login", &forbidden).unwrap_err();
-        assert!(err.is_token_expired());
+        assert!(!err.is_token_expired());
+        assert!(err.to_string().contains("403"));
 
         let truncated = b"adbs\x00\x00\x00\x10short";
         let err = parse_purchased_apps(truncated).unwrap_err();
@@ -1122,6 +1034,27 @@ mod tests {
             err.to_string()
                 .contains("exceeds remaining response length")
         );
+
+        // Non-ASCII unknown tag and malformed optional `asdp` must not break account parsing.
+        let mut inner = Vec::new();
+        inner.extend_from_slice(&dmap_u64(*b"aeSI", 555));
+        inner.extend_from_slice(&dmap_str(*b"aeBI", "com.example.uber"));
+        inner.extend_from_slice(&dmap_str(*b"aeLN", "Über App"));
+        inner.extend_from_slice(&dmap_u32(*b"aeMk", 131_072));
+        inner.extend_from_slice(&dmap_u32(*b"aeSS", 1));
+        inner.extend_from_slice(&dmap_tag([0xA9, b'n', b'a', b'm'], b"opaque"));
+        inner.extend_from_slice(&dmap_tag(*b"asdp", &[1, 2, 3]));
+        let body = dmap_tag(*b"adbs", &dmap_tag(*b"mlcl", &dmap_tag(*b"mlit", &inner)));
+        let parsed = parse_purchased_apps(&body).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].purchase_date_unix, None);
+
+        // Unicode case-insensitive search and unbounded pagination ignore page > 1.
+        let matched = filter_and_paginate_purchases(&parsed, None, Some("über"), 2, None);
+        assert_eq!(matched.total_count, 1);
+        assert_eq!(matched.count, 1);
+        assert_eq!(matched.page, 1);
+        assert_eq!(matched.apps[0].id, 555);
     }
 
     #[tokio::test]
@@ -1240,7 +1173,7 @@ mod tests {
         });
         let base_url = format!("http://{addr}/WebObjects/MZPurchaseDaap.woa/purchase");
 
-        let apps = list_all_purchases_at_base_url(&client, &account, signer.as_ref(), &base_url)
+        let apps = list_all_purchases_at(&client, &account, &base_url, Some(signer.as_ref()))
             .await
             .expect("DAAP purchase history succeeds");
 

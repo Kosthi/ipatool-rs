@@ -560,8 +560,6 @@ mod tests {
             library_target_platform: None,
             library_is_loading: false,
             library_has_loaded: false,
-            library_needs_refresh: false,
-            session_purchased_apps: Vec::new(),
             library_error: None,
             library_seq: 0,
             library_task: None,
@@ -995,7 +993,7 @@ mod tests {
         let (mut app, mut rx) = test_app_with_rx();
         app.account = Some(dummy_account());
 
-        let mut picker = VersionPickerState::new(1, demo_app(), Platform::IPhone);
+        let mut picker = VersionPickerState::new(1, demo_app(), Platform::IPhone, true);
         picker.is_loading = false;
         picker.versions = vec![
             VersionItem {
@@ -1196,7 +1194,7 @@ mod tests {
         assert_eq!(app.downloads[0].external_version_id, None);
 
         // 2. Picking an older version (#810001) enqueues a separate task instead of joining Latest.
-        let mut picker = VersionPickerState::new(1, demo_app(), Platform::IPhone);
+        let mut picker = VersionPickerState::new(1, demo_app(), Platform::IPhone, true);
         picker.is_loading = false;
         picker.versions = vec![
             VersionItem {
@@ -1283,7 +1281,7 @@ mod tests {
         let (mut app, _rx) = test_app_with_rx();
         app.account = Some(dummy_account());
 
-        let mut picker = VersionPickerState::new(1, demo_app(), Platform::MacOS);
+        let mut picker = VersionPickerState::new(1, demo_app(), Platform::MacOS, true);
         picker.is_loading = false;
         picker.versions = vec![VersionItem {
             rank: 1,
@@ -1466,7 +1464,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn newly_purchased_app_in_search_immediately_syncs_to_library_and_triggers_refresh() {
+    async fn newly_purchased_app_in_search_inserts_into_loaded_library_without_spurious_refresh() {
         use ipatool_core::api::purchases::PurchasedApp;
 
         let (mut app, mut rx) = test_app_with_rx();
@@ -1492,9 +1490,8 @@ mod tests {
         )
         .await;
         assert!(app.library_has_loaded);
-        assert!(!app.library_needs_refresh);
 
-        // User purchases a brand-new app on the Search tab.
+        // 1. User purchases a brand-new app on the Search tab -> inserted at index 0 immediately.
         let fresh_app = ipatool_core::model::App {
             id: 2002,
             bundle_id: "com.fresh.newapp".into(),
@@ -1506,40 +1503,37 @@ mod tests {
         crate::tui::process_action(
             &mut app,
             Action::LicenseAcquired {
-                app: fresh_app,
+                app: fresh_app.clone(),
                 platform: Platform::IPhone,
                 announce_purchase: true,
             },
         )
         .await;
 
-        // 1. Optimistically visible at index 0 immediately, and status updated.
         assert_eq!(app.status_message, "Purchased: Fresh App");
-        assert!(app.library_needs_refresh);
         assert_eq!(app.library_apps.len(), 2);
         assert_eq!(app.library_apps[0].id, 2002);
         assert_eq!(app.library_apps[0].name, "Fresh App");
 
-        // 2. Switching back to Library triggers a background DAAP refresh even though has_loaded == true.
+        // 2. Switching back to Library does NOT trigger an automatic full DAAP refresh.
         crate::tui::process_action(&mut app, Action::SwitchTab(ActiveTab::Library)).await;
-        assert!(matches!(rx.try_recv(), Ok(Action::RefreshLibrary)));
+        assert!(rx.try_recv().is_err());
 
-        // 3. Even if Apple's DAAP replica lags and omits 2002 on the immediate refresh, 2002 stays at index 0.
-        app.library_seq = 2;
-        app.library_needs_refresh = false;
+        // 3. Re-acquiring an already-listed app does not duplicate or mutate its platforms.
         crate::tui::process_action(
             &mut app,
-            Action::LibraryLoaded {
-                seq: 2,
-                apps: vec![initial_app.clone()],
+            Action::LicenseAcquired {
+                app: fresh_app,
+                platform: Platform::AppleTV,
+                announce_purchase: false,
             },
         )
         .await;
         assert_eq!(app.library_apps.len(), 2);
-        assert_eq!(app.library_apps[0].id, 2002);
+        assert_eq!(app.library_apps[0].platforms, vec![Platform::IPhone]);
 
-        // 4. Once DAAP catches up and includes 2002 (e.g. with iPhone + iPad), it merges without duplicates.
-        app.library_seq = 3;
+        // 4. Manual refresh replaces the list with authoritative server data.
+        app.library_seq = 2;
         let server_caught_up = PurchasedApp {
             id: 2002,
             bundle_id: "com.fresh.newapp".into(),
@@ -1552,7 +1546,7 @@ mod tests {
         crate::tui::process_action(
             &mut app,
             Action::LibraryLoaded {
-                seq: 3,
+                seq: 2,
                 apps: vec![server_caught_up, initial_app],
             },
         )

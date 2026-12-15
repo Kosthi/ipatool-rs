@@ -94,7 +94,7 @@ fn render_filter_bar(f: &mut Frame, app: &App_, area: Rect) {
 }
 
 fn render_content(f: &mut Frame, app: &mut App_, area: Rect) {
-    if app.library_is_loading {
+    if app.library_is_loading && app.library_apps.is_empty() {
         let lines = vec![
             Line::from(""),
             Line::from(""),
@@ -107,7 +107,9 @@ fn render_content(f: &mut Frame, app: &mut App_, area: Rect) {
         return;
     }
 
-    if let Some(ref err) = app.library_error {
+    if let Some(ref err) = app.library_error
+        && app.library_apps.is_empty()
+    {
         let lines = vec![
             Line::from(""),
             Line::from(""),
@@ -169,7 +171,7 @@ fn render_content(f: &mut Frame, app: &mut App_, area: Rect) {
         Layout::horizontal([Constraint::Percentage(60), Constraint::Percentage(40)]).split(area);
 
     render_table(f, app, &filtered, chunks[0]);
-    render_detail(f, app, chunks[1]);
+    render_detail(f, app, &filtered, chunks[1]);
 }
 
 fn render_table(f: &mut Frame, app: &mut App_, filtered: &[usize], area: Rect) {
@@ -215,12 +217,17 @@ fn render_table(f: &mut Frame, app: &mut App_, filtered: &[usize], area: Rect) {
     f.render_stateful_widget(table, area, &mut app.library_table_state);
 }
 
-fn render_detail(f: &mut Frame, app: &App_, area: Rect) {
+fn render_detail(f: &mut Frame, app: &App_, filtered: &[usize], area: Rect) {
     let block = Block::default()
         .borders(Borders::LEFT)
         .border_style(theme::border_dim());
 
-    let Some(selected) = app.selected_library_app() else {
+    let selected = app
+        .library_table_state
+        .selected()
+        .and_then(|sel| filtered.get(sel))
+        .and_then(|&idx| app.library_apps.get(idx));
+    let Some(selected) = selected else {
         let p = Paragraph::new(vec![
             Line::from(""),
             Line::from(Span::styled("  Select a purchased app", theme::label())),

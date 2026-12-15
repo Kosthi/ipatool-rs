@@ -92,12 +92,8 @@ struct LibraryTabView: View {
     }
 
     private func maybeAutoLoadPurchases() {
-        guard store.account != nil, !store.isLoadingPurchases else { return }
-        if !store.hasLoadedPurchases && store.purchasesError == nil {
-            store.loadPurchasedApps(forceRefresh: false)
-        } else if store.purchasesNeedsRefresh {
-            store.loadPurchasedApps(forceRefresh: false)
-        }
+        guard store.account != nil else { return }
+        store.loadPurchasedApps(forceRefresh: false)
     }
 
     private var platformFilterBar: some View {

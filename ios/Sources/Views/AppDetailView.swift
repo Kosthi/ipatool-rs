@@ -13,6 +13,7 @@ struct AppDetailView: View {
     @State private var resolvedMetadata: [String: FfiVersionMetadata] = [:]
     @State private var inspectingIds: Set<String> = []
     @State private var isLoadingVersions: Bool = false
+    @State private var versionRequestSeq: UInt64 = 0
     @State private var isClaimingLicense: Bool = false
     @State private var versionError: String?
     @State private var showFullDescription: Bool = false
@@ -163,6 +164,8 @@ struct AppDetailView: View {
                         Button {
                             guard targetPlatform != plat else { return }
                             targetPlatform = plat
+                            versionRequestSeq &+= 1
+                            isLoadingVersions = false
                             versionList = nil
                             versionError = nil
                             resolvedMetadata = [:]
@@ -425,7 +428,7 @@ struct AppDetailView: View {
                 let currentApp = app
                 try await core.purchaseLicense(appId: currentApp.id, platform: currentApp.platform)
                 isClaimingLicense = false
-                store.recordNewlyPurchasedApp(app: currentApp)
+                store.insertPurchasedAppIfLoaded(app: currentApp)
                 store.alertMessage = L10n.fmt("detail.license_claimed_message", currentApp.name)
             } catch {
                 isClaimingLicense = false
@@ -441,24 +444,27 @@ struct AppDetailView: View {
             store.alertMessage = L10n.tr("detail.auth_required_for_versions")
             return
         }
+        let seq = versionRequestSeq
+        let currentApp = app
+        let shouldAutoPurchase = !isPurchasedLibraryItem && currentApp.price <= 0
         isLoadingVersions = true
         versionError = nil
 
         Task {
             do {
-                let currentApp = app
-                let shouldAutoPurchase = !isPurchasedLibraryItem && currentApp.price <= 0
                 let out = try await core.listVersions(
                     appId: currentApp.id,
                     platform: currentApp.platform,
                     autoPurchase: shouldAutoPurchase
                 )
+                guard seq == versionRequestSeq else { return }
                 versionList = out
                 isLoadingVersions = false
                 if shouldAutoPurchase {
-                    store.recordOwnedIfMissing(app: currentApp)
+                    store.insertPurchasedAppIfLoaded(app: currentApp)
                 }
             } catch {
+                guard seq == versionRequestSeq else { return }
                 versionError = Formatters.friendlyError(error)
                 isLoadingVersions = false
             }
@@ -467,18 +473,22 @@ struct AppDetailView: View {
 
     private func inspectSingleVersion(_ externalId: String) {
         guard let core = store.core, !inspectingIds.contains(externalId) else { return }
+        let seq = versionRequestSeq
+        let currentApp = app
         inspectingIds.insert(externalId)
 
         Task {
             do {
                 let meta = try await core.getVersionMetadata(
-                    appId: app.id,
+                    appId: currentApp.id,
                     externalVersionId: externalId,
-                    platform: app.platform
+                    platform: currentApp.platform
                 )
+                guard seq == versionRequestSeq else { return }
                 resolvedMetadata[externalId] = meta
                 inspectingIds.remove(externalId)
             } catch {
+                guard seq == versionRequestSeq else { return }
                 inspectingIds.remove(externalId)
                 store.alertMessage = L10n.fmt("detail.versions.resolve_failed", externalId, Formatters.friendlyError(error))
             }

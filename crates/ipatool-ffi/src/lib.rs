@@ -415,24 +415,18 @@ impl IpatoolCore {
         run_on_tokio(async move {
             let client = self.client_arc();
             let mut account = self.require_account()?;
-            let mut listed = None;
+            let mut attempt = 0;
 
-            for attempt in 0..MAX_COMMERCE_RETRIES {
+            let apps = loop {
                 match api::purchases::list_all_purchases(&client, &account).await {
-                    Ok(apps) => {
-                        listed = Some(apps);
-                        break;
-                    }
+                    Ok(apps) => break apps,
                     Err(e) if e.is_token_expired() && attempt + 1 < MAX_COMMERCE_RETRIES => {
+                        attempt += 1;
                         account = self.refresh_session(&client, &account).await?;
                     }
                     Err(e) => return Err(FfiError::from(e)),
                 }
-            }
-
-            let apps = listed.ok_or_else(|| FfiError::Store {
-                message: "Failed to list purchased apps after retries".into(),
-            })?;
+            };
             let _ = client.save_cookies(&self.cookie_path);
 
             Ok(apps.into_iter().map(FfiPurchasedApp::from).collect())

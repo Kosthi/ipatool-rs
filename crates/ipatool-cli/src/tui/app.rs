@@ -161,10 +161,6 @@ pub struct App_ {
     pub library_target_platform: Option<Platform>,
     pub library_is_loading: bool,
     pub library_has_loaded: bool,
-    pub library_needs_refresh: bool,
-    /// Newly acquired apps in this session, merged across DAAP refreshes so
-    /// eventual-consistency lag on `pd.itunes.apple.com` never hides a fresh purchase.
-    pub session_purchased_apps: Vec<PurchasedApp>,
     pub library_error: Option<String>,
     pub library_seq: u64,
     pub library_task: Option<tokio::task::JoinHandle<()>>,
@@ -235,8 +231,6 @@ impl App_ {
             library_target_platform: None,
             library_is_loading: false,
             library_has_loaded: false,
-            library_needs_refresh: false,
-            session_purchased_apps: Vec::new(),
             library_error: None,
             library_seq: 0,
             library_task: None,
@@ -276,11 +270,7 @@ impl App_ {
     }
 
     pub fn filtered_library_indices(&self) -> Vec<usize> {
-        let query = self
-            .library_filter_input
-            .value()
-            .trim()
-            .to_ascii_lowercase();
+        let query = self.library_filter_input.value().trim().to_lowercase();
         self.library_apps
             .iter()
             .enumerate()
@@ -291,8 +281,8 @@ impl App_ {
                     return None;
                 }
                 if !query.is_empty()
-                    && !app.name.to_ascii_lowercase().contains(&query)
-                    && !app.bundle_id.to_ascii_lowercase().contains(&query)
+                    && !app.name.to_lowercase().contains(&query)
+                    && !app.bundle_id.to_lowercase().contains(&query)
                     && !app.id.to_string().contains(&query)
                 {
                     return None;
@@ -355,42 +345,27 @@ impl App_ {
         }
         self.library_seq = self.library_seq.wrapping_add(1);
         self.library_apps.clear();
-        self.session_purchased_apps.clear();
         self.library_table_state.select(None);
         self.library_is_loading = false;
         self.library_has_loaded = false;
-        self.library_needs_refresh = false;
         self.library_error = None;
     }
 
-    /// Records a newly purchased/claimed app from Search so it appears immediately in
-    /// the Library tab and triggers a background DAAP sync on the next Library visit.
-    pub fn record_newly_purchased_app(&mut self, app: &App, platform: Platform) {
-        let entry = PurchasedApp::from_newly_purchased(app, platform);
-
-        upsert_purchased_entry(&mut self.session_purchased_apps, &entry);
-        if self.library_has_loaded {
-            upsert_purchased_entry(&mut self.library_apps, &entry);
-            self.clamp_library_selection();
+    /// Optimistically inserts a newly acquired app at the top of an already-loaded
+    /// Library list if absent, leaving existing entries untouched.
+    pub fn insert_purchased_app_if_loaded(&mut self, app: &App, platform: Platform) {
+        if self.account.is_none() || !self.library_has_loaded {
+            return;
         }
-        self.library_needs_refresh = true;
-    }
-
-    /// Merges server-returned DAAP purchases with any newly claimed session purchases
-    /// that Apple's DAAP replica may not have indexed yet.
-    pub fn apply_loaded_library_apps(&mut self, mut server_apps: Vec<PurchasedApp>) {
-        for local in self.session_purchased_apps.iter().rev() {
-            if let Some(existing) = server_apps.iter_mut().find(|a| a.id == local.id) {
-                for &plat in &local.platforms {
-                    if !existing.platforms.contains(&plat) {
-                        existing.platforms.push(plat);
-                    }
-                }
-            } else {
-                server_apps.insert(0, local.clone());
-            }
+        if self
+            .library_apps
+            .iter()
+            .any(|existing| existing.id == app.id)
+        {
+            return;
         }
-        self.library_apps = server_apps;
+        self.library_apps
+            .insert(0, PurchasedApp::from_newly_purchased(app, platform));
         self.clamp_library_selection();
     }
 
@@ -415,20 +390,5 @@ impl App_ {
         self.downloads
             .retain(|d| d.stage != DownloadStage::Complete);
         self.fix_download_selection();
-    }
-}
-
-fn upsert_purchased_entry(list: &mut Vec<PurchasedApp>, entry: &PurchasedApp) {
-    if let Some(existing) = list.iter_mut().find(|a| a.id == entry.id) {
-        for &plat in &entry.platforms {
-            if !existing.platforms.contains(&plat) {
-                existing.platforms.push(plat);
-            }
-        }
-        if existing.version.is_none() && entry.version.is_some() {
-            existing.version = entry.version.clone();
-        }
-    } else {
-        list.insert(0, entry.clone());
     }
 }
