@@ -2,13 +2,16 @@ pub mod auth;
 pub mod download;
 pub mod install;
 pub mod purchase;
+pub mod purchases;
 pub mod search;
 pub mod version;
 
 use anyhow::{Context, Result};
 
+use ipatool_core::api;
 use ipatool_core::client::AppleClient;
 use ipatool_core::error::ClientError;
+use ipatool_core::model::storefront::country_code_from_store_front;
 use ipatool_core::model::{Account, Platform};
 
 pub async fn reauth_or_fail(client: &AppleClient, account: &Account) -> Result<Account> {
@@ -87,6 +90,81 @@ pub fn app_not_found_error(bundle_identifier: &str, country: &str) -> anyhow::Er
     anyhow::anyhow!(
         "app not found for bundle identifier {bundle_identifier} in storefront {country}; check -b/--bundle-identifier"
     )
+}
+
+/// Resolves an App ID from `--app-id` or `--bundle-identifier`, falling back to
+/// the signed-in account's purchase history when a delisted app is no longer
+/// returned by the public iTunes Lookup API.
+pub async fn resolve_app_id_or_purchased(
+    client: &AppleClient,
+    app_id: Option<i64>,
+    bundle_identifier: Option<&str>,
+    platform: Platform,
+    account: &mut Account,
+    missing_flags_msg: &'static str,
+    log_found: bool,
+) -> Result<i64> {
+    if let Some(id) = app_id {
+        return Ok(id);
+    }
+
+    let bid = bundle_identifier.ok_or_else(|| anyhow::anyhow!(missing_flags_msg))?;
+    let country = country_code_from_store_front(&account.store_front).unwrap_or("US");
+
+    if let Some(app) = api::lookup::lookup(client, bid, country, platform)
+        .await
+        .with_context(|| {
+            format!(
+                "lookup failed for bundle identifier {bid} ({}) in storefront {country}",
+                platform.display_name()
+            )
+        })?
+    {
+        if log_found {
+            eprintln!(
+                "Found: {} (app id: {}, platform: {})",
+                app.name,
+                app.id,
+                platform.display_name()
+            );
+        }
+        return Ok(app.id);
+    }
+
+    eprintln!(
+        "Not found in public {country} storefront; checking account purchase history for delisted app..."
+    );
+    let owned = match api::purchases::find_purchased_app_by_bundle_id(
+        client,
+        account,
+        bid,
+        Some(platform),
+    )
+    .await
+    {
+        Err(e) if e.is_token_expired() => {
+            eprintln!("Token expired, re-authenticating...");
+            *account = reauth_or_fail(client, account).await?;
+            api::purchases::find_purchased_app_by_bundle_id(client, account, bid, Some(platform))
+                .await
+        }
+        other => other,
+    }
+    .with_context(|| {
+        format!(
+            "{bid} was not found in the public {country} storefront, and querying account purchase history failed"
+        )
+    })?;
+
+    if let Some(purchased) = owned {
+        eprintln!(
+            "Found in purchased library: {} (app id: {})",
+            purchased.name, purchased.id
+        );
+        return Ok(purchased.id);
+    }
+
+    Err(app_not_found_error(bid, country))
 }
 
 pub fn is_empty_song_list_error(error: &ClientError) -> bool {

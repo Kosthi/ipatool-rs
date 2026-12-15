@@ -74,7 +74,7 @@ ipatool download -b com.tencent.xin --version-id 865432100
 ### 典型使用场景
 
 - **iOS 应用旧版降级**：直接列出 Apple 服务器上的历史 `version-id` 并下载对应旧版 `.ipa`，彻底告别早已停更的旧版 iTunes 12.6.5。
-- **防下架本地备份**：保存已注入 `iTunesMetadata.plist` 与 SINF 授权数据的完整 `.ipa`，随时安装到同 Apple ID 授权的设备上。
+- **已购与下架应用找回**：在 CLI（`ipatool purchases`）、TUI **资料库（Library）** 或 iOS **已购**标签页中直接浏览账号名下完整已购记录（涵盖已在商店搜索下架的绝版应用），一键下载最新包或历史旧版本。
 - **交互式终端工作流**：在 TUI 中一站式浏览搜索结果、查看详情、获取免费应用许可并管理并发下载队列。
 - **脚本自动化与 CI 流水线**：配合 `--format json` 与 `--non-interactive`，以极低资源开销接入自动化版本归档脚本。
 
@@ -89,7 +89,8 @@ ipatool download -b com.tencent.xin --version-id 865432100
 | **签名引擎与本地缓存** | ~78 MB macOS IPSW / dyld 镜像（含 `AppleMediaServices`、`fairplayd` 等） | ✅ ~42 MB 独立 `CommerceKit` + 自包含 `libCoreADI.so` |
 | **IPA 修补 I/O 开销** | 重写归档条目 | ✅ `raw_copy_file` 原始压缩流零重压缩透传 |
 | **Apple ID 认证、2FA 与 `X-Apple-AMD`** | ✅ 支持 | ✅ 支持（内置过期 Token 自动重认证） |
-| **历史旧版本查询与断点续传** | ✅ 支持 | ✅ 支持（`version list`、`--version-id`、Range 续传） |
+| **已购与下架应用列表** | ✅ `list-purchases`（仅 CLI） | ✅ 双商店并发 DAAP，全端支持 **TUI 资料库 + CLI（`purchases` / `list-purchases`）+ iOS 客户端** |
+| **历史旧版本查询与断点续传** | ✅ 支持 | ✅ 支持（`version list`、`--version-id`、TUI 按 `v`、Range 续传） |
 | **局域网扫码无线安装（OTA）** | ❌ 不支持 | ✅ 内置单端口 HTTP/HTTPS `itms-services://` 服务与终端二维码（`ipatool install` / TUI 按 `i`） |
 | **免 JIT 原生 iOS 客户端** | ❌ 仅桌面端 CLI | ✅ 独立 SwiftUI `ipatool-ios.ipa`（Unicorn-TCI 免越狱免 JIT，支持回环 OTA 与 TrollStore） |
 | **凭证安全存储** | 原生系统钥匙串 | ✅ 原生系统钥匙串（macOS / Linux / Windows / iOS） |
@@ -98,7 +99,8 @@ ipatool download -b com.tencent.xin --version-id 865432100
 
 ## 功能特性
 
-- **交互式 TUI 模式**：无参数运行 `ipatool`，即刻打开「搜索、资料库、下载、账号」四大标签页。
+- **交互式 TUI 模式**：无参数运行 `ipatool`，即刻打开「搜索、资料库（已购与下架应用）、下载、账号」四大标签页。
+- **已购与下架应用全平台下载**：并发同步 Apple ID 在移动端与 Mac 商店的完整已购记录（CLI `ipatool purchases` / `list-purchases`、TUI **Library** 标签页、iOS **已购**标签页），直接找回并下载无法在商店检索到的已下架应用；CLI `download -b` 与 `version list -b` 在公开目录查无此包时也会自动回退匹配已购历史。
 - **原生级签名登录与设备证明**：自动完成 2026 年 11 月起强制要求的 Apple SAP 握手与 Store ADI（`X-Apple-AMD`）设备预配，且仓库与二进制不分发任何 Apple 版权文件。
 - **多区商店搜索**：支持按任意国家或地区代码（如 `--country CN`、`US`、`JP`）检索对应 App Store 目录。
 - **多平台下载**：`search`、`purchase`、`download`、`version` 均支持 `--platform`（`-p`），可选 `iphone`（默认）、`ipad`、`tvos`、`macos`、`visionos`；macOS 应用下载为 `.pkg` 安装包，其余平台为 `.ipa`。TUI 中按 `p` 切换平台。
@@ -230,6 +232,13 @@ ipatool
 | | `/` | 按版本 ID、版本号或发布日期筛选 |
 | | `r` | 重新加载版本列表 |
 | | `Esc` / `q` / `v` | 关闭历史版本弹窗 |
+| **资料库（已购）页** | `/` 或 `s` | 按名称、Bundle ID 或数字 App ID 即时筛选已购应用 |
+| | `f` | 切换列表平台筛选：全部 → iPhone → iPad → macOS → visionOS |
+| | `p` | 切换下载目标平台：自动（按应用）→ iPhone → iPad → tvOS → macOS → visionOS |
+| | `d` | 下载选中的已购 / 已下架应用 |
+| | `v` | 查看选中已购 / 已下架应用的历史版本并下载旧版本 |
+| | `i` | 按需先下载选中的已购 / 已下架应用，再打开局域网扫码无线安装弹窗 |
+| | `r` | 从 App Store 重新同步已购列表 |
 | **下载页** | `i` | 打开已完成下载项的局域网扫码无线安装弹窗（按 `n` 切换网卡 IP） |
 | | `r` | 从已保存的进度继续已暂停或失败的下载 |
 | | `x` | 暂停进行中的下载；移除已暂停或失败的下载并删除其 `.partial` 文件 |
@@ -294,7 +303,24 @@ ipatool download -b com.tencent.xin --purchase --accept-terms
 ipatool purchase -b com.tencent.xin
 ```
 
-#### 4. 查询并下载历史旧版本（应用降级）
+#### 4. 查询并下载已购 / 已下架应用
+
+即使应用已从 App Store 搜索下架，只要你的 Apple ID 曾购买或领取过该应用，仍会保留在已购列表中并可直接下载：
+
+```bash
+# 列出当前 Apple ID 名下已购应用（覆盖 iPhone、iPad、tvOS、visionOS 与 macOS）
+ipatool purchases
+
+# 按关键字检索已下架应用，或按平台筛选
+ipatool purchases --search "Flappy" --all
+ipatool purchases --platform macos --limit 50
+
+# 通过数字 App ID 直接下载已下架应用（或使用 -b，公开目录未收录时会自动回退匹配已购列表）
+ipatool download -i 123456789
+ipatool download -b com.example.delisted
+```
+
+#### 5. 查询并下载历史旧版本（应用降级）
 
 ```bash
 # 列出该应用所有可用的外部历史版本 ID
@@ -307,7 +333,7 @@ ipatool version meta -b com.tencent.xin --version-id 865432100
 ipatool download -b com.tencent.xin --version-id 865432100
 ```
 
-#### 5. 局域网二维码无线安装（OTA）
+#### 6. 局域网二维码无线安装（OTA）
 
 无需数据线或第三方助手，直接将已修补的 `.ipa` 通过同一局域网隔空安装到 iPhone / iPad（目标设备的 App Store 需已登录过下载该 IPA 所用的 Apple ID）：
 
@@ -343,6 +369,7 @@ ipatool install ./app.ipa --host 192.168.1.50 --port 8443
 | 注销凭证 | `ipatool auth revoke` | `ipatool auth revoke` |
 | 搜索应用 | `ipatool search "term"` | `ipatool search "term" [--country US]` |
 | 获取免费授权 | `ipatool purchase -b <bundle_id>` | `ipatool purchase -b <bundle_id>` |
+| 列出已购 / 下架应用 | `ipatool list-purchases` | `ipatool purchases`（兼容 `ipatool list-purchases`，新增 `--search` 与 `--all`） |
 | 下载最新版 IPA | `ipatool download -b <bundle_id> --purchase` | `ipatool download -b <bundle_id> --purchase` |
 | 列出历史版本 | `ipatool list-versions -b <bundle_id>` | `ipatool version list -b <bundle_id>` |
 | 查询版本详情 | `ipatool get-version-metadata ...` | `ipatool version meta -b <bundle_id> --version-id <id>` |

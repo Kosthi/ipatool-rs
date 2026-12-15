@@ -12,6 +12,12 @@ struct RootTabView: View {
                 }
                 .tag(RootTab.search)
 
+            LibraryTabView()
+                .tabItem {
+                    Label(L10n.tr("tab.library"), systemImage: "books.vertical.fill")
+                }
+                .tag(RootTab.library)
+
             DownloadsTabView()
                 .tabItem {
                     Label(L10n.tr("tab.downloads"), systemImage: "arrow.down.circle.fill")

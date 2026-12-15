@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
@@ -43,12 +43,12 @@ pub struct VersionPickerState {
     pub seq: u64,
     pub app: App,
     pub platform: Platform,
+    pub auto_purchase: bool,
     pub is_loading: bool,
     pub loading_note: Option<String>,
     pub error: Option<String>,
     pub versions: Vec<VersionItem>,
     pub resolved_meta: HashMap<String, ResolvedVersionMeta>,
-    pub resolving_ids: HashSet<String>,
     pub resolve_errors: HashMap<String, String>,
     pub filter_input: Input,
     pub is_filtering: bool,
@@ -58,17 +58,17 @@ pub struct VersionPickerState {
 }
 
 impl VersionPickerState {
-    pub fn new(seq: u64, app: App, platform: Platform) -> Self {
+    pub fn new(seq: u64, app: App, platform: Platform, auto_purchase: bool) -> Self {
         Self {
             seq,
             app,
             platform,
+            auto_purchase,
             is_loading: true,
             loading_note: None,
             error: None,
             versions: Vec::new(),
             resolved_meta: HashMap::new(),
-            resolving_ids: HashSet::new(),
             resolve_errors: HashMap::new(),
             filter_input: Input::default(),
             is_filtering: false,
@@ -87,7 +87,7 @@ impl VersionPickerState {
             .rev()
             .enumerate()
             .map(|(idx, v)| {
-                let is_latest = latest_id == Some(v.external_version_id.as_str());
+                let is_latest = latest_id.map_or(idx == 0, |id| id == v.external_version_id);
                 VersionItem {
                     rank: idx + 1,
                     external_version_id: v.external_version_id,
@@ -105,7 +105,6 @@ impl VersionPickerState {
         for (_, handle) in self.meta_tasks.drain() {
             handle.abort();
         }
-        self.resolving_ids.clear();
     }
 
     pub fn filtered_indices(&self) -> Vec<usize> {
@@ -305,8 +304,8 @@ pub fn render_version_picker_modal(f: &mut Frame, picker: &mut VersionPickerStat
     .split(inner);
 
     render_filter_header(f, picker, chunks[0]);
-    render_picker_body(f, picker, chunks[1]);
-    render_picker_footer(f, picker, chunks[2]);
+    let filtered_len = render_picker_body(f, picker, chunks[1]);
+    render_picker_footer(f, picker, filtered_len, chunks[2]);
 }
 
 fn render_filter_header(f: &mut Frame, picker: &VersionPickerState, area: Rect) {
@@ -352,7 +351,7 @@ fn render_filter_header(f: &mut Frame, picker: &VersionPickerState, area: Rect) 
     }
 }
 
-fn render_picker_body(f: &mut Frame, picker: &mut VersionPickerState, area: Rect) {
+fn render_picker_body(f: &mut Frame, picker: &mut VersionPickerState, area: Rect) -> usize {
     if picker.is_loading {
         let note = picker
             .loading_note
@@ -363,7 +362,7 @@ fn render_picker_body(f: &mut Frame, picker: &mut VersionPickerState, area: Rect
             Line::from(Span::styled(format!("  {note}"), theme::warning_style())),
         ];
         f.render_widget(Paragraph::new(lines).style(theme::surface()), area);
-        return;
+        return 0;
     }
 
     if let Some(ref err) = picker.error {
@@ -382,7 +381,7 @@ fn render_picker_body(f: &mut Frame, picker: &mut VersionPickerState, area: Rect
                 .wrap(Wrap { trim: false }),
             area,
         );
-        return;
+        return 0;
     }
 
     if picker.versions.is_empty() {
@@ -394,7 +393,7 @@ fn render_picker_body(f: &mut Frame, picker: &mut VersionPickerState, area: Rect
             )),
         ];
         f.render_widget(Paragraph::new(lines).style(theme::surface()), area);
-        return;
+        return 0;
     }
 
     let filtered = picker.filtered_indices();
@@ -410,7 +409,7 @@ fn render_picker_body(f: &mut Frame, picker: &mut VersionPickerState, area: Rect
             )),
         ];
         f.render_widget(Paragraph::new(lines).style(theme::surface()), area);
-        return;
+        return 0;
     }
 
     let header = Row::new(vec![
@@ -433,7 +432,7 @@ fn render_picker_body(f: &mut Frame, picker: &mut VersionPickerState, area: Rect
             ));
 
             let meta = picker.resolved_meta.get(&item.external_version_id);
-            let is_resolving = picker.resolving_ids.contains(&item.external_version_id);
+            let is_resolving = picker.meta_tasks.contains_key(&item.external_version_id);
             let resolve_err = picker.resolve_errors.get(&item.external_version_id);
 
             let ver_line = format_version_cell(item, meta, is_resolving, resolve_err);
@@ -464,6 +463,7 @@ fn render_picker_body(f: &mut Frame, picker: &mut VersionPickerState, area: Rect
     .highlight_symbol(" > ");
 
     f.render_stateful_widget(table, area, &mut picker.table_state);
+    filtered.len()
 }
 
 fn format_version_cell(
@@ -532,7 +532,12 @@ fn format_version_cell(
     Line::from(spans)
 }
 
-fn render_picker_footer(f: &mut Frame, picker: &VersionPickerState, area: Rect) {
+fn render_picker_footer(
+    f: &mut Frame,
+    picker: &VersionPickerState,
+    filtered_len: usize,
+    area: Rect,
+) {
     let accent = Style::default()
         .fg(theme::ACCENT)
         .add_modifier(Modifier::BOLD);
@@ -565,7 +570,6 @@ fn render_picker_footer(f: &mut Frame, picker: &VersionPickerState, area: Rect) 
         s
     };
 
-    let filtered_len = picker.filtered_indices().len();
     if !picker.is_loading && filtered_len > 0 {
         let pos = picker.table_state.selected().map_or(1, |i| i + 1);
         let right = format!("[{pos}/{filtered_len}] ");
@@ -640,12 +644,13 @@ mod tests {
         assert!(!items[2].is_latest);
 
         let without_latest = VersionPickerState::items_from_output(sample_output(None));
-        assert!(without_latest.iter().all(|i| !i.is_latest));
+        assert!(without_latest[0].is_latest);
+        assert!(without_latest[1..].iter().all(|i| !i.is_latest));
     }
 
     #[test]
     fn filtering_and_navigation_work_across_id_metadata_and_bounds() {
-        let mut picker = VersionPickerState::new(1, sample_app(), Platform::IPhone);
+        let mut picker = VersionPickerState::new(1, sample_app(), Platform::IPhone, true);
         picker.is_loading = false;
         picker.versions = VersionPickerState::items_from_output(sample_output(Some("830003")));
         picker.clamp_selection();
@@ -735,9 +740,9 @@ mod tests {
         assert!(picker.selected_item().is_none());
     }
 
-    #[test]
-    fn renders_version_picker_modal_across_states_and_terminal_sizes() {
-        let mut picker = VersionPickerState::new(1, sample_app(), Platform::IPhone);
+    #[tokio::test]
+    async fn renders_version_picker_modal_across_states_and_terminal_sizes() {
+        let mut picker = VersionPickerState::new(1, sample_app(), Platform::IPhone, true);
         picker.loading_note = Some("Claiming free license for WeChat...".into());
 
         let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
@@ -777,7 +782,9 @@ mod tests {
                 release_date: Some("2024-07-15T10:00:00Z".into()),
             },
         );
-        picker.resolving_ids.insert("810001".into());
+        picker
+            .meta_tasks
+            .insert("810001".into(), tokio::spawn(std::future::pending()));
         picker.is_filtering = true;
         picker.clamp_selection();
 
@@ -804,5 +811,6 @@ mod tests {
                 .draw(|f| render_version_picker_modal(f, &mut picker))
                 .unwrap();
         }
+        picker.abort_tasks();
     }
 }

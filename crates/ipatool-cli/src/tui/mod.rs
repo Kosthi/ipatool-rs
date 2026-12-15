@@ -134,6 +134,9 @@ async fn process_action(app: &mut App_, action: Action) {
             if let Some(prev) = app.search_task.take() {
                 prev.abort();
             }
+            if let Some(prev) = app.library_task.take() {
+                prev.abort();
+            }
             if let Some(mut picker) = app.version_picker.take() {
                 picker.abort_tasks();
             }
@@ -142,6 +145,14 @@ async fn process_action(app: &mut App_, action: Action) {
         Action::Tick | Action::Render => {}
         Action::SwitchTab(tab) => {
             app.active_tab = tab;
+            if tab == ActiveTab::Library
+                && app.account.is_some()
+                && !app.library_has_loaded
+                && !app.library_is_loading
+                && app.library_error.is_none()
+            {
+                app.action_tx.send(Action::RefreshLibrary).ok();
+            }
         }
         Action::CycleSearchPlatform => {
             app.search_seq = app.search_seq.wrapping_add(1);
@@ -227,6 +238,84 @@ async fn process_action(app: &mut App_, action: Action) {
             app.search_task = None;
             app.is_loading = false;
             app.status_message = format!("Search error: {error}");
+        }
+        Action::RefreshLibrary => {
+            if app.account.is_none() {
+                app.status_message = "Login required to load purchased apps".to_string();
+                return;
+            }
+            if let Some(prev) = app.library_task.take() {
+                prev.abort();
+            }
+            app.library_seq = app.library_seq.wrapping_add(1);
+            let seq = app.library_seq;
+            app.library_is_loading = true;
+            app.library_error = None;
+            app.status_message = "Loading purchased apps from App Store...".to_string();
+
+            app.library_task = Some(spawn_library_worker(app, seq));
+        }
+        Action::LibraryLoaded { seq, apps } => {
+            if seq != app.library_seq {
+                return;
+            }
+            app.library_task = None;
+            app.library_is_loading = false;
+            app.library_has_loaded = true;
+            app.library_error = None;
+            app.library_apps = apps;
+            app.clamp_library_selection();
+            let count = app.library_apps.len();
+            app.status_message = format!("Loaded {count} purchased apps in Library");
+        }
+        Action::LibraryError { seq, error } => {
+            if seq != app.library_seq {
+                return;
+            }
+            app.library_task = None;
+            app.library_is_loading = false;
+            app.library_error = Some(error.clone());
+            app.status_message = format!("Failed to load purchased apps: {error}");
+        }
+        Action::CycleLibraryPlatformFilter => {
+            app.library_platform_filter = match app.library_platform_filter {
+                None => Some(Platform::IPhone),
+                Some(Platform::IPhone) => Some(Platform::IPad),
+                Some(Platform::IPad) => Some(Platform::MacOS),
+                Some(Platform::MacOS) => Some(Platform::VisionOS),
+                Some(Platform::VisionOS | Platform::AppleTV) => None,
+            };
+            app.clamp_library_selection();
+            let label = app
+                .library_platform_filter
+                .map_or("All", Platform::display_name);
+            app.status_message = format!(
+                "Library filter: {label} ({} matching)",
+                app.filtered_library_indices().len()
+            );
+        }
+        Action::CycleLibraryTargetPlatform => {
+            app.library_target_platform = match app.library_target_platform {
+                None => Some(Platform::IPhone),
+                Some(Platform::IPhone) => Some(Platform::IPad),
+                Some(Platform::IPad) => Some(Platform::AppleTV),
+                Some(Platform::AppleTV) => Some(Platform::MacOS),
+                Some(Platform::MacOS) => Some(Platform::VisionOS),
+                Some(Platform::VisionOS) => None,
+            };
+            let label = match app.library_target_platform {
+                Some(p) => format!("{} (.{})", p.display_name(), p.package_extension()),
+                None => "Auto (from app)".to_string(),
+            };
+            app.status_message = format!("Library target platform: {label}");
+        }
+        Action::InstallSelectedFromLibrary => {
+            let Some(purchased) = app.selected_library_app().cloned() else {
+                return;
+            };
+            let platform = app.effective_library_platform(&purchased);
+            let core_app = purchased.to_app();
+            install_app_version(app, &core_app, platform, None, true, None);
         }
         Action::StartDownload {
             bundle_id,
@@ -337,7 +426,9 @@ async fn process_action(app: &mut App_, action: Action) {
                 match app.downloads[idx].stage {
                     DownloadStage::Failed | DownloadStage::Cancelled => {
                         let removed = app.downloads.remove(idx);
-                        if let Some(part) = removed.partial_path {
+                        if let Some(part) = removed.partial_path
+                            && !app.inflight_partials.lock().unwrap().contains(&part)
+                        {
                             let _ = std::fs::remove_file(part);
                         }
                         app.fix_download_selection();
@@ -363,7 +454,18 @@ async fn process_action(app: &mut App_, action: Action) {
             app.status_message = "Cleared completed downloads".to_string();
         }
         Action::OpenVersionPicker => {
-            let Some(selected) = app.selected_app().cloned() else {
+            let target = match app.active_tab {
+                ActiveTab::Search => app
+                    .selected_app()
+                    .cloned()
+                    .map(|a| (a, app.search_platform, false)),
+                ActiveTab::Library => app.selected_library_app().map(|p| {
+                    let plat = app.effective_library_platform(p);
+                    (p.to_app(), plat, true)
+                }),
+                _ => None,
+            };
+            let Some((selected, platform, from_library)) = target else {
                 return;
             };
             if app.account.is_none() {
@@ -375,15 +477,22 @@ async fn process_action(app: &mut App_, action: Action) {
             }
             app.version_picker_seq = app.version_picker_seq.wrapping_add(1);
             let seq = app.version_picker_seq;
-            let platform = app.search_platform;
+            let auto_purchase = !from_library && selected.price <= 0.0;
             app.status_message = format!(
                 "Loading {} version history for {}...",
                 platform.display_name(),
                 selected.name
             );
 
-            let mut picker = VersionPickerState::new(seq, selected.clone(), platform);
-            picker.list_task = Some(spawn_version_list_worker(app, seq, selected, platform));
+            let mut picker =
+                VersionPickerState::new(seq, selected.clone(), platform, auto_purchase);
+            picker.list_task = Some(spawn_version_list_worker(
+                app,
+                seq,
+                selected,
+                platform,
+                auto_purchase,
+            ));
             app.version_picker = Some(picker);
             app.input_mode = InputMode::VersionPicker;
         }
@@ -392,16 +501,17 @@ async fn process_action(app: &mut App_, action: Action) {
                 app.status_message = "Login required to list versions".to_string();
                 return;
             }
-            let Some((target_app, platform)) = app
+            let Some((target_app, platform, auto_purchase)) = app
                 .version_picker
                 .as_ref()
-                .map(|p| (p.app.clone(), p.platform))
+                .map(|p| (p.app.clone(), p.platform, p.auto_purchase))
             else {
                 return;
             };
             app.version_picker_seq = app.version_picker_seq.wrapping_add(1);
             let seq = app.version_picker_seq;
-            let handle = spawn_version_list_worker(app, seq, target_app.clone(), platform);
+            let handle =
+                spawn_version_list_worker(app, seq, target_app.clone(), platform, auto_purchase);
             if let Some(ref mut picker) = app.version_picker {
                 picker.abort_tasks();
                 picker.seq = seq;
@@ -473,7 +583,7 @@ async fn process_action(app: &mut App_, action: Action) {
                 .filter(|p| !p.is_loading)
                 .and_then(|p| {
                     let sel = p.selected_item()?;
-                    if p.resolving_ids.contains(&sel.external_version_id)
+                    if p.meta_tasks.contains_key(&sel.external_version_id)
                         || p.resolved_meta.contains_key(&sel.external_version_id)
                     {
                         return None;
@@ -491,11 +601,8 @@ async fn process_action(app: &mut App_, action: Action) {
             };
 
             let handle = spawn_version_meta_worker(app, seq, app_id, platform, ext_id.clone());
-            if let Some(ref mut picker) = app.version_picker
-                && picker.seq == seq
-            {
+            if let Some(ref mut picker) = app.version_picker {
                 picker.resolve_errors.remove(&ext_id);
-                picker.resolving_ids.insert(ext_id.clone());
                 picker.meta_tasks.insert(ext_id.clone(), handle);
             }
             app.status_message = format!("Resolving metadata for {app_name} #{ext_id}...");
@@ -511,7 +618,6 @@ async fn process_action(app: &mut App_, action: Action) {
             if picker.seq != seq {
                 return;
             }
-            picker.resolving_ids.remove(&external_version_id);
             picker.meta_tasks.remove(&external_version_id);
             picker.resolve_errors.remove(&external_version_id);
             let summary = match metadata.bundle_short_version.as_deref() {
@@ -535,7 +641,6 @@ async fn process_action(app: &mut App_, action: Action) {
             if picker.seq != seq {
                 return;
             }
-            picker.resolving_ids.remove(&external_version_id);
             picker.meta_tasks.remove(&external_version_id);
             let badge = if error.contains("no longer available") {
                 "unavailable".to_string()
@@ -789,6 +894,7 @@ async fn process_action(app: &mut App_, action: Action) {
             {
                 app.search_country = country.to_string();
             }
+            app.reset_library();
             app.account = Some(account);
             app.login_password.clear();
             app.login_auth_code = tui_input::Input::default();
@@ -818,25 +924,30 @@ async fn process_action(app: &mut App_, action: Action) {
                 if let Some(mut picker) = app.version_picker.take() {
                     picker.abort_tasks();
                 }
+                app.reset_library();
                 app.account = None;
                 app.login_auth_code = tui_input::Input::default();
                 app.status_message = "Logged out".to_string();
             }
         }
         Action::Purchase {
-            app_id,
-            app_name: name,
+            app: target_app,
             platform,
         } => {
             if app.account.is_none() {
                 app.status_message = "Login required to purchase".to_string();
                 return;
             }
-            app.status_message = format!("Purchasing {name} ({})...", platform.display_name());
+            app.status_message = format!(
+                "Purchasing {} ({})...",
+                target_app.name,
+                platform.display_name()
+            );
 
             let client = Arc::clone(&app.client);
             let tx = app.action_tx.clone();
-            let account = app.account.clone().unwrap();
+            let mut account = app.account.clone().unwrap();
+            let app_id = target_app.id;
 
             tokio::spawn(async move {
                 let result = {
@@ -848,36 +959,36 @@ async fn process_action(app: &mut App_, action: Action) {
                 };
                 match result {
                     Ok(()) => {
-                        tx.send(Action::PurchaseSuccess(name)).ok();
+                        tx.send(Action::LicenseAcquired {
+                            app: target_app,
+                            platform,
+                            announce_purchase: true,
+                        })
+                        .ok();
                     }
                     Err(e) if e.is_token_expired() => {
-                        let reauth_result = {
+                        if let Err(err) = tui_reauth_and_update(&client, &mut account, &tx).await {
+                            tx.send(Action::PurchaseError(err)).ok();
+                            return;
+                        }
+                        let retry = {
                             let c = client.lock().await;
-                            tui_reauth(&c, &account).await
+                            ipatool_core::api::purchase::purchase_with_platform(
+                                &c, app_id, &account, platform,
+                            )
+                            .await
                         };
-                        match reauth_result {
-                            Ok(new_acc) => {
-                                tx.send(Action::AccountRefreshed(new_acc.clone())).ok();
-                                let mut c = client.lock().await;
-                                c.set_account(new_acc.clone());
-                                match ipatool_core::api::purchase::purchase_with_platform(
-                                    &c, app_id, &new_acc, platform,
-                                )
-                                .await
-                                {
-                                    Ok(()) => {
-                                        tx.send(Action::PurchaseSuccess(name)).ok();
-                                    }
-                                    Err(e) => {
-                                        tx.send(Action::PurchaseError(purchase_error_text(
-                                            &e, platform,
-                                        )))
-                                        .ok();
-                                    }
-                                }
+                        match retry {
+                            Ok(()) => {
+                                tx.send(Action::LicenseAcquired {
+                                    app: target_app,
+                                    platform,
+                                    announce_purchase: true,
+                                })
+                                .ok();
                             }
                             Err(e) => {
-                                tx.send(Action::PurchaseError(format!("re-auth failed: {e}")))
+                                tx.send(Action::PurchaseError(purchase_error_text(&e, platform)))
                                     .ok();
                             }
                         }
@@ -889,8 +1000,16 @@ async fn process_action(app: &mut App_, action: Action) {
                 }
             });
         }
-        Action::PurchaseSuccess(name) => {
-            app.status_message = format!("Purchased: {name}");
+        Action::LicenseAcquired {
+            app: purchased_app,
+            platform,
+            announce_purchase,
+        } => {
+            let name = purchased_app.name.clone();
+            app.insert_purchased_app_if_loaded(&purchased_app, platform);
+            if announce_purchase {
+                app.status_message = format!("Purchased: {name}");
+            }
         }
         Action::PurchaseError(err) => {
             app.status_message = format!("Purchase failed: {err}");
@@ -1083,7 +1202,18 @@ fn render_status_bar(f: &mut ratatui::Frame, app: &App_, area: Rect) {
                 ("b", "purchase"),
                 ("Tab", "next"),
             ],
-            ActiveTab::Library => &[("q", "quit"), ("Tab", "next")],
+            ActiveTab::Library => &[
+                ("q", "quit"),
+                ("/", "filter"),
+                ("f", "plat filter"),
+                ("p", "target"),
+                ("j/k", "nav"),
+                ("d", "download"),
+                ("v", "versions"),
+                ("i", "install"),
+                ("r", "refresh"),
+                ("Tab", "next"),
+            ],
             ActiveTab::Downloads => &[
                 ("q", "quit"),
                 ("j/k", "nav"),
@@ -1099,6 +1229,7 @@ fn render_status_bar(f: &mut ratatui::Frame, app: &App_, area: Rect) {
             ActiveTab::Account => &[("q", "quit"), ("l", "login"), ("Tab", "next")],
         },
         InputMode::SearchInput => &[("Enter", "search"), ("Esc", "cancel")],
+        InputMode::LibraryFilterInput => &[("Enter", "apply"), ("Esc", "clear")],
         InputMode::LoginEmail => &[("Tab/Down", "next"), ("Esc", "cancel")],
         InputMode::LoginPassword => &[("Enter", "submit"), ("Up/Down", "field"), ("Esc", "cancel")],
         InputMode::LoginAuthCode => &[("Enter", "submit"), ("Up/Down", "field"), ("Esc", "cancel")],
@@ -1212,6 +1343,23 @@ async fn tui_reauth(
     Ok(new_account)
 }
 
+async fn tui_reauth_and_update(
+    client: &Arc<Mutex<AppleClient>>,
+    account: &mut ipatool_core::model::Account,
+    tx: &mpsc::UnboundedSender<Action>,
+) -> Result<(), String> {
+    let new_acc = {
+        let c = client.lock().await;
+        tui_reauth(&c, account)
+            .await
+            .map_err(|err| format!("re-auth failed: {err}"))?
+    };
+    *account = new_acc.clone();
+    tx.send(Action::AccountRefreshed(new_acc.clone())).ok();
+    client.lock().await.set_account(new_acc);
+    Ok(())
+}
+
 struct InflightPartialGuard {
     set: Arc<std::sync::Mutex<HashSet<PathBuf>>>,
     path: PathBuf,
@@ -1258,6 +1406,8 @@ async fn run_download_task(
         .run_until_cancelled(acquire_download_item(
             &client,
             app_id,
+            &bundle_id,
+            &app_name,
             platform,
             external_version_id.as_deref(),
             &mut account,
@@ -1820,16 +1970,59 @@ fn spawn_download_worker(
     });
 }
 
+fn spawn_library_worker(app: &App_, seq: u64) -> tokio::task::JoinHandle<()> {
+    let client = Arc::clone(&app.client);
+    let tx = app.action_tx.clone();
+    let mut account = app.account.clone().unwrap();
+
+    tokio::spawn(async move {
+        let mut reauths = 0u32;
+
+        loop {
+            let res = {
+                let c = client.lock().await;
+                ipatool_core::api::purchases::list_all_purchases(&c, &account).await
+            };
+
+            match res {
+                Ok(apps) => {
+                    tx.send(Action::LibraryLoaded { seq, apps }).ok();
+                    return;
+                }
+                Err(e) if e.is_token_expired() && reauths < 2 => {
+                    reauths += 1;
+                    tx.send(Action::StatusMessage(
+                        "Token expired, re-authenticating...".into(),
+                    ))
+                    .ok();
+                    if let Err(err) = tui_reauth_and_update(&client, &mut account, &tx).await {
+                        tx.send(Action::LibraryError { seq, error: err }).ok();
+                        return;
+                    }
+                }
+                Err(e) => {
+                    tx.send(Action::LibraryError {
+                        seq,
+                        error: e.to_string(),
+                    })
+                    .ok();
+                    return;
+                }
+            }
+        }
+    })
+}
+
 fn spawn_version_list_worker(
     app: &App_,
     seq: u64,
     target_app: ipatool_core::model::App,
     platform: Platform,
+    auto_purchase: bool,
 ) -> tokio::task::JoinHandle<()> {
     let client = Arc::clone(&app.client);
     let tx = app.action_tx.clone();
     let mut account = app.account.clone().unwrap();
-    let auto_purchase = target_app.price <= 0.0;
 
     tokio::spawn(async move {
         let max_attempts = 3;
@@ -1869,6 +2062,12 @@ fn spawn_version_list_worker(
                         return;
                     }
                     purchase_attempted = true;
+                    tx.send(Action::LicenseAcquired {
+                        app: target_app.clone(),
+                        platform,
+                        announce_purchase: false,
+                    })
+                    .ok();
                     tx.send(Action::VersionPickerLoadingNote {
                         seq,
                         note: "Loading available versions from the App Store...".into(),
@@ -1878,9 +2077,11 @@ fn spawn_version_list_worker(
                 Err(e) if e.is_license_not_found() => {
                     let msg = if auto_purchase {
                         "license not found after purchase".to_string()
-                    } else {
+                    } else if target_app.price > 0.0 {
                         "license not found — paid app must be purchased in the App Store first"
                             .to_string()
+                    } else {
+                        "license not found for this platform".to_string()
                     };
                     tx.send(Action::VersionsError { seq, error: msg }).ok();
                     return;
@@ -1892,23 +2093,10 @@ fn spawn_version_list_worker(
                         note: "Token expired, re-authenticating...".into(),
                     })
                     .ok();
-                    let new_acc = {
-                        let c = client.lock().await;
-                        match tui_reauth(&c, &account).await {
-                            Ok(acc) => acc,
-                            Err(err) => {
-                                tx.send(Action::VersionsError {
-                                    seq,
-                                    error: format!("re-auth failed: {err}"),
-                                })
-                                .ok();
-                                return;
-                            }
-                        }
-                    };
-                    account = new_acc.clone();
-                    tx.send(Action::AccountRefreshed(new_acc.clone())).ok();
-                    client.lock().await.set_account(new_acc);
+                    if let Err(err) = tui_reauth_and_update(&client, &mut account, &tx).await {
+                        tx.send(Action::VersionsError { seq, error: err }).ok();
+                        return;
+                    }
                 }
                 Err(e) => {
                     tx.send(Action::VersionsError {
@@ -1972,24 +2160,15 @@ fn spawn_version_meta_worker(
                     return;
                 }
                 Err(e) if e.is_token_expired() && attempt == 0 => {
-                    let new_acc = {
-                        let c = client.lock().await;
-                        match tui_reauth(&c, &account).await {
-                            Ok(acc) => acc,
-                            Err(err) => {
-                                tx.send(Action::VersionMetadataError {
-                                    seq,
-                                    external_version_id: ext_id,
-                                    error: format!("re-auth failed: {err}"),
-                                })
-                                .ok();
-                                return;
-                            }
-                        }
-                    };
-                    account = new_acc.clone();
-                    tx.send(Action::AccountRefreshed(new_acc.clone())).ok();
-                    client.lock().await.set_account(new_acc);
+                    if let Err(err) = tui_reauth_and_update(&client, &mut account, &tx).await {
+                        tx.send(Action::VersionMetadataError {
+                            seq,
+                            external_version_id: ext_id,
+                            error: err,
+                        })
+                        .ok();
+                        return;
+                    }
                 }
                 Err(e) => {
                     tx.send(Action::VersionMetadataError {
@@ -2045,9 +2224,12 @@ fn spawn_ota_install(app: &mut App_, ipa_path: PathBuf) {
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn acquire_download_item(
     client: &Arc<Mutex<AppleClient>>,
     app_id: i64,
+    bundle_id: &str,
+    app_name: &str,
     platform: Platform,
     external_version_id: Option<&str>,
     account: &mut ipatool_core::model::Account,
@@ -2084,6 +2266,19 @@ async fn acquire_download_item(
                 .ok();
                 purchase_for_download(client, app_id, platform, account, tx).await?;
                 purchase_attempted = true;
+                tx.send(Action::LicenseAcquired {
+                    app: ipatool_core::model::App {
+                        id: app_id,
+                        bundle_id: bundle_id.to_string(),
+                        name: app_name.to_string(),
+                        version: None,
+                        price: 0.0,
+                        extra: std::collections::HashMap::new(),
+                    },
+                    platform,
+                    announce_purchase: false,
+                })
+                .ok();
                 tx.send(Action::StatusMessage(
                     "Purchase successful, fetching download info...".into(),
                 ))
@@ -2098,15 +2293,7 @@ async fn acquire_download_item(
                     "Token expired, re-authenticating...".into(),
                 ))
                 .ok();
-                let new_acc = {
-                    let c = client.lock().await;
-                    tui_reauth(&c, account)
-                        .await
-                        .map_err(|e| format!("re-auth failed: {e}"))?
-                };
-                *account = new_acc.clone();
-                tx.send(Action::AccountRefreshed(new_acc.clone())).ok();
-                client.lock().await.set_account(new_acc);
+                tui_reauth_and_update(client, account, tx).await?;
             }
             Err(e)
                 if external_version_id.is_some()
@@ -2166,19 +2353,13 @@ async fn purchase_for_download(
                 "Token expired, re-authenticating...".into(),
             ))
             .ok();
-            let new_acc = {
+            tui_reauth_and_update(client, account, tx).await?;
+            let retry = {
                 let c = client.lock().await;
-                tui_reauth(&c, account)
+                ipatool_core::api::purchase::purchase_with_platform(&c, app_id, account, platform)
                     .await
-                    .map_err(|e| format!("re-auth failed: {e}"))?
             };
-            *account = new_acc.clone();
-            tx.send(Action::AccountRefreshed(new_acc)).ok();
-            let mut c = client.lock().await;
-            c.set_account(account.clone());
-            match ipatool_core::api::purchase::purchase_with_platform(&c, app_id, account, platform)
-                .await
-            {
+            match retry {
                 Ok(()) => Ok(()),
                 Err(e) => Err(format!(
                     "purchase failed after re-auth: {}",

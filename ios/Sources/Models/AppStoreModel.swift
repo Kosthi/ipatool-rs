@@ -3,6 +3,7 @@ import SwiftUI
 
 enum RootTab: Hashable {
     case search
+    case library
     case downloads
     case account
 }
@@ -28,6 +29,7 @@ struct ActiveDownloadTask: Identifiable {
     /// The staging file and build reported by `FfiDownloadStage.resolved`.
     var resolvedPartialPath: String?
     var resolvedExternalVersionId: String?
+    var didPurchaseLicense: Bool = false
 
     /// Stopped (paused or failed) with its partial data kept for Resume.
     var isResumable: Bool {
@@ -66,6 +68,10 @@ final class AppStoreModel: ObservableObject {
 
     @Published var activeDownloads: [ActiveDownloadTask] = []
     @Published var completedDownloads: [FfiDownloadedIpa] = []
+    @Published var purchasedApps: [FfiPurchasedApp] = []
+    @Published var isLoadingPurchases: Bool = false
+    @Published var hasLoadedPurchases: Bool = false
+    @Published var purchasesError: String?
     @Published var cacheBytes: UInt64 = 0
     @Published var otaCaFingerprint: String = ""
 
@@ -73,6 +79,7 @@ final class AppStoreModel: ObservableObject {
 
     private var runningTasks: [String: (seq: UInt64, task: Task<Void, Never>)] = [:]
     private var downloadTaskSeq: UInt64 = 0
+    private var purchasesSeq: UInt64 = 0
 
     static let popularCountryCodes: [String] = [
         "US", "CN", "HK", "TW", "JP", "KR", "SG", "GB", "DE", "FR", "CA", "AU",
@@ -138,6 +145,7 @@ final class AppStoreModel: ObservableObject {
             cacheBytes = core.cacheSizeBytes()
         }
         let info = try await core.login(email: email, password: password, authCode: authCode)
+        resetPurchasedApps()
         account = info
         selectedCountry = info.countryCode
     }
@@ -146,6 +154,7 @@ final class AppStoreModel: ObservableObject {
         guard let core else { return }
         do {
             try core.logout()
+            resetPurchasedApps()
             account = nil
             // Running downloads use the ended session: stop them, keeping their data for Resume.
             for task in activeDownloads where !task.isResumable {
@@ -153,6 +162,87 @@ final class AppStoreModel: ObservableObject {
             }
         } catch {
             alertMessage = Formatters.friendlyError(error)
+        }
+    }
+
+    private func resetPurchasedApps() {
+        purchasesSeq &+= 1
+        purchasedApps = []
+        isLoadingPurchases = false
+        hasLoadedPurchases = false
+        purchasesError = nil
+    }
+
+    func insertPurchasedAppIfLoaded(app: FfiApp) {
+        insertPurchasedAppIfLoaded(
+            id: app.id,
+            bundleId: app.bundleId,
+            name: app.name,
+            version: app.version,
+            platform: app.platform
+        )
+    }
+
+    private func insertPurchasedAppIfLoaded(
+        id: Int64,
+        bundleId: String,
+        name: String,
+        version: String?,
+        platform: FfiPlatform
+    ) {
+        guard account != nil, hasLoadedPurchases else { return }
+        guard !purchasedApps.contains(where: { $0.id == id }) else { return }
+
+        let now = Date()
+        let entry = FfiPurchasedApp(
+            id: id,
+            bundleId: bundleId,
+            name: name,
+            version: version,
+            purchaseDate: ISO8601DateFormatter().string(from: now),
+            purchaseDateUnix: Int64(now.timeIntervalSince1970),
+            platforms: [platform],
+            defaultPlatform: platform
+        )
+        purchasedApps.insert(entry, at: 0)
+    }
+
+    func loadPurchasedApps(forceRefresh: Bool = false) {
+        Task { [weak self] in
+            await self?.reloadPurchasedAppsAsync(forceRefresh: forceRefresh)
+        }
+    }
+
+    func reloadPurchasedAppsAsync(forceRefresh: Bool = true) async {
+        guard forceRefresh || (!isLoadingPurchases && !hasLoadedPurchases && purchasesError == nil) else {
+            return
+        }
+        guard let core else {
+            purchasesError = startupError ?? L10n.tr("error.core_not_ready")
+            return
+        }
+        guard account != nil else {
+            purchasesError = L10n.tr("error.not_authenticated")
+            return
+        }
+
+        purchasesSeq &+= 1
+        let seq = purchasesSeq
+        isLoadingPurchases = true
+        purchasesError = nil
+
+        do {
+            let items = try await core.listPurchasedApps()
+            guard seq == purchasesSeq else { return }
+            purchasedApps = items
+            hasLoadedPurchases = true
+            isLoadingPurchases = false
+            cacheBytes = core.cacheSizeBytes()
+            account = core.currentAccount()
+        } catch {
+            guard seq == purchasesSeq else { return }
+            isLoadingPurchases = false
+            purchasesError = Formatters.friendlyError(error)
         }
     }
 
@@ -354,6 +444,17 @@ final class AppStoreModel: ObservableObject {
         if case let .resolved(externalVersionId, partialPath) = stage {
             activeDownloads[idx].resolvedExternalVersionId = externalVersionId
             activeDownloads[idx].resolvedPartialPath = partialPath
+            if activeDownloads[idx].didPurchaseLicense {
+                activeDownloads[idx].didPurchaseLicense = false
+                let snap = activeDownloads[idx]
+                insertPurchasedAppIfLoaded(
+                    id: snap.appId,
+                    bundleId: snap.bundleId,
+                    name: snap.appName,
+                    version: nil,
+                    platform: snap.platform
+                )
+            }
             return
         }
         // Progress delivered after a pause or failure must not overwrite it.
@@ -365,6 +466,7 @@ final class AppStoreModel: ObservableObject {
             activeDownloads[idx].isRetrying = false
             activeDownloads[idx].stageText = L10n.tr("download.stage.preparing")
         case .purchasingLicense:
+            activeDownloads[idx].didPurchaseLicense = true
             activeDownloads[idx].isRetrying = false
             activeDownloads[idx].stageText = L10n.tr("download.stage.purchasing_license")
         case let .downloading(receivedBytes, totalBytes, bytesPerSec):

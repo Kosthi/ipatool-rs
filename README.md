@@ -74,7 +74,7 @@ While upstream Go [ipatool](https://github.com/majd/ipatool) has also been updat
 ### Common Use Cases
 
 - **Downgrade iOS apps**: List historical `version-id` builds from Apple's servers and download older `.ipa` releases without needing discontinued iTunes 12.6.5.
-- **Archive apps before delisting**: Keep local, patch-ready `.ipa` backups (with `iTunesMetadata.plist` and SINF injected) for devices authorized under your Apple ID.
+- **Archive & redownload delisted apps**: Browse your Apple ID's full purchase history (`ipatool purchases`, TUI **Library** tab, or iOS **Library** tab) — including delisted apps that no longer appear in App Store search — and download their `.ipa` / `.pkg` packages or historical builds directly.
 - **Interactive terminal workflow**: Browse App Store results, inspect app details, claim free licenses, and monitor concurrent downloads in a keyboard-driven TUI.
 - **Automation & CI pipelines**: Combine `--format json` and `--non-interactive` for low-overhead scripted metadata lookups and IPA retrieval.
 
@@ -89,7 +89,8 @@ While upstream Go [ipatool](https://github.com/majd/ipatool) has also been updat
 | **Signing engine & cached assets** | ~78 MB macOS IPSW / dyld cache (`AppleMediaServices`, `fairplayd`, etc.) | ✅ ~42 MB standalone `CommerceKit` + self-contained `libCoreADI.so` |
 | **IPA patching I/O** | Rewrites archive entries | ✅ Zero-recompression `raw_copy_file` stream copy |
 | **Apple ID auth, 2FA & `X-Apple-AMD`** | ✅ Supported | ✅ Supported (with auto re-auth on expired token) |
-| **Historical versions & Range resume** | ✅ Supported | ✅ Supported (`version list`, `--version-id`, Range resume) |
+| **Purchased & delisted apps** | ✅ `list-purchases` (CLI) | ✅ Concurrent dual-storefront DAAP across **TUI Library tab + CLI (`purchases` / `list-purchases`) + iOS App** |
+| **Historical versions & Range resume** | ✅ Supported | ✅ Supported (`version list`, `--version-id`, TUI `v`, Range resume) |
 | **Wireless LAN QR OTA install** | ❌ Not available | ✅ Built-in single-port HTTP/HTTPS `itms-services://` server + terminal QR code (`ipatool install` / TUI `i`) |
 | **Native iOS app (No-JIT)** | ❌ Desktop CLI only | ✅ Standalone SwiftUI `ipatool-ios.ipa` (Unicorn-TCI, no jailbreak / no JIT, loopback OTA & TrollStore) |
 | **Credential storage** | Native OS keychain | ✅ Native OS keychain (macOS / Linux / Windows / iOS) |
@@ -98,7 +99,8 @@ While upstream Go [ipatool](https://github.com/majd/ipatool) has also been updat
 
 ## Features
 
-- **Interactive TUI mode**: Run `ipatool` with no arguments for Search, Library, Downloads, and Account tabs.
+- **Interactive TUI mode**: Run `ipatool` with no arguments for Search, Library (purchased & delisted apps), Downloads, and Account tabs.
+- **Purchased & delisted app downloads**: Query your Apple ID's cloud purchase history across mobile and Mac storefronts (`ipatool purchases` / `list-purchases`, TUI **Library** tab, and iOS **Library** tab) to discover and download owned apps — including delisted titles removed from App Store search. CLI `download -b` and `version list -b` also fall back to your purchase history automatically when a delisted bundle ID is absent from the public catalog.
 - **Signed sign-in & device proof**: Performs Apple's SAP handshake and Store ADI (`X-Apple-AMD`) device provisioning required by `auth/v1/native` since November 2026 — without redistributing Apple binaries.
 - **Multi-storefront search**: Query App Store catalogs across any country code (`--country US`, `JP`, `CN`, etc.).
 - **Multi-platform downloads**: `--platform` (`-p`) on `search`, `purchase`, `download`, and `version` selects `iphone` (default), `ipad`, `tvos`, `macos`, or `visionos`. macOS apps arrive as `.pkg` installers, the others as `.ipa`; in the TUI, `p` cycles the platform.
@@ -230,6 +232,13 @@ Built with [ratatui](https://ratatui.rs/) and [crossterm](https://github.com/cro
 | | `/` | Filter versions by version ID, version string, or release date |
 | | `r` | Reload version list |
 | | `Esc` / `q` / `v` | Close version picker |
+| **Library tab** | `/` or `s` | Filter purchased apps by name, bundle ID, or numeric App ID |
+| | `f` | Cycle list platform filter: All → iPhone → iPad → macOS → visionOS |
+| | `p` | Cycle download target platform: Auto (from app) → iPhone → iPad → tvOS → macOS → visionOS |
+| | `d` | Download selected purchased/delisted app |
+| | `v` | Browse version history and download older builds of selected purchased/delisted app |
+| | `i` | Download selected purchased/delisted app if needed, then open wireless LAN QR code OTA installer |
+| | `r` | Refresh purchased apps from the App Store |
 | **Downloads tab** | `i` | Open wireless LAN QR code OTA installer for finished download (`n` switches network interface) |
 | | `r` | Resume a paused or failed download from its saved bytes |
 | | `x` | Pause a running download; remove a paused or failed one along with its `.partial` file |
@@ -294,7 +303,24 @@ ipatool download -b com.tencent.xin --purchase --accept-terms
 ipatool purchase -b com.tencent.xin
 ```
 
-#### 4. List & Download Older App Versions (Downgrade)
+#### 4. List & Download Purchased / Delisted Apps
+
+Apps that have been removed from the App Store no longer appear in `ipatool search`, but remain in your Apple ID's purchase history and can still be downloaded:
+
+```bash
+# List apps owned by your Apple ID (across iOS, iPadOS, tvOS, visionOS, and macOS)
+ipatool purchases
+
+# Search your purchase history for a delisted app, or filter by platform
+ipatool purchases --search "Flappy" --all
+ipatool purchases --platform macos --limit 50
+
+# Download a delisted app directly by its numeric App ID (or by -b bundle ID, which falls back to purchase history)
+ipatool download -i 123456789
+ipatool download -b com.example.delisted
+```
+
+#### 5. List & Download Older App Versions (Downgrade)
 
 ```bash
 # List all available external version IDs for an app
@@ -307,7 +333,7 @@ ipatool version meta -b com.tencent.xin --version-id 865432100
 ipatool download -b com.tencent.xin --version-id 865432100
 ```
 
-#### 5. Wireless LAN QR Code Install (OTA)
+#### 6. Wireless LAN QR Code Install (OTA)
 
 Install any patched `.ipa` directly onto an iPhone or iPad on the same Wi-Fi network — no USB cable or third-party sideloader required (the target device's App Store must be signed in with the Apple ID that downloaded the IPA):
 
@@ -343,6 +369,7 @@ To remove the CA from the iPhone later: **Settings → General → VPN & Device 
 | Sign out | `ipatool auth revoke` | `ipatool auth revoke` |
 | Search apps | `ipatool search "term"` | `ipatool search "term" [--country US]` |
 | Purchase free license | `ipatool purchase -b <bundle_id>` | `ipatool purchase -b <bundle_id>` |
+| List purchased / delisted apps | `ipatool list-purchases` | `ipatool purchases` (alias: `ipatool list-purchases`, plus `--search` & `--all`) |
 | Download latest IPA | `ipatool download -b <bundle_id> --purchase` | `ipatool download -b <bundle_id> --purchase` |
 | List older versions | `ipatool list-versions -b <bundle_id>` | `ipatool version list -b <bundle_id>` |
 | Version metadata | `ipatool get-version-metadata ...` | `ipatool version meta -b <bundle_id> --version-id <id>` |

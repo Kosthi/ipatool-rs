@@ -8,6 +8,7 @@ use tokio::sync::{Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tui_input::Input;
 
+use ipatool_core::api::purchases::PurchasedApp;
 use ipatool_core::client::AppleClient;
 use ipatool_core::model::storefront::country_code_from_store_front;
 use ipatool_core::model::{Account, App, Platform};
@@ -47,6 +48,7 @@ impl ActiveTab {
 pub enum InputMode {
     Normal,
     SearchInput,
+    LibraryFilterInput,
     LoginEmail,
     LoginPassword,
     LoginAuthCode,
@@ -152,6 +154,17 @@ pub struct App_ {
     pub search_seq: u64,
     pub search_task: Option<tokio::task::JoinHandle<()>>,
 
+    pub library_apps: Vec<PurchasedApp>,
+    pub library_table_state: TableState,
+    pub library_filter_input: Input,
+    pub library_platform_filter: Option<Platform>,
+    pub library_target_platform: Option<Platform>,
+    pub library_is_loading: bool,
+    pub library_has_loaded: bool,
+    pub library_error: Option<String>,
+    pub library_seq: u64,
+    pub library_task: Option<tokio::task::JoinHandle<()>>,
+
     pub downloads: Vec<DownloadTask>,
     pub download_list_state: ListState,
     pub download_semaphore: Arc<Semaphore>,
@@ -211,6 +224,17 @@ impl App_ {
             search_seq: 0,
             search_task: None,
 
+            library_apps: Vec::new(),
+            library_table_state: TableState::default(),
+            library_filter_input: Input::default(),
+            library_platform_filter: None,
+            library_target_platform: None,
+            library_is_loading: false,
+            library_has_loaded: false,
+            library_error: None,
+            library_seq: 0,
+            library_task: None,
+
             downloads: Vec::new(),
             download_list_state: ListState::default(),
             download_semaphore: Arc::new(Semaphore::new(3)),
@@ -243,6 +267,106 @@ impl App_ {
 
     pub fn update_selected_detail(&mut self) {
         self.selected_detail = self.selected_app().cloned();
+    }
+
+    pub fn filtered_library_indices(&self) -> Vec<usize> {
+        let query = self.library_filter_input.value().trim().to_lowercase();
+        self.library_apps
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, app)| {
+                if let Some(plat) = self.library_platform_filter
+                    && !app.supports_platform(plat)
+                {
+                    return None;
+                }
+                if !query.is_empty()
+                    && !app.name.to_lowercase().contains(&query)
+                    && !app.bundle_id.to_lowercase().contains(&query)
+                    && !app.id.to_string().contains(&query)
+                {
+                    return None;
+                }
+                Some(idx)
+            })
+            .collect()
+    }
+
+    pub fn clamp_library_selection(&mut self) {
+        let len = self.filtered_library_indices().len();
+        if len == 0 {
+            self.library_table_state.select(None);
+        } else {
+            let next = self
+                .library_table_state
+                .selected()
+                .map_or(0, |i| i.min(len - 1));
+            self.library_table_state.select(Some(next));
+        }
+    }
+
+    pub fn move_library_selection(&mut self, delta: isize, wrap: bool) {
+        let len = self.filtered_library_indices().len();
+        if len == 0 {
+            self.library_table_state.select(None);
+            return;
+        }
+        let current = self
+            .library_table_state
+            .selected()
+            .unwrap_or(0)
+            .min(len - 1);
+        let next = if wrap {
+            ((current as isize + delta).rem_euclid(len as isize)) as usize
+        } else if delta >= 0 {
+            current.saturating_add(delta as usize).min(len - 1)
+        } else {
+            current.saturating_sub(delta.unsigned_abs())
+        };
+        self.library_table_state.select(Some(next));
+    }
+
+    pub fn selected_library_app(&self) -> Option<&PurchasedApp> {
+        let filtered = self.filtered_library_indices();
+        let sel = self.library_table_state.selected()?;
+        let orig_idx = *filtered.get(sel)?;
+        self.library_apps.get(orig_idx)
+    }
+
+    pub fn effective_library_platform(&self, app: &PurchasedApp) -> Platform {
+        self.library_target_platform
+            .or(self.library_platform_filter)
+            .unwrap_or_else(|| app.default_platform())
+    }
+
+    pub fn reset_library(&mut self) {
+        if let Some(handle) = self.library_task.take() {
+            handle.abort();
+        }
+        self.library_seq = self.library_seq.wrapping_add(1);
+        self.library_apps.clear();
+        self.library_table_state.select(None);
+        self.library_is_loading = false;
+        self.library_has_loaded = false;
+        self.library_error = None;
+    }
+
+    /// Optimistically inserts a newly acquired app at the top of an already-loaded
+    /// Library list if absent, leaving existing entries untouched.
+    pub fn insert_purchased_app_if_loaded(&mut self, app: &App, platform: Platform) {
+        if self.account.is_none() || !self.library_has_loaded {
+            return;
+        }
+        if self
+            .library_apps
+            .iter()
+            .any(|existing| existing.id == app.id)
+        {
+            return;
+        }
+        self.library_apps
+            .insert(0, PurchasedApp::from_newly_purchased(app, platform));
+        self.clamp_library_selection();
     }
 
     pub fn download_by_id_mut(&mut self, id: usize) -> Option<&mut DownloadTask> {
