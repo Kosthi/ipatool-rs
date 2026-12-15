@@ -55,7 +55,7 @@ ipatool auth login --email your@apple.id
 ipatool download -b com.tencent.xin --purchase
 ```
 
-Need to **downgrade an iOS app to an older version**?
+Need to **downgrade an iOS app to an older version**? Press `v` on any app in the TUI, or use the CLI:
 
 ```bash
 ipatool version list -b com.tencent.xin
@@ -220,9 +220,16 @@ Built with [ratatui](https://ratatui.rs/) and [crossterm](https://github.com/cro
 | **Search tab** | `/` or `s` | Focus the search bar |
 | | `Enter` | Run search |
 | | `p` | Cycle the platform: iPhone → iPad → tvOS → macOS → visionOS |
-| | `d` | Download selected app |
+| | `d` | Download selected app (latest version) |
+| | `v` | Browse version history and download or install older versions |
 | | `i` | Download selected app if needed, then open the wireless LAN QR code OTA installer |
 | | `b` / `P` | Purchase (obtain free license for) selected app |
+| **Version picker** | `Enter` / `d` | Download the highlighted version |
+| | `i` | Download the highlighted version if needed, then open the wireless LAN QR code OTA installer |
+| | `m` / `Space` | Resolve display version, build number, and release date for the highlighted version ID |
+| | `/` | Filter versions by version ID, version string, or release date |
+| | `r` | Reload version list |
+| | `Esc` / `q` / `v` | Close version picker |
 | **Downloads tab** | `i` | Open wireless LAN QR code OTA installer for finished download (`n` switches network interface) |
 | | `r` | Resume a paused or failed download from its saved bytes |
 | | `x` | Pause a running download; remove a paused or failed one along with its `.partial` file |

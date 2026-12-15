@@ -5,7 +5,9 @@ pub mod handler;
 pub mod ota;
 pub mod tabs;
 pub mod theme;
+pub mod versions;
 
+use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -37,6 +39,7 @@ use crate::data_dir;
 use self::action::Action;
 use self::app::{ActiveTab, App_, DownloadStage, InputMode};
 use self::event::{Event, EventHandler};
+use self::versions::{ResolvedVersionMeta, VersionPickerState};
 
 pub async fn run() -> Result<()> {
     let machine =
@@ -128,6 +131,12 @@ async fn run_loop(
 async fn process_action(app: &mut App_, action: Action) {
     match action {
         Action::Quit => {
+            if let Some(prev) = app.search_task.take() {
+                prev.abort();
+            }
+            if let Some(mut picker) = app.version_picker.take() {
+                picker.abort_tasks();
+            }
             app.should_quit = true;
         }
         Action::Tick | Action::Render => {}
@@ -224,9 +233,22 @@ async fn process_action(app: &mut App_, action: Action) {
             app_name,
             app_id,
             platform,
+            external_version_id,
+            is_latest,
+            version_label,
             auto_install,
         } => {
-            enqueue_download(app, bundle_id, app_name, app_id, platform, auto_install);
+            enqueue_download(
+                app,
+                bundle_id,
+                app_name,
+                app_id,
+                platform,
+                external_version_id,
+                is_latest,
+                version_label,
+                auto_install,
+            );
         }
         Action::ResumeDownload(id) => {
             resume_download(app, id);
@@ -340,69 +362,255 @@ async fn process_action(app: &mut App_, action: Action) {
             app.clear_finished_downloads();
             app.status_message = "Cleared completed downloads".to_string();
         }
+        Action::OpenVersionPicker => {
+            let Some(selected) = app.selected_app().cloned() else {
+                return;
+            };
+            if app.account.is_none() {
+                app.status_message = "Login required to list versions".to_string();
+                return;
+            }
+            if let Some(mut prev) = app.version_picker.take() {
+                prev.abort_tasks();
+            }
+            app.version_picker_seq = app.version_picker_seq.wrapping_add(1);
+            let seq = app.version_picker_seq;
+            let platform = app.search_platform;
+            app.status_message = format!(
+                "Loading {} version history for {}...",
+                platform.display_name(),
+                selected.name
+            );
+
+            let mut picker = VersionPickerState::new(seq, selected.clone(), platform);
+            picker.list_task = Some(spawn_version_list_worker(app, seq, selected, platform));
+            app.version_picker = Some(picker);
+            app.input_mode = InputMode::VersionPicker;
+        }
+        Action::ReloadVersionPicker => {
+            if app.account.is_none() {
+                app.status_message = "Login required to list versions".to_string();
+                return;
+            }
+            let Some((target_app, platform)) = app
+                .version_picker
+                .as_ref()
+                .map(|p| (p.app.clone(), p.platform))
+            else {
+                return;
+            };
+            app.version_picker_seq = app.version_picker_seq.wrapping_add(1);
+            let seq = app.version_picker_seq;
+            let handle = spawn_version_list_worker(app, seq, target_app.clone(), platform);
+            if let Some(ref mut picker) = app.version_picker {
+                picker.abort_tasks();
+                picker.seq = seq;
+                picker.is_loading = true;
+                picker.loading_note = None;
+                picker.error = None;
+                picker.list_task = Some(handle);
+            }
+            app.status_message = format!(
+                "Reloading {} version history for {}...",
+                platform.display_name(),
+                target_app.name
+            );
+        }
+        Action::CloseVersionPicker => {
+            if let Some(mut picker) = app.version_picker.take() {
+                picker.abort_tasks();
+            }
+            if app.input_mode == InputMode::VersionPicker {
+                app.input_mode = InputMode::Normal;
+            }
+        }
+        Action::VersionPickerLoadingNote { seq, note } => {
+            if let Some(ref mut picker) = app.version_picker
+                && picker.seq == seq
+            {
+                picker.loading_note = Some(note);
+            }
+        }
+        Action::VersionsLoaded { seq, versions } => {
+            let Some(ref mut picker) = app.version_picker else {
+                return;
+            };
+            if picker.seq != seq {
+                return;
+            }
+            picker.list_task = None;
+            picker.is_loading = false;
+            picker.loading_note = None;
+            picker.error = None;
+            let count = versions.len();
+            let app_name = picker.app.name.clone();
+            let plat = picker.platform.display_name();
+            picker.versions = versions;
+            picker.clamp_selection();
+            app.status_message = format!("Loaded {count} {plat} versions for {app_name}");
+        }
+        Action::VersionsError { seq, error } => {
+            let Some(ref mut picker) = app.version_picker else {
+                return;
+            };
+            if picker.seq != seq {
+                return;
+            }
+            picker.list_task = None;
+            picker.is_loading = false;
+            picker.loading_note = None;
+            picker.error = Some(error.clone());
+            app.status_message = format!("Failed to list versions: {error}");
+        }
+        Action::ResolveSelectedVersionMetadata => {
+            if app.account.is_none() {
+                app.status_message = "Login required to resolve version metadata".to_string();
+                return;
+            }
+            let Some((seq, app_id, app_name, platform, ext_id)) = app
+                .version_picker
+                .as_ref()
+                .filter(|p| !p.is_loading)
+                .and_then(|p| {
+                    let sel = p.selected_item()?;
+                    if p.resolving_ids.contains(&sel.external_version_id)
+                        || p.resolved_meta.contains_key(&sel.external_version_id)
+                    {
+                        return None;
+                    }
+                    Some((
+                        p.seq,
+                        p.app.id,
+                        p.app.name.clone(),
+                        p.platform,
+                        sel.external_version_id.clone(),
+                    ))
+                })
+            else {
+                return;
+            };
+
+            let handle = spawn_version_meta_worker(app, seq, app_id, platform, ext_id.clone());
+            if let Some(ref mut picker) = app.version_picker
+                && picker.seq == seq
+            {
+                picker.resolve_errors.remove(&ext_id);
+                picker.resolving_ids.insert(ext_id.clone());
+                picker.meta_tasks.insert(ext_id.clone(), handle);
+            }
+            app.status_message = format!("Resolving metadata for {app_name} #{ext_id}...");
+        }
+        Action::VersionMetadataLoaded {
+            seq,
+            external_version_id,
+            metadata,
+        } => {
+            let Some(ref mut picker) = app.version_picker else {
+                return;
+            };
+            if picker.seq != seq {
+                return;
+            }
+            picker.resolving_ids.remove(&external_version_id);
+            picker.meta_tasks.remove(&external_version_id);
+            picker.resolve_errors.remove(&external_version_id);
+            let summary = match metadata.bundle_short_version.as_deref() {
+                Some(v) => format!("v{v}"),
+                None => "resolved".to_string(),
+            };
+            picker
+                .resolved_meta
+                .insert(external_version_id.clone(), metadata);
+            picker.clamp_selection();
+            app.status_message = format!("Resolved #{external_version_id} → {summary}");
+        }
+        Action::VersionMetadataError {
+            seq,
+            external_version_id,
+            error,
+        } => {
+            let Some(ref mut picker) = app.version_picker else {
+                return;
+            };
+            if picker.seq != seq {
+                return;
+            }
+            picker.resolving_ids.remove(&external_version_id);
+            picker.meta_tasks.remove(&external_version_id);
+            let badge = if error.contains("no longer available") {
+                "unavailable".to_string()
+            } else {
+                "resolve failed".to_string()
+            };
+            picker
+                .resolve_errors
+                .insert(external_version_id.clone(), badge);
+            app.status_message = format!("Failed to resolve #{external_version_id}: {error}");
+        }
+        Action::DownloadSelectedFromVersionPicker { auto_install } => {
+            let Some((target_app, platform, ext_id, is_latest, label)) = app
+                .version_picker
+                .as_ref()
+                .filter(|p| !p.is_loading)
+                .and_then(|p| {
+                    let item = p.selected_item()?;
+                    let label = p.download_version_label(item);
+                    Some((
+                        p.app.clone(),
+                        p.platform,
+                        item.external_version_id.clone(),
+                        item.is_latest,
+                        label,
+                    ))
+                })
+            else {
+                return;
+            };
+
+            if auto_install && !platform.supports_ios_ota_install() {
+                app.status_message = format!(
+                    "Wireless iPhone OTA only installs iPhone/iPad .ipa apps (press Enter or d to download .{})",
+                    platform.package_extension()
+                );
+                return;
+            }
+
+            if let Some(mut picker) = app.version_picker.take() {
+                picker.abort_tasks();
+            }
+            if app.input_mode == InputMode::VersionPicker {
+                app.input_mode = InputMode::Normal;
+            }
+
+            if auto_install {
+                install_app_version(
+                    app,
+                    &target_app,
+                    platform,
+                    Some(ext_id),
+                    is_latest,
+                    Some(label),
+                );
+            } else {
+                enqueue_download(
+                    app,
+                    target_app.bundle_id,
+                    target_app.name,
+                    target_app.id,
+                    platform,
+                    Some(ext_id),
+                    is_latest,
+                    Some(label),
+                    false,
+                );
+            }
+        }
         Action::InstallSelectedFromSearch => {
             let Some(selected) = app.selected_app().cloned() else {
                 return;
             };
             let platform = app.search_platform;
-
-            if !platform.supports_ios_ota_install() {
-                let msg = non_ios_ota_hint(platform, None);
-                app.status_message = msg.clone();
-                app.input_mode = InputMode::Popup(msg);
-                return;
-            }
-
-            // 1. If an active download is already running for this app+platform, mark it for auto-install.
-            if let Some(active_dl) = app
-                .downloads
-                .iter_mut()
-                .find(|d| d.app_id == selected.id && d.platform == platform && d.stage.is_active())
-            {
-                active_dl.auto_install = true;
-                app.status_message = format!(
-                    "OTA QR code will open automatically once {} finishes downloading",
-                    selected.name
-                );
-                return;
-            }
-
-            // 2. Reuse a completed download in this session if the IPA still exists on disk
-            if let Some(existing_path) = app
-                .downloads
-                .iter()
-                .rev()
-                .find(|d| {
-                    d.app_id == selected.id
-                        && d.platform == platform
-                        && d.stage == DownloadStage::Complete
-                })
-                .and_then(|d| d.output_path.clone())
-                .filter(|p| p.is_file() && !path_is_pkg(p))
-            {
-                spawn_ota_install(app, existing_path);
-                return;
-            }
-
-            // 3. Reuse a package of this version saved earlier in the current directory
-            if let Some(saved) = selected
-                .version
-                .as_deref()
-                .and_then(|ver| find_saved_ipa(Path::new("."), &selected.bundle_id, ver, platform))
-            {
-                spawn_ota_install(app, saved);
-                return;
-            }
-
-            // 4. Otherwise download and auto-open OTA QR code upon completion
-            enqueue_download(
-                app,
-                selected.bundle_id,
-                selected.name,
-                selected.id,
-                platform,
-                true,
-            );
+            install_app_version(app, &selected, platform, None, true, None);
         }
         Action::InstallSelectedFromDownloads => {
             let Some(idx) = app.download_list_state.selected() else {
@@ -607,6 +815,9 @@ async fn process_action(app: &mut App_, action: Action) {
             if let Err(e) = ipatool_core::credential::delete_account() {
                 app.status_message = format!("Logout failed: {e}");
             } else {
+                if let Some(mut picker) = app.version_picker.take() {
+                    picker.abort_tasks();
+                }
                 app.account = None;
                 app.login_auth_code = tui_input::Input::default();
                 app.status_message = "Logged out".to_string();
@@ -768,6 +979,33 @@ fn find_saved_ipa(
         })
 }
 
+/// Finds an `.ipa` in `dir` named by [`default_download_dest`] for `bundle_id` at `external_version_id`.
+fn find_saved_ipa_by_version_id(
+    dir: &Path,
+    bundle_id: &str,
+    external_version_id: &str,
+    platform: Platform,
+) -> Option<PathBuf> {
+    if external_version_id.is_empty() {
+        return None;
+    }
+    let prefix = if platform == Platform::IPhone {
+        format!("{bundle_id}_{external_version_id}_")
+    } else {
+        format!("{bundle_id}_{platform}_{external_version_id}_")
+    };
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str()?.strip_prefix(&prefix)?.strip_suffix(".ipa"))
+                .is_some_and(|ver| !ver.is_empty())
+                && path.is_file()
+        })
+}
+
 fn ui(f: &mut ratatui::Frame, app: &mut App_) {
     let bg = Block::default().style(theme::base());
     f.render_widget(bg, f.area());
@@ -789,6 +1027,10 @@ fn ui(f: &mut ratatui::Frame, app: &mut App_) {
         && let Some((_, ref state)) = app.ota_session
     {
         ota::render_ota_modal(f, state);
+    } else if app.input_mode == InputMode::VersionPicker
+        && let Some(ref mut picker) = app.version_picker
+    {
+        versions::render_version_picker_modal(f, picker);
     }
 }
 
@@ -836,6 +1078,7 @@ fn render_status_bar(f: &mut ratatui::Frame, app: &App_, area: Rect) {
                 ("p", "platform"),
                 ("j/k", "nav"),
                 ("d", "download"),
+                ("v", "versions"),
                 ("i", "install"),
                 ("b", "purchase"),
                 ("Tab", "next"),
@@ -869,6 +1112,34 @@ fn render_status_bar(f: &mut ratatui::Frame, app: &App_, area: Rect) {
                 &[("n", "switch IP"), ("Esc/q/i", "close")]
             } else {
                 &[("Esc/q/i", "close")]
+            }
+        }
+        InputMode::VersionPicker => {
+            let is_filtering = app.version_picker.as_ref().is_some_and(|p| p.is_filtering);
+            let supports_ota = app
+                .version_picker
+                .as_ref()
+                .map_or(app.search_platform, |p| p.platform)
+                .supports_ios_ota_install();
+            if is_filtering {
+                &[("Enter", "apply"), ("Esc", "clear")]
+            } else if supports_ota {
+                &[
+                    ("j/k", "nav"),
+                    ("m", "meta"),
+                    ("/", "filter"),
+                    ("Enter/d", "download"),
+                    ("i", "install"),
+                    ("Esc", "close"),
+                ]
+            } else {
+                &[
+                    ("j/k", "nav"),
+                    ("m", "meta"),
+                    ("/", "filter"),
+                    ("Enter/d", "download"),
+                    ("Esc", "close"),
+                ]
             }
         }
     };
@@ -941,9 +1212,36 @@ async fn tui_reauth(
     Ok(new_account)
 }
 
+struct InflightPartialGuard {
+    set: Arc<std::sync::Mutex<HashSet<PathBuf>>>,
+    path: PathBuf,
+}
+
+impl InflightPartialGuard {
+    fn claim(set: &Arc<std::sync::Mutex<HashSet<PathBuf>>>, path: &Path) -> Option<Self> {
+        let mut guard = set.lock().unwrap();
+        if !guard.insert(path.to_path_buf()) {
+            return None;
+        }
+        Some(Self {
+            set: Arc::clone(set),
+            path: path.to_path_buf(),
+        })
+    }
+}
+
+impl Drop for InflightPartialGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.set.lock() {
+            guard.remove(&self.path);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_download_task(
     client: Arc<Mutex<AppleClient>>,
+    inflight_partials: Arc<std::sync::Mutex<HashSet<PathBuf>>>,
     app_id: i64,
     bundle_id: String,
     app_name: String,
@@ -1007,6 +1305,18 @@ async fn run_download_task(
         package_format,
     );
     let partial_path = PathBuf::from(format!("{}.partial", dest.display()));
+    if cancel_token.is_cancelled() {
+        tx.send(Action::DownloadCancelled(id)).ok();
+        return;
+    }
+    let Some(_inflight) = InflightPartialGuard::claim(&inflight_partials, &partial_path) else {
+        tx.send(Action::DownloadError {
+            id,
+            error: format!("{} is already being downloaded", dest.display()),
+        })
+        .ok();
+        return;
+    };
     tx.send(Action::DownloadResolved {
         id,
         partial_path: partial_path.clone(),
@@ -1237,12 +1547,97 @@ async fn run_download_task(
     }
 }
 
+fn install_app_version(
+    app: &mut App_,
+    selected: &ipatool_core::model::App,
+    platform: Platform,
+    external_version_id: Option<String>,
+    is_latest: bool,
+    version_label: Option<String>,
+) {
+    if !platform.supports_ios_ota_install() {
+        let msg = non_ios_ota_hint(platform, None);
+        app.status_message = msg.clone();
+        app.input_mode = InputMode::Popup(msg);
+        return;
+    }
+
+    // 1. If an active download is already running for this target build, mark it for auto-install.
+    if let Some(active_dl) = app.downloads.iter_mut().find(|d| {
+        d.matches_target(
+            selected.id,
+            platform,
+            external_version_id.as_deref(),
+            is_latest,
+        ) && d.stage.is_active()
+    }) {
+        active_dl.auto_install = true;
+        app.status_message = format!(
+            "OTA QR code will open automatically once {} finishes downloading",
+            selected.name
+        );
+        return;
+    }
+
+    // 2. Reuse a completed download of this target build in this session if the IPA still exists on disk.
+    if let Some(existing_path) = app
+        .downloads
+        .iter()
+        .rev()
+        .find(|d| {
+            d.matches_target(
+                selected.id,
+                platform,
+                external_version_id.as_deref(),
+                is_latest,
+            ) && d.stage == DownloadStage::Complete
+        })
+        .and_then(|d| d.output_path.clone())
+        .filter(|p| p.is_file() && !path_is_pkg(p))
+    {
+        spawn_ota_install(app, existing_path);
+        return;
+    }
+
+    // 3. Reuse a package of this build saved earlier in the current directory.
+    let saved_on_disk = match external_version_id.as_deref() {
+        Some(vid) => {
+            find_saved_ipa_by_version_id(Path::new("."), &selected.bundle_id, vid, platform)
+        }
+        None => selected
+            .version
+            .as_deref()
+            .and_then(|ver| find_saved_ipa(Path::new("."), &selected.bundle_id, ver, platform)),
+    };
+    if let Some(saved) = saved_on_disk {
+        spawn_ota_install(app, saved);
+        return;
+    }
+
+    // 4. Otherwise download and auto-open OTA QR code upon completion.
+    enqueue_download(
+        app,
+        selected.bundle_id.clone(),
+        selected.name.clone(),
+        selected.id,
+        platform,
+        external_version_id,
+        is_latest,
+        version_label,
+        true,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 fn enqueue_download(
     app: &mut App_,
     bundle_id: String,
     app_name: String,
     app_id: i64,
     platform: Platform,
+    external_version_id: Option<String>,
+    is_latest: bool,
+    version_label: Option<String>,
     auto_install: bool,
 ) {
     if app.account.is_none() {
@@ -1254,30 +1649,36 @@ fn enqueue_download(
         return;
     }
 
-    // One worker per app + platform: a second one would write the same `.partial` file.
-    if let Some(active) = app
-        .downloads
-        .iter_mut()
-        .find(|d| d.app_id == app_id && d.platform == platform && d.stage.is_active())
-    {
+    // One worker per target build: a second one would write the same `.partial` file.
+    if let Some(active) = app.downloads.iter_mut().find(|d| {
+        d.matches_target(app_id, platform, external_version_id.as_deref(), is_latest)
+            && d.stage.is_active()
+    }) {
         active.auto_install |= auto_install;
+        if active.version_label.is_none() {
+            active.version_label = version_label;
+        }
         app.status_message = format!("{app_name} is already downloading — see Downloads tab");
         return;
     }
 
-    // If a Failed/Cancelled task already exists for the same app + platform, resume it in place!
+    // If a Failed/Cancelled task already exists for the same target build, resume it in place!
     if let Some(existing_id) = app
         .downloads
         .iter()
         .find(|d| {
-            d.app_id == app_id
-                && d.platform == platform
+            d.matches_target(app_id, platform, external_version_id.as_deref(), is_latest)
                 && matches!(d.stage, DownloadStage::Failed | DownloadStage::Cancelled)
         })
         .map(|d| d.id)
     {
-        if auto_install && let Some(dl) = app.download_by_id_mut(existing_id) {
-            dl.auto_install = true;
+        if let Some(dl) = app.download_by_id_mut(existing_id) {
+            if auto_install {
+                dl.auto_install = true;
+            }
+            if dl.version_label.is_none() {
+                dl.version_label = version_label;
+            }
         }
         resume_download(app, existing_id);
         return;
@@ -1286,6 +1687,11 @@ fn enqueue_download(
     let cancel_token = CancellationToken::new();
     let id = app.next_download_id;
     app.next_download_id += 1;
+
+    let status_target = match version_label.as_deref() {
+        Some(ver) => format!("{app_name} [{ver}]"),
+        None => app_name.clone(),
+    };
 
     app.downloads.push(app::DownloadTask {
         id,
@@ -1298,7 +1704,9 @@ fn enqueue_download(
         total: 0,
         output_path: None,
         partial_path: None,
-        external_version_id: None,
+        external_version_id: external_version_id.clone(),
+        is_latest,
+        version_label,
         auto_install,
         retry_status: None,
         error: None,
@@ -1307,10 +1715,10 @@ fn enqueue_download(
     app.download_list_state
         .select(Some(app.downloads.len() - 1));
     app.status_message = if auto_install {
-        format!("Downloading {app_name} — OTA QR code will open when ready")
+        format!("Downloading {status_target} — OTA QR code will open when ready")
     } else {
         format!(
-            "Queued {app_name} ({}) — see Downloads tab",
+            "Queued {status_target} ({}) — see Downloads tab",
             platform.display_name()
         )
     };
@@ -1322,7 +1730,7 @@ fn enqueue_download(
         bundle_id,
         app_name,
         platform,
-        None,
+        external_version_id,
         cancel_token,
     );
 }
@@ -1377,6 +1785,7 @@ fn spawn_download_worker(
     cancel_token: CancellationToken,
 ) {
     let client = Arc::clone(&app.client);
+    let inflight_partials = Arc::clone(&app.inflight_partials);
     let tx = app.action_tx.clone();
     let account = app.account.clone().unwrap();
     let semaphore = Arc::clone(&app.download_semaphore);
@@ -1396,6 +1805,7 @@ fn spawn_download_worker(
         }
         run_download_task(
             client,
+            inflight_partials,
             app_id,
             bundle_id,
             app_name,
@@ -1408,6 +1818,191 @@ fn spawn_download_worker(
         )
         .await;
     });
+}
+
+fn spawn_version_list_worker(
+    app: &App_,
+    seq: u64,
+    target_app: ipatool_core::model::App,
+    platform: Platform,
+) -> tokio::task::JoinHandle<()> {
+    let client = Arc::clone(&app.client);
+    let tx = app.action_tx.clone();
+    let mut account = app.account.clone().unwrap();
+    let auto_purchase = target_app.price <= 0.0;
+
+    tokio::spawn(async move {
+        let max_attempts = 3;
+        let mut purchase_attempted = false;
+        let mut last_error = None;
+
+        for attempt in 0..max_attempts {
+            let res = {
+                let c = client.lock().await;
+                ipatool_core::api::versions::list_versions_for_platform(
+                    &c,
+                    target_app.id,
+                    &account,
+                    platform,
+                )
+                .await
+            };
+
+            match res {
+                Ok(out) => {
+                    let versions = VersionPickerState::items_from_output(out);
+                    tx.send(Action::VersionsLoaded { seq, versions }).ok();
+                    return;
+                }
+                Err(e) if e.is_license_not_found() && auto_purchase && !purchase_attempted => {
+                    last_error = Some(e.to_string());
+                    tx.send(Action::VersionPickerLoadingNote {
+                        seq,
+                        note: format!("Claiming free license for {}...", target_app.name),
+                    })
+                    .ok();
+                    if let Err(err) =
+                        purchase_for_download(&client, target_app.id, platform, &mut account, &tx)
+                            .await
+                    {
+                        tx.send(Action::VersionsError { seq, error: err }).ok();
+                        return;
+                    }
+                    purchase_attempted = true;
+                    tx.send(Action::VersionPickerLoadingNote {
+                        seq,
+                        note: "Loading available versions from the App Store...".into(),
+                    })
+                    .ok();
+                }
+                Err(e) if e.is_license_not_found() => {
+                    let msg = if auto_purchase {
+                        "license not found after purchase".to_string()
+                    } else {
+                        "license not found — paid app must be purchased in the App Store first"
+                            .to_string()
+                    };
+                    tx.send(Action::VersionsError { seq, error: msg }).ok();
+                    return;
+                }
+                Err(e) if e.is_token_expired() && attempt + 1 < max_attempts => {
+                    last_error = Some(e.to_string());
+                    tx.send(Action::VersionPickerLoadingNote {
+                        seq,
+                        note: "Token expired, re-authenticating...".into(),
+                    })
+                    .ok();
+                    let new_acc = {
+                        let c = client.lock().await;
+                        match tui_reauth(&c, &account).await {
+                            Ok(acc) => acc,
+                            Err(err) => {
+                                tx.send(Action::VersionsError {
+                                    seq,
+                                    error: format!("re-auth failed: {err}"),
+                                })
+                                .ok();
+                                return;
+                            }
+                        }
+                    };
+                    account = new_acc.clone();
+                    tx.send(Action::AccountRefreshed(new_acc.clone())).ok();
+                    client.lock().await.set_account(new_acc);
+                }
+                Err(e) => {
+                    tx.send(Action::VersionsError {
+                        seq,
+                        error: e.to_string(),
+                    })
+                    .ok();
+                    return;
+                }
+            }
+        }
+
+        let err = last_error.map_or_else(
+            || "failed to list versions after retries".into(),
+            |e| format!("failed to list versions after retries: {e}"),
+        );
+        tx.send(Action::VersionsError { seq, error: err }).ok();
+    })
+}
+
+fn spawn_version_meta_worker(
+    app: &App_,
+    seq: u64,
+    app_id: i64,
+    platform: Platform,
+    ext_id: String,
+) -> tokio::task::JoinHandle<()> {
+    let client = Arc::clone(&app.client);
+    let tx = app.action_tx.clone();
+    let mut account = app.account.clone().unwrap();
+
+    tokio::spawn(async move {
+        for attempt in 0..2 {
+            let res = {
+                let c = client.lock().await;
+                ipatool_core::api::versions::get_version_metadata_for_platform(
+                    &c, app_id, &account, &ext_id, platform,
+                )
+                .await
+            };
+
+            match res {
+                Ok(meta) => {
+                    tx.send(Action::VersionMetadataLoaded {
+                        seq,
+                        external_version_id: ext_id,
+                        metadata: ResolvedVersionMeta::from(meta),
+                    })
+                    .ok();
+                    return;
+                }
+                Err(e) if crate::commands::is_empty_song_list_error(&e) => {
+                    tx.send(Action::VersionMetadataError {
+                        seq,
+                        external_version_id: ext_id.clone(),
+                        error: format!(
+                            "version id {ext_id} is no longer available from the App Store"
+                        ),
+                    })
+                    .ok();
+                    return;
+                }
+                Err(e) if e.is_token_expired() && attempt == 0 => {
+                    let new_acc = {
+                        let c = client.lock().await;
+                        match tui_reauth(&c, &account).await {
+                            Ok(acc) => acc,
+                            Err(err) => {
+                                tx.send(Action::VersionMetadataError {
+                                    seq,
+                                    external_version_id: ext_id,
+                                    error: format!("re-auth failed: {err}"),
+                                })
+                                .ok();
+                                return;
+                            }
+                        }
+                    };
+                    account = new_acc.clone();
+                    tx.send(Action::AccountRefreshed(new_acc.clone())).ok();
+                    client.lock().await.set_account(new_acc);
+                }
+                Err(e) => {
+                    tx.send(Action::VersionMetadataError {
+                        seq,
+                        external_version_id: ext_id,
+                        error: e.to_string(),
+                    })
+                    .ok();
+                    return;
+                }
+            }
+        }
+    })
 }
 
 fn spawn_ota_install(app: &mut App_, ipa_path: PathBuf) {
@@ -1512,6 +2107,15 @@ async fn acquire_download_item(
                 *account = new_acc.clone();
                 tx.send(Action::AccountRefreshed(new_acc.clone())).ok();
                 client.lock().await.set_account(new_acc);
+            }
+            Err(e)
+                if external_version_id.is_some()
+                    && crate::commands::is_empty_song_list_error(&e) =>
+            {
+                let vid = external_version_id.unwrap();
+                return Err(format!(
+                    "version id {vid} is no longer available from the App Store"
+                ));
             }
             Err(e) => return Err(e.to_string()),
         }
