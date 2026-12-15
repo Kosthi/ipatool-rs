@@ -72,7 +72,7 @@ enum Commands {
         purchase: bool,
         /// Accept the current App Store terms if the account requires it
         /// (opts in to Apple's terms on your behalf)
-        #[arg(long)]
+        #[arg(long, requires = "purchase")]
         accept_terms: bool,
         #[arg(short = 'p', long, default_value = "iphone")]
         platform: Platform,
@@ -350,6 +350,42 @@ mod tests {
                 }) => assert_eq!(platform, expected),
                 _ => panic!("expected Version List"),
             }
+        }
+    }
+
+    #[test]
+    fn download_accept_terms_requires_purchase() {
+        let err = match Cli::try_parse_from([
+            "ipatool",
+            "download",
+            "-b",
+            "com.demo",
+            "--accept-terms",
+        ]) {
+            Ok(_) => panic!("--accept-terms without --purchase must be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+
+        let parsed = Cli::try_parse_from([
+            "ipatool",
+            "download",
+            "-b",
+            "com.demo",
+            "--purchase",
+            "--accept-terms",
+        ])
+        .expect("parse download with both flags");
+        match parsed.command {
+            Some(Commands::Download {
+                purchase,
+                accept_terms,
+                ..
+            }) => {
+                assert!(purchase);
+                assert!(accept_terms);
+            }
+            _ => panic!("expected Download"),
         }
     }
 }

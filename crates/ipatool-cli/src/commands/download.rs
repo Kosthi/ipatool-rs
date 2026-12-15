@@ -11,12 +11,11 @@ use ipatool_core::model::storefront::country_code_from_store_front;
 use ipatool_core::model::{Account, PackageFormat, Platform};
 
 use super::{
-    accept_terms_or_reauth, app_not_found_error, is_empty_song_list_error, reauth_or_fail,
-    terms_opt_in_error, version_not_found_error,
+    app_not_found_error, is_empty_song_list_error, purchase_with_recovery, reauth_or_fail,
+    version_not_found_error,
 };
 
 const MAX_ATTEMPTS: u32 = 3;
-const MAX_PURCHASE_ROUNDS: usize = 4;
 
 pub async fn download(
     client: &AppleClient,
@@ -79,7 +78,7 @@ pub async fn download(
             Err(e) if e.is_license_not_found() && do_purchase && !purchase_attempted => {
                 last_download_error = Some(e.to_string());
                 eprintln!("License not found, purchasing...");
-                purchase_for_download(
+                purchase_with_recovery(
                     client,
                     resolved_app_id,
                     platform,
@@ -270,43 +269,6 @@ fn staging_path(output: Option<&Path>, filename: &str, version_id: &str) -> Path
         Some(dest) => PathBuf::from(format!("{}.{version_id}.partial", dest.display())),
         None => PathBuf::from(format!("{filename}.partial")),
     }
-}
-
-async fn purchase_for_download(
-    client: &AppleClient,
-    app_id: i64,
-    platform: Platform,
-    account: &mut Account,
-    accept_terms: bool,
-) -> Result<()> {
-    let mut terms_accepted = false;
-
-    for attempt in 0..MAX_PURCHASE_ROUNDS {
-        match api::purchase::purchase_with_platform(client, app_id, account, platform).await {
-            Ok(()) => return Ok(()),
-            Err(e) if e.is_license_already_exists() => return Ok(()),
-            Err(e) if e.is_terms_acceptance_required() => {
-                if !accept_terms {
-                    return Err(terms_opt_in_error());
-                }
-                if terms_accepted {
-                    return Err(e).context("Apple still requires accepting the App Store terms");
-                }
-                eprintln!("Accepting the current App Store terms...");
-                let version = accept_terms_or_reauth(client, account).await?;
-                eprintln!("Accepted App Store terms (version {version})");
-                terms_accepted = true;
-            }
-            Err(e) if e.is_token_expired() && attempt + 1 < MAX_PURCHASE_ROUNDS => {
-                eprintln!("Token expired during purchase, re-authenticating...");
-                let renewed = reauth_or_fail(client, account).await?;
-                *account = renewed;
-            }
-            Err(e) => return Err(e).context("purchase failed"),
-        }
-    }
-
-    anyhow::bail!("purchase did not complete after {MAX_PURCHASE_ROUNDS} attempts")
 }
 
 #[cfg(test)]

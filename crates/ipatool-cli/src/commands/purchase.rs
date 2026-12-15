@@ -5,9 +5,7 @@ use ipatool_core::client::AppleClient;
 use ipatool_core::model::storefront::country_code_from_store_front;
 use ipatool_core::model::{Account, Platform};
 
-use super::{accept_terms_or_reauth, app_not_found_error, terms_opt_in_error};
-
-const MAX_PURCHASE_ROUNDS: usize = 4;
+use super::{app_not_found_error, purchase_with_recovery};
 
 pub async fn purchase(
     client: &AppleClient,
@@ -37,33 +35,8 @@ pub async fn purchase(
     );
 
     let mut account = account.clone();
-    let mut terms_accepted = false;
+    purchase_with_recovery(client, app.id, platform, &mut account, accept_terms).await?;
 
-    for attempt in 0..MAX_PURCHASE_ROUNDS {
-        match api::purchase::purchase_with_platform(client, app.id, &account, platform).await {
-            Ok(()) => {
-                eprintln!("Done");
-                return Ok(());
-            }
-            Err(e) if e.is_terms_acceptance_required() => {
-                if !accept_terms {
-                    return Err(terms_opt_in_error());
-                }
-                if terms_accepted {
-                    return Err(e).context("Apple still requires accepting the App Store terms");
-                }
-                eprintln!("Accepting the current App Store terms...");
-                let version = accept_terms_or_reauth(client, &mut account).await?;
-                eprintln!("Accepted App Store terms (version {version})");
-                terms_accepted = true;
-            }
-            Err(e) if e.is_token_expired() && attempt + 1 < MAX_PURCHASE_ROUNDS => {
-                eprintln!("Token expired, re-authenticating...");
-                account = super::reauth_or_fail(client, &account).await?;
-            }
-            Err(e) => return Err(e).context("purchase failed"),
-        }
-    }
-
-    anyhow::bail!("purchase did not complete after {MAX_PURCHASE_ROUNDS} attempts")
+    eprintln!("Done");
+    Ok(())
 }

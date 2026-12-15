@@ -264,7 +264,7 @@ By default, IPAs are saved in the current directory as `{bundle_id}_{version_id}
 
 Bytes are written to a `.partial` file first. If a download is interrupted, run the same command again to continue from the saved bytes instead of starting over.
 
-Apple can block a purchase until the account accepts an updated App Store terms agreement. Because accepting is a legal agreement, it is opt-in: pass `--accept-terms` to `purchase` or `download` and ipatool will accept the current version for you. Without the flag, the command stops and explains what is required.
+Apple can block a purchase until the account accepts an updated App Store terms agreement. Because accepting is a legal agreement, it is opt-in: pass `--accept-terms` (with `--purchase` for downloads) and ipatool accepts the current version for you. Without the flag, the command stops and explains what is required.
 
 ```bash
 # Download latest IPA and auto-purchase free license if needed
@@ -279,6 +279,9 @@ ipatool download -i 414478124 --purchase
 # Other platforms: --platform ipad | tvos | macos | visionos
 ipatool search "Infuse" --platform tvos
 ipatool download -b <bundle_id> --platform tvos --purchase
+
+# Accept a pending App Store terms update, then buy and download
+ipatool download -b com.tencent.xin --purchase --accept-terms
 
 # Obtain a free license without downloading
 ipatool purchase -b com.tencent.xin

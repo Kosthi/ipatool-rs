@@ -1521,13 +1521,15 @@ async fn acquire_download_item(
 }
 
 /// The TUI has no opt-in switch, so a terms block points at the CLI flag
-/// instead of looking like an unexplained failure.
+/// instead of looking like an unexplained failure. Callers prefix this with
+/// "Purchase failed: ", so only the reason is returned.
 fn purchase_error_text(error: &ipatool_core::error::ClientError) -> String {
     if error.is_terms_acceptance_required() {
-        "App Store terms acceptance required; run `ipatool purchase --accept-terms` from the CLI"
+        "App Store terms acceptance required; run `ipatool purchase -b <bundle-id> \
+         --accept-terms` from the CLI, or accept the terms in the App Store"
             .to_string()
     } else {
-        format!("purchase failed: {error}")
+        error.to_string()
     }
 }
 

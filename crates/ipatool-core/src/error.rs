@@ -43,6 +43,7 @@ impl StoreError {
                     .to_string(),
             ),
             "2034" => Self::PasswordTokenExpired,
+            "3038" => Self::TermsAcceptanceRequired,
             "2042" => Self::SignInRequired,
             "9610" => Self::LicenseNotFound,
             // TODO: substring matching on customerMessage is locale-dependent; find a more stable signal

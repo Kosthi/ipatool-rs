@@ -35,10 +35,7 @@ pub async fn purchase_with_platform(
         };
 
         match result {
-            Ok(PurchaseOutcome::Purchased) => return Ok(()),
-            Ok(PurchaseOutcome::TermsRequired) => {
-                return Err(ClientError::Store(StoreError::TermsAcceptanceRequired));
-            }
+            Ok(()) => return Ok(()),
             Err(ClientError::Store(StoreError::TemporarilyUnavailable))
                 if attempt + 1 < MAX_PURCHASE_ATTEMPTS =>
             {
@@ -114,7 +111,7 @@ async fn try_purchase(
     app_id: i64,
     account: &Account,
     pricing_parameters: &str,
-) -> Result<PurchaseOutcome, ClientError> {
+) -> Result<(), ClientError> {
     let url = buy_url(account);
     let body = build_purchase_body(app_id, client.guid(), pricing_parameters);
 
@@ -194,7 +191,7 @@ async fn try_purchase(
         );
         if status == reqwest::StatusCode::INTERNAL_SERVER_ERROR && resp_body.is_empty() {
             tracing::info!("license already exists (HTTP 500)");
-            return Ok(PurchaseOutcome::Purchased);
+            return Ok(());
         }
 
         let dict: HashMap<String, plist::Value> =
@@ -224,78 +221,64 @@ async fn try_purchase(
     purchase_outcome(&dict)
 }
 
-fn buy_url(account: &Account) -> String {
-    let host = match &account.pod {
+fn store_host(account: &Account) -> String {
+    match account.pod.as_deref().filter(|pod| !pod.is_empty()) {
         Some(pod) => format!("p{pod}-buy.itunes.apple.com"),
         None => "buy.itunes.apple.com".to_string(),
-    };
-    format!("https://{host}/WebObjects/MZFinance.woa/wa/buyProduct")
+    }
 }
 
-/// What Apple's `buyProduct` response means for the caller.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PurchaseOutcome {
-    Purchased,
-    /// Apple blocked the purchase until the account accepts updated terms.
-    /// Acceptance is a legal agreement, so it is left to the caller to opt in.
-    TermsRequired,
+fn buy_url(account: &Account) -> String {
+    format!("https://{}{BUY_PATH}", store_host(account))
 }
 
+const BUY_PATH: &str = "/WebObjects/MZFinance.woa/wa/buyProduct";
 const TERMS_INFO_URL: &str = "https://amp-account.itunes.apple.com/account/terms/info";
 const TERMS_CHECK_PATH: &str = "/WebObjects/MZFinance.woa/wa/termsCheckSrv";
 const TERMS_TYPE: &str = "MZStore.NewTermsAndConditionsStatement";
 const TERMS_CHECK_LOGIN_REQUIRED: &str = "MZFinance.TermsCheckLoginRequired";
 
-fn purchase_outcome(dict: &HashMap<String, plist::Value>) -> Result<PurchaseOutcome, ClientError> {
-    if is_terms_action(dict) {
-        return Ok(PurchaseOutcome::TermsRequired);
+fn purchase_outcome(dict: &HashMap<String, plist::Value>) -> Result<(), ClientError> {
+    if is_terms_page_action(dict) {
+        return Err(StoreError::TermsAcceptanceRequired.into());
     }
 
     if let Some(err) = StoreError::from_plist_dict(dict) {
         if let StoreError::LicenseAlreadyExists = err {
             tracing::info!("license already exists");
-            return Ok(PurchaseOutcome::Purchased);
+            return Ok(());
         }
-        return Err(ClientError::Store(err));
+        return Err(err.into());
     }
 
-    match dict.get("jingleDocType").and_then(plist::Value::as_string) {
-        Some("purchaseSuccess") => Ok(PurchaseOutcome::Purchased),
-        Some(other) => {
-            tracing::warn!(doc_type = other, "purchase did not succeed");
-            Err(ClientError::Store(StoreError::PurchaseFailed))
-        }
-        None => {
-            let message = dict
-                .get("customerMessage")
-                .and_then(plist::Value::as_string)
-                .unwrap_or_default();
-            if message.is_empty() {
-                Err(ClientError::Store(StoreError::PurchaseFailed))
-            } else {
-                Err(ClientError::Store(StoreError::Unknown {
-                    code: String::new(),
-                    message: message.to_string(),
-                }))
-            }
-        }
+    let doc_type = dict.get("jingleDocType").and_then(plist::Value::as_string);
+    if doc_type == Some("purchaseSuccess") {
+        return Ok(());
     }
+
+    // Apple's customer message is the only detail available for failures that
+    // carry neither a known `failureType` nor a recognised document type.
+    if let Some(message) = dict
+        .get("customerMessage")
+        .and_then(plist::Value::as_string)
+        .filter(|message| !message.is_empty())
+    {
+        return Err(StoreError::Unknown {
+            code: String::new(),
+            message: message.to_string(),
+        }
+        .into());
+    }
+
+    if let Some(doc_type) = doc_type {
+        tracing::warn!(doc_type, "purchase did not succeed");
+    }
+    Err(StoreError::PurchaseFailed.into())
 }
 
-fn failure_type(dict: &HashMap<String, plist::Value>) -> Option<String> {
-    match dict.get("failureType")? {
-        plist::Value::String(s) => Some(s.clone()),
-        plist::Value::Integer(i) => i.as_signed().map(|v| v.to_string()),
-        _ => None,
-    }
-}
-
-/// Apple reports a pending terms agreement either through the `3038` failure
-/// code or a `buyProductFailure` document that points at the terms page.
-fn is_terms_action(dict: &HashMap<String, plist::Value>) -> bool {
-    if failure_type(dict).as_deref() == Some("3038") {
-        return true;
-    }
+/// Apple points at the terms page with a `buyProductFailure` document that has
+/// no failure code; the `3038` code is mapped in `StoreError::from_failure`.
+fn is_terms_page_action(dict: &HashMap<String, plist::Value>) -> bool {
     if dict.get("jingleDocType").and_then(plist::Value::as_string) != Some("buyProductFailure") {
         return false;
     }
@@ -316,133 +299,32 @@ fn is_terms_action(dict: &HashMap<String, plist::Value>) -> bool {
 /// This is a legal agreement with Apple, so callers must only invoke it after
 /// the account holder opts in.
 pub async fn accept_terms(client: &AppleClient, account: &Account) -> Result<u64, ClientError> {
-    let (info_url, check_urls) = terms_endpoints(client, account).await;
-    let version = fetch_terms_version(client, account, &info_url).await?;
+    let country = crate::model::storefront::country_code_from_store_front(&account.store_front)
+        .ok_or_else(|| {
+            ClientError::UnexpectedResponse(
+                "account storefront has no country code for terms acceptance".into(),
+            )
+        })?;
 
-    let mut saw_auth_error = false;
-    let mut last_error = None;
-    for url in check_urls {
-        match post_terms_acceptance(client, account, &url, version).await {
-            Ok(()) => {
-                tracing::info!(version, "App Store terms accepted");
-                return Ok(version);
-            }
-            // The bag's modern endpoint rejects app-token sessions; fall through
-            // to the legacy action before reporting an expired session.
-            Err(e) if e.is_token_expired() => saw_auth_error = true,
-            Err(e) => {
-                tracing::debug!(endpoint = %url, "terms acceptance failed: {e}");
-                last_error = Some(e);
-            }
-        }
-    }
-
-    if let Some(e) = last_error {
-        return Err(e);
-    }
-    if saw_auth_error {
-        return Err(ClientError::Store(StoreError::PasswordTokenExpired));
-    }
-    Err(ClientError::UnexpectedResponse(
-        "no App Store terms acceptance endpoint available".into(),
-    ))
-}
-
-/// The bag can advertise the terms endpoints; when it does not, the endpoints
-/// Apple's Store clients use today are a safe fallback.
-async fn terms_endpoints(client: &AppleClient, account: &Account) -> (url::Url, Vec<url::Url>) {
-    let bag = match crate::api::bag::fetch_bag(client).await {
-        Ok(bag) => Some(bag),
-        Err(e) => {
-            tracing::debug!("bag fetch failed, using default terms endpoints: {e}");
-            None
-        }
-    };
-
-    let info_url = bag
-        .as_ref()
-        .and_then(|bag| bag.terms_info_url.clone())
-        .unwrap_or_else(|| url::Url::parse(TERMS_INFO_URL).expect("valid terms info URL"));
-
-    let mut check_urls = Vec::new();
-    if let Some(bag_url) = bag.and_then(|bag| bag.terms_check_url) {
-        check_urls.push(with_store_pod(bag_url, account.pod.as_deref()));
-    }
-    let fallback = url::Url::parse(&format!(
-        "https://{}{TERMS_CHECK_PATH}",
-        store_host(account)
-    ))
-    .expect("valid terms check URL");
-    if !check_urls.contains(&fallback) {
-        check_urls.push(fallback);
-    }
-
-    (info_url, check_urls)
-}
-
-fn store_host(account: &Account) -> String {
-    match account.pod.as_deref() {
-        Some(pod) => format!("p{pod}-buy.itunes.apple.com"),
-        None => "buy.itunes.apple.com".to_string(),
-    }
-}
-
-/// Store actions answer on the account's pod, but the bag advertises the bare
-/// host, so the pod has to be substituted before the request is sent.
-fn with_store_pod(mut url: url::Url, pod: Option<&str>) -> url::Url {
-    if url.host_str() == Some("buy.itunes.apple.com")
-        && let Some(pod) = pod.filter(|p| !p.is_empty())
-    {
-        url.set_host(Some(&format!("p{pod}-buy.itunes.apple.com")))
-            .ok();
-    }
-    url
+    let version = fetch_terms_version(client, account, country).await?;
+    post_terms_acceptance(client, account, version).await?;
+    tracing::info!(version, "App Store terms accepted");
+    Ok(version)
 }
 
 async fn fetch_terms_version(
     client: &AppleClient,
     account: &Account,
-    url: &url::Url,
+    country: &str,
 ) -> Result<u64, ClientError> {
-    let cc = crate::model::storefront::country_code_from_store_front(&account.store_front)
-        .unwrap_or("US")
-        .to_ascii_lowercase();
+    let mut url = url::Url::parse(TERMS_INFO_URL).expect("valid terms info URL");
+    url.query_pairs_mut()
+        .append_pair("cc", &country.to_ascii_lowercase())
+        .append_pair("termsType", TERMS_TYPE);
 
-    let mut url = url.clone();
-    {
-        let mut query = url.query_pairs_mut();
-        query.clear();
-        query
-            .append_pair("cc", &cc)
-            .append_pair("termsType", TERMS_TYPE);
-    }
-
-    let mut request = client
-        .http()
-        .get(url.as_str())
-        .header("Accept", "application/json")
-        .header("iCloud-DSID", &account.directory_services_id)
-        .header("X-Dsid", &account.directory_services_id)
-        .header("X-Apple-Store-Front", &account.store_front);
-    if !account.password_token.is_empty() {
-        request = request.header("X-Token", &account.password_token);
-    }
-
-    let response = request.send().await?;
-    let status = response.status();
-    let body = response.bytes().await?;
-    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        return Err(ClientError::Store(StoreError::PasswordTokenExpired));
-    }
-    if !status.is_success() {
-        return Err(ClientError::UnexpectedResponse(format!(
-            "terms info request returned HTTP {status}: {}",
-            String::from_utf8_lossy(&body)
-        )));
-    }
-
-    let info: serde_json::Value = serde_json::from_slice(&body)
-        .map_err(|e| ClientError::UnexpectedResponse(format!("terms info JSON: {e}")))?;
+    let (status, body) =
+        send_terms_request(client, account, reqwest::Method::GET, &url, None).await?;
+    let info = classify_terms_response(status, &body)?;
     terms_version(&info).ok_or_else(|| {
         ClientError::UnexpectedResponse(format!(
             "terms info returned no version: {}",
@@ -468,24 +350,55 @@ fn terms_version(info: &serde_json::Value) -> Option<u64> {
 async fn post_terms_acceptance(
     client: &AppleClient,
     account: &Account,
-    url: &url::Url,
     version: u64,
 ) -> Result<(), ClientError> {
+    let url = url::Url::parse(&format!(
+        "https://{}{TERMS_CHECK_PATH}",
+        store_host(account)
+    ))
+    .map_err(|e| ClientError::UnexpectedResponse(format!("terms check URL: {e}")))?;
     let payload = serde_json::json!({
         "id": account.directory_services_id,
         "accepted": version,
     })
     .to_string();
 
+    let (status, body) =
+        send_terms_request(client, account, reqwest::Method::POST, &url, Some(payload)).await?;
+    let accepted = classify_terms_response(status, &body)?;
+    require_current_terms(&accepted)
+}
+
+fn require_current_terms(value: &serde_json::Value) -> Result<(), ClientError> {
+    if value.get("isCurrent").and_then(|v| v.as_bool()) == Some(true) {
+        Ok(())
+    } else {
+        Err(ClientError::UnexpectedResponse(format!(
+            "Apple did not confirm terms acceptance: {value}"
+        )))
+    }
+}
+
+async fn send_terms_request(
+    client: &AppleClient,
+    account: &Account,
+    method: reqwest::Method,
+    url: &url::Url,
+    body: Option<String>,
+) -> Result<(reqwest::StatusCode, bytes::Bytes), ClientError> {
     let mut request = client
         .http()
-        .post(url.as_str())
+        .request(method, url.as_str())
+        .timeout(COMMERCE_REQUEST_TIMEOUT)
         .header("Accept", "application/json")
-        .header("Content-Type", "application/json")
         .header("iCloud-DSID", &account.directory_services_id)
         .header("X-Dsid", &account.directory_services_id)
-        .header("X-Apple-Store-Front", &account.store_front)
-        .body(payload);
+        .header("X-Apple-Store-Front", &account.store_front);
+    if let Some(body) = body {
+        request = request
+            .header("Content-Type", "application/json")
+            .body(body);
+    }
     if !account.password_token.is_empty() {
         request = request.header("X-Token", &account.password_token);
     }
@@ -493,37 +406,39 @@ async fn post_terms_acceptance(
     let response = request.send().await?;
     let status = response.status();
     let body = response.bytes().await?;
-    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        return Err(ClientError::Store(StoreError::PasswordTokenExpired));
+    Ok((status, body))
+}
+
+/// Shared HTTP/JSON validation for the terms endpoints. Only `401` means the
+/// session needs renewing; a `403` is a real refusal and is reported as such.
+fn classify_terms_response(
+    status: reqwest::StatusCode,
+    body: &[u8],
+) -> Result<serde_json::Value, ClientError> {
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(StoreError::PasswordTokenExpired.into());
     }
     if !status.is_success() {
         return Err(ClientError::UnexpectedResponse(format!(
-            "terms acceptance returned HTTP {status}: {}",
-            String::from_utf8_lossy(&body)
+            "terms request returned HTTP {status}: {}",
+            String::from_utf8_lossy(body)
         )));
     }
 
-    let accepted: serde_json::Value = serde_json::from_slice(&body)
-        .map_err(|e| ClientError::UnexpectedResponse(format!("terms acceptance JSON: {e}")))?;
-    if accepted.get("errorMessageKey").and_then(|v| v.as_str()) == Some(TERMS_CHECK_LOGIN_REQUIRED)
-    {
-        return Err(ClientError::Store(StoreError::PasswordTokenExpired));
+    let value: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|e| ClientError::UnexpectedResponse(format!("terms response JSON: {e}")))?;
+    if value.get("errorMessageKey").and_then(|v| v.as_str()) == Some(TERMS_CHECK_LOGIN_REQUIRED) {
+        return Err(StoreError::PasswordTokenExpired.into());
     }
-    if let Some(status) = accepted.get("status").and_then(|v| v.as_i64())
+    if let Some(status) = value.get("status").and_then(|v| v.as_i64())
         && status != 0
     {
         return Err(ClientError::UnexpectedResponse(format!(
-            "terms acceptance failed with status {status}: {}",
-            String::from_utf8_lossy(&body)
+            "terms request failed with status {status}: {}",
+            String::from_utf8_lossy(body)
         )));
     }
-    if accepted.get("isCurrent").and_then(|v| v.as_bool()) != Some(true) {
-        return Err(ClientError::UnexpectedResponse(format!(
-            "Apple did not confirm terms acceptance: {}",
-            String::from_utf8_lossy(&body)
-        )));
-    }
-    Ok(())
+    Ok(value)
 }
 
 #[cfg(test)]
@@ -555,18 +470,20 @@ mod tests {
 
     #[test]
     fn terms_page_is_reported_as_opt_in_requirement() {
-        let outcome = purchase_outcome(&terms_required()).unwrap();
-        assert_eq!(outcome, PurchaseOutcome::TermsRequired);
+        assert!(matches!(
+            purchase_outcome(&terms_required()),
+            Err(ClientError::Store(StoreError::TermsAcceptanceRequired))
+        ));
     }
 
     #[test]
     fn terms_failure_code_is_also_a_terms_requirement() {
         let mut dict = HashMap::new();
         dict.insert("failureType".into(), plist::Value::String("3038".into()));
-        assert_eq!(
-            purchase_outcome(&dict).unwrap(),
-            PurchaseOutcome::TermsRequired
-        );
+        assert!(matches!(
+            purchase_outcome(&dict),
+            Err(ClientError::Store(StoreError::TermsAcceptanceRequired))
+        ));
     }
 
     #[test]
@@ -576,11 +493,11 @@ mod tests {
             "jingleDocType".into(),
             plist::Value::String("purchaseSuccess".into()),
         );
-        assert_eq!(purchase_outcome(&dict).unwrap(), PurchaseOutcome::Purchased);
+        assert!(purchase_outcome(&dict).is_ok());
     }
 
-    /// A `buyProductFailure` without a customer message used to fall through to
-    /// success, which made `--purchase` silently do nothing.
+    /// A `buyProductFailure` without a mapped failure code used to fall through
+    /// to success, which made `--purchase` silently do nothing.
     #[test]
     fn unclassified_purchase_failure_is_an_error() {
         let mut dict = HashMap::new();
@@ -592,6 +509,26 @@ mod tests {
             purchase_outcome(&dict).is_err(),
             "a failed purchase must never report success"
         );
+    }
+
+    #[test]
+    fn failure_keeps_apple_customer_message() {
+        let mut dict = HashMap::new();
+        dict.insert(
+            "jingleDocType".into(),
+            plist::Value::String("buyProductFailure".into()),
+        );
+        dict.insert(
+            "customerMessage".into(),
+            plist::Value::String("Subscription Required".into()),
+        );
+
+        match purchase_outcome(&dict) {
+            Err(ClientError::Store(StoreError::Unknown { message, .. })) => {
+                assert_eq!(message, "Subscription Required");
+            }
+            other => panic!("expected an unknown store error, got {other:?}"),
+        }
     }
 
     #[test]
@@ -609,12 +546,35 @@ mod tests {
     }
 
     #[test]
-    fn bag_terms_endpoint_is_rewritten_to_the_account_pod() {
-        let url = url::Url::parse("https://buy.itunes.apple.com/account/terms").unwrap();
-        assert_eq!(
-            with_store_pod(url, Some("35")).host_str(),
-            Some("p35-buy.itunes.apple.com")
-        );
+    fn only_401_means_the_session_expired() {
+        let expired =
+            classify_terms_response(reqwest::StatusCode::UNAUTHORIZED, b"{}").unwrap_err();
+        assert!(expired.is_token_expired());
+
+        let forbidden = classify_terms_response(reqwest::StatusCode::FORBIDDEN, b"{}").unwrap_err();
+        assert!(!forbidden.is_token_expired());
+        assert!(forbidden.to_string().contains("403"));
+    }
+
+    #[test]
+    fn login_required_response_triggers_reauth() {
+        let body = br#"{"errorMessageKey":"MZFinance.TermsCheckLoginRequired"}"#;
+        let err = classify_terms_response(reqwest::StatusCode::OK, body).unwrap_err();
+        assert!(err.is_token_expired());
+    }
+
+    #[test]
+    fn non_zero_terms_status_is_an_error() {
+        let err = classify_terms_response(reqwest::StatusCode::OK, br#"{"status":1}"#).unwrap_err();
+        assert!(err.to_string().contains("status 1"));
+    }
+
+    #[test]
+    fn unaccepted_terms_response_is_an_error() {
+        let value = serde_json::json!({ "status": 0, "isCurrent": false });
+        assert!(require_current_terms(&value).is_err());
+        let value = serde_json::json!({ "status": 0, "isCurrent": true });
+        assert!(require_current_terms(&value).is_ok());
     }
 
     #[test]
