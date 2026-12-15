@@ -568,6 +568,7 @@ mod tests {
             download_semaphore: Arc::new(Semaphore::new(3)),
             next_download_id: 0,
             inflight_partials: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            downloads_path: None,
             version_picker: None,
             version_picker_seq: 0,
             account: None,
@@ -1381,6 +1382,7 @@ mod tests {
                 bundle_id: "com.dotgears.flap".into(),
                 name: "Flappy Bird".into(),
                 version: Some("1.2".into()),
+                artwork_url: None,
                 purchase_date: Some("2014-01-25T00:00:00Z".into()),
                 purchase_date_unix: Some(1_390_608_000),
                 platforms: vec![Platform::IPhone, Platform::IPad],
@@ -1390,6 +1392,7 @@ mod tests {
                 bundle_id: "com.apple.dt.Xcode".into(),
                 name: "Xcode".into(),
                 version: Some("16.2".into()),
+                artwork_url: None,
                 purchase_date: Some("2024-12-10T00:00:00Z".into()),
                 purchase_date_unix: Some(1_733_788_800),
                 platforms: vec![Platform::MacOS],
@@ -1477,6 +1480,7 @@ mod tests {
             bundle_id: "com.existing.one".into(),
             name: "Existing App".into(),
             version: Some("1.0".into()),
+            artwork_url: None,
             purchase_date: Some("2024-01-01T00:00:00Z".into()),
             purchase_date_unix: Some(1_704_067_200),
             platforms: vec![Platform::IPhone],
@@ -1539,6 +1543,7 @@ mod tests {
             bundle_id: "com.fresh.newapp".into(),
             name: "Fresh App".into(),
             version: Some("3.2.1".into()),
+            artwork_url: None,
             purchase_date: Some("2026-12-15T14:10:00Z".into()),
             purchase_date_unix: Some(1_797_343_800),
             platforms: vec![Platform::IPhone, Platform::IPad],
@@ -1556,5 +1561,104 @@ mod tests {
             app.library_apps[0].platforms,
             vec![Platform::IPhone, Platform::IPad]
         );
+    }
+
+    #[test]
+    fn download_history_persists_across_restarts_and_prunes_deleted_files() {
+        use crate::tui::app::{DownloadStage, load_downloads_from_disk, save_downloads_to_disk};
+
+        let dir =
+            std::env::temp_dir().join(format!("ipatool-tui-dl-history-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let existing_ipa = dir.join("com.keep.app_100_1.0.ipa");
+        std::fs::write(&existing_ipa, b"ipa-bytes").unwrap();
+        let deleted_ipa = dir.join("com.gone.app_200_1.0.ipa");
+        let partial_file = dir.join("com.resume.app_300_2.0.ipa.partial");
+        std::fs::write(&partial_file, b"1234567890").unwrap();
+
+        let history_path = dir.join("tui_downloads.json");
+        let tasks = vec![
+            DownloadTask {
+                id: 0,
+                app_id: 1,
+                bundle_id: "com.keep.app".into(),
+                app_name: "Keep App".into(),
+                platform: Platform::IPhone,
+                stage: DownloadStage::Complete,
+                progress: 9,
+                total: 9,
+                output_path: Some(existing_ipa.clone()),
+                partial_path: None,
+                external_version_id: Some("100".into()),
+                is_latest: true,
+                version_label: Some("v1.0".into()),
+                auto_install: false,
+                retry_status: None,
+                error: None,
+                cancel_token: CancellationToken::new(),
+            },
+            DownloadTask {
+                id: 1,
+                app_id: 2,
+                bundle_id: "com.gone.app".into(),
+                app_name: "Deleted App".into(),
+                platform: Platform::IPhone,
+                stage: DownloadStage::Complete,
+                progress: 5,
+                total: 5,
+                output_path: Some(deleted_ipa),
+                partial_path: None,
+                external_version_id: Some("200".into()),
+                is_latest: true,
+                version_label: None,
+                auto_install: false,
+                retry_status: None,
+                error: None,
+                cancel_token: CancellationToken::new(),
+            },
+            DownloadTask {
+                id: 2,
+                app_id: 3,
+                bundle_id: "com.resume.app".into(),
+                app_name: "Resume App".into(),
+                platform: Platform::IPad,
+                stage: DownloadStage::Downloading,
+                progress: 4,
+                total: 100,
+                output_path: None,
+                partial_path: Some(partial_file.clone()),
+                external_version_id: Some("300".into()),
+                is_latest: false,
+                version_label: Some("#300".into()),
+                auto_install: true,
+                retry_status: None,
+                error: None,
+                cancel_token: CancellationToken::new(),
+            },
+        ];
+
+        save_downloads_to_disk(&history_path, &tasks);
+        let reloaded = load_downloads_from_disk(&history_path);
+
+        assert_eq!(reloaded.len(), 2);
+        assert_eq!(reloaded[0].app_name, "Keep App");
+        assert_eq!(reloaded[0].stage, DownloadStage::Complete);
+        assert_eq!(
+            reloaded[0].output_path.as_deref(),
+            Some(existing_ipa.as_path())
+        );
+
+        // Active download at exit is normalized to Cancelled with refreshed partial file size.
+        assert_eq!(reloaded[1].app_name, "Resume App");
+        assert_eq!(reloaded[1].stage, DownloadStage::Cancelled);
+        assert_eq!(reloaded[1].progress, 10);
+        assert_eq!(
+            reloaded[1].partial_path.as_deref(),
+            Some(partial_file.as_path())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

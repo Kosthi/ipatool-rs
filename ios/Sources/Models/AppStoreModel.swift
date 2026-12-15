@@ -179,6 +179,7 @@ final class AppStoreModel: ObservableObject {
             bundleId: app.bundleId,
             name: app.name,
             version: app.version,
+            artworkUrl: app.artworkUrl,
             platform: app.platform
         )
     }
@@ -188,6 +189,7 @@ final class AppStoreModel: ObservableObject {
         bundleId: String,
         name: String,
         version: String?,
+        artworkUrl: String?,
         platform: FfiPlatform
     ) {
         guard account != nil, hasLoadedPurchases else { return }
@@ -199,6 +201,7 @@ final class AppStoreModel: ObservableObject {
             bundleId: bundleId,
             name: name,
             version: version,
+            artworkUrl: artworkUrl,
             purchaseDate: ISO8601DateFormatter().string(from: now),
             purchaseDateUnix: Int64(now.timeIntervalSince1970),
             platforms: [platform],
@@ -452,6 +455,7 @@ final class AppStoreModel: ObservableObject {
                     bundleId: snap.bundleId,
                     name: snap.appName,
                     version: nil,
+                    artworkUrl: snap.artworkUrl,
                     platform: snap.platform
                 )
             }

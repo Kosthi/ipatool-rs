@@ -2337,6 +2337,7 @@ public struct FfiPurchasedApp: Equatable, Hashable {
     public var bundleId: String
     public var name: String
     public var version: String?
+    public var artworkUrl: String?
     public var purchaseDate: String?
     public var purchaseDateUnix: Int64?
     public var platforms: [FfiPlatform]
@@ -2344,11 +2345,12 @@ public struct FfiPurchasedApp: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: Int64, bundleId: String, name: String, version: String?, purchaseDate: String?, purchaseDateUnix: Int64?, platforms: [FfiPlatform], defaultPlatform: FfiPlatform) {
+    public init(id: Int64, bundleId: String, name: String, version: String?, artworkUrl: String?, purchaseDate: String?, purchaseDateUnix: Int64?, platforms: [FfiPlatform], defaultPlatform: FfiPlatform) {
         self.id = id
         self.bundleId = bundleId
         self.name = name
         self.version = version
+        self.artworkUrl = artworkUrl
         self.purchaseDate = purchaseDate
         self.purchaseDateUnix = purchaseDateUnix
         self.platforms = platforms
@@ -2375,6 +2377,7 @@ public struct FfiConverterTypeFfiPurchasedApp: FfiConverterRustBuffer {
                 bundleId: FfiConverterString.read(from: &buf), 
                 name: FfiConverterString.read(from: &buf), 
                 version: FfiConverterOptionString.read(from: &buf), 
+                artworkUrl: FfiConverterOptionString.read(from: &buf), 
                 purchaseDate: FfiConverterOptionString.read(from: &buf), 
                 purchaseDateUnix: FfiConverterOptionInt64.read(from: &buf), 
                 platforms: FfiConverterSequenceTypeFfiPlatform.read(from: &buf), 
@@ -2387,6 +2390,7 @@ public struct FfiConverterTypeFfiPurchasedApp: FfiConverterRustBuffer {
         FfiConverterString.write(value.bundleId, into: &buf)
         FfiConverterString.write(value.name, into: &buf)
         FfiConverterOptionString.write(value.version, into: &buf)
+        FfiConverterOptionString.write(value.artworkUrl, into: &buf)
         FfiConverterOptionString.write(value.purchaseDate, into: &buf)
         FfiConverterOptionInt64.write(value.purchaseDateUnix, into: &buf)
         FfiConverterSequenceTypeFfiPlatform.write(value.platforms, into: &buf)
