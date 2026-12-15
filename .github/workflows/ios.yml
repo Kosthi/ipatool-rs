@@ -2,6 +2,14 @@ name: iOS Build
 
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional release tag to build and attach ipatool-ios.ipa to (e.g. v0.4.0)"
+        required: false
+        default: ""
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
   push:
     branches: [master]
     paths:
@@ -13,6 +21,7 @@ on:
       - "scripts/**"
       - "ios/**"
       - ".github/workflows/ios.yml"
+      - ".github/scripts/generate_altstore_source.py"
   pull_request:
     branches: [master]
     paths:
@@ -24,6 +33,7 @@ on:
       - "scripts/**"
       - "ios/**"
       - ".github/workflows/ios.yml"
+      - ".github/scripts/generate_altstore_source.py"
 
 env:
   CARGO_TERM_COLOR: always
@@ -31,6 +41,10 @@ env:
 jobs:
   build-ios:
     name: Build Ad-Hoc Signed iOS IPA (arm64 / Unicorn-TCI)
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push')
     runs-on: macos-latest
     permissions:
       contents: read
@@ -38,6 +52,8 @@ jobs:
       UNICORN_TCI_LIB_DIR: ${{ github.workspace }}/.cache/unicorn-tci-ios
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || (github.event_name == 'workflow_dispatch' && inputs.release_tag) || '' }}
 
       - name: Install Rust toolchain (aarch64-apple-ios)
         uses: dtolnay/rust-toolchain@stable
@@ -90,11 +106,65 @@ jobs:
           unzip -l build/ipatool-ios.ipa | grep "Payload/IpatoolIOS.app/_CodeSignature/CodeResources"
           unzip -l build/ipatool-ios.ipa | grep "Payload/IpatoolIOS.app/en.lproj/Localizable.strings"
           unzip -l build/ipatool-ios.ipa | grep "Payload/IpatoolIOS.app/zh-Hans.lproj/Localizable.strings"
-          shasum -a 256 build/ipatool-ios.ipa
+          (cd build && shasum -a 256 ipatool-ios.ipa > ipatool-ios.ipa.sha256)
+          cat build/ipatool-ios.ipa.sha256
 
       - name: Upload ad-hoc signed ipatool-ios.ipa artifact
         uses: actions/upload-artifact@v4
         with:
           name: ipatool-ios.ipa
-          path: build/ipatool-ios.ipa
+          path: |
+            build/ipatool-ios.ipa
+            build/ipatool-ios.ipa.sha256
           if-no-files-found: error
+
+  upload-release-asset:
+    name: Attach ipatool-ios.ipa & AltStore source to GitHub Release
+    needs: build-ios
+    if: >-
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push') ||
+      (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
+      - name: Download built iOS IPA artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ipatool-ios.ipa
+          path: dist-ios
+
+      - name: Upload IPA, checksum, and AltStore/SideStore source JSON to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_branch || inputs.release_tag }}
+        run: |
+          ls -la dist-ios
+          gh release upload "$RELEASE_TAG" \
+            dist-ios/ipatool-ios.ipa \
+            dist-ios/ipatool-ios.ipa.sha256 \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber
+
+          is_prerelease="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isPrerelease --jq .isPrerelease)"
+          if [[ "$is_prerelease" == "false" ]]; then
+            python3 .github/scripts/generate_altstore_source.py \
+              --repo "$GITHUB_REPOSITORY" \
+              --current-tag "$RELEASE_TAG" \
+              --ipa-path dist-ios/ipatool-ios.ipa \
+              --sha256-path dist-ios/ipatool-ios.ipa.sha256 \
+              --output dist-ios/altstore-source.json
+            gh release upload "$RELEASE_TAG" \
+              dist-ios/altstore-source.json \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber
+          else
+            echo "Skipping altstore-source.json upload for prerelease $RELEASE_TAG"
+          fi
