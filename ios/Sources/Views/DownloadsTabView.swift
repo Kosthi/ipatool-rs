@@ -24,6 +24,8 @@ struct DownloadsTabView: View {
                                 ForEach(store.activeDownloads) { task in
                                     ActiveDownloadRow(
                                         task: task,
+                                        isDifferentFromActiveAccount: !task.accountId.isEmpty
+                                            && store.account?.id != task.accountId,
                                         onPause: {
                                             store.pauseActiveDownload(id: task.id)
                                         },
@@ -113,6 +115,7 @@ struct DownloadsTabView: View {
 
 private struct ActiveDownloadRow: View {
     let task: ActiveDownloadTask
+    let isDifferentFromActiveAccount: Bool
     let onPause: () -> Void
     let onResume: () -> Void
     let onCancelOrRemove: () -> Void
@@ -132,10 +135,33 @@ private struct ActiveDownloadRow: View {
                             packageFormat: task.platform == .macos ? .pkg : .ipa
                         )
                     }
-                    Text("\(task.bundleId) · \(task.versionLabel)")
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
+                    HStack(spacing: 5) {
+                        if !task.accountLabel.isEmpty {
+                            HStack(spacing: 3) {
+                                if !task.accountCountryCode.isEmpty {
+                                    Text(Formatters.flagEmoji(for: task.accountCountryCode))
+                                        .font(.system(size: 9))
+                                }
+                                Text(task.accountLabel)
+                                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(
+                                isDifferentFromActiveAccount
+                                    ? Color.accentColor.opacity(0.16)
+                                    : Color.secondary.opacity(0.14)
+                            )
+                            .foregroundColor(isDifferentFromActiveAccount ? .accentColor : .secondary)
+                            .clipShape(Capsule())
+                        }
+
+                        Text("\(task.bundleId) · \(task.versionLabel)")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
                 }
 
                 Spacer()

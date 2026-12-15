@@ -17,6 +17,9 @@ struct ActiveDownloadTask: Identifiable {
     let artworkUrl: String?
     let platform: FfiPlatform
     let autoPurchase: Bool
+    let accountId: String
+    var accountLabel: String
+    let accountCountryCode: String
     var cancelToken: FfiCancelToken
     var stageText: String
     var receivedBytes: UInt64
@@ -59,6 +62,7 @@ final class AppStoreModel: ObservableObject {
 
     @Published var selectedTab: RootTab = .search
     @Published var account: FfiAccountInfo?
+    @Published var accounts: [FfiAccountInfo] = []
     @Published var deviceGuid: String = ""
     @Published var storefronts: [FfiStorefront] = []
     @Published var selectedCountry: String = "US"
@@ -86,6 +90,7 @@ final class AppStoreModel: ObservableObject {
 
             let current = initialized.currentAccount()
             self.account = current
+            self.accounts = initialized.listAccounts()
             self.deviceGuid = initialized.deviceGuid()
             self.storefronts = initialized.supportedStorefronts()
             if let acctCountry = current?.countryCode, !acctCountry.isEmpty {
@@ -120,11 +125,20 @@ final class AppStoreModel: ObservableObject {
         try? downloads.setResourceValues(values)
     }
 
+    static func accountDisplayLabel(for info: FfiAccountInfo) -> String {
+        if let alias = info.alias?.trimmingCharacters(in: .whitespacesAndNewlines), !alias.isEmpty {
+            return alias
+        }
+        let prefix = info.email.split(separator: "@", maxSplits: 1).first.map(String.init) ?? ""
+        return prefix.isEmpty ? info.email : prefix
+    }
+
     func refreshDownloadsAndCache() {
         guard let core else { return }
         completedDownloads = (try? core.listDownloads()) ?? completedDownloads
         cacheBytes = core.cacheSizeBytes()
         account = core.currentAccount()
+        accounts = core.listAccounts()
         if otaCaFingerprint.isEmpty {
             otaCaFingerprint = (try? core.otaCaFingerprint()) ?? ""
         }
@@ -139,15 +153,78 @@ final class AppStoreModel: ObservableObject {
         }
         let info = try await core.login(email: email, password: password, authCode: authCode)
         account = info
-        selectedCountry = info.countryCode
+        accounts = core.listAccounts()
+        if !info.countryCode.isEmpty {
+            selectedCountry = info.countryCode
+        }
+    }
+
+    func switchAccount(id: String) {
+        guard let core else { return }
+        if account?.id == id {
+            return
+        }
+        do {
+            let switched = try core.switchAccount(accountId: id)
+            account = switched
+            accounts = core.listAccounts()
+            if !switched.countryCode.isEmpty {
+                selectedCountry = switched.countryCode
+            }
+        } catch {
+            alertMessage = Formatters.friendlyError(error)
+        }
+    }
+
+    @discardableResult
+    func setAccountAlias(id: String, alias: String?) throws -> FfiAccountInfo {
+        guard let core else {
+            throw FfiError.Internal(message: startupError ?? L10n.tr("error.core_unavailable"))
+        }
+        let trimmed = alias?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = (trimmed?.isEmpty == false) ? trimmed : nil
+        let updated = try core.setAccountAlias(accountId: id, alias: normalized)
+        account = core.currentAccount()
+        accounts = core.listAccounts()
+        let updatedLabel = Self.accountDisplayLabel(for: updated)
+        for idx in activeDownloads.indices where activeDownloads[idx].accountId == updated.id {
+            activeDownloads[idx].accountLabel = updatedLabel
+        }
+        return updated
+    }
+
+    func removeAccount(id: String) {
+        guard let core else { return }
+        let previousActiveId = account?.id
+        do {
+            // Only pause running downloads bound to the account being removed.
+            for task in activeDownloads where task.accountId == id && !task.isResumable {
+                pauseActiveDownload(id: task.id)
+            }
+            let nextActive = try core.removeAccount(accountId: id)
+            account = nextActive
+            accounts = core.listAccounts()
+            if let nextActive, nextActive.id != previousActiveId, !nextActive.countryCode.isEmpty {
+                selectedCountry = nextActive.countryCode
+            }
+        } catch {
+            alertMessage = Formatters.friendlyError(error)
+        }
     }
 
     func signOut() {
+        if let activeId = account?.id {
+            removeAccount(id: activeId)
+            return
+        }
         guard let core else { return }
         do {
             try core.logout()
-            account = nil
-            // Running downloads use the ended session: stop them, keeping their data for Resume.
+            account = core.currentAccount()
+            accounts = core.listAccounts()
+            if let nextActive = account, !nextActive.countryCode.isEmpty {
+                selectedCountry = nextActive.countryCode
+            }
             for task in activeDownloads where !task.isResumable {
                 pauseActiveDownload(id: task.id)
             }
@@ -181,7 +258,7 @@ final class AppStoreModel: ObservableObject {
             alertMessage = startupError ?? L10n.tr("error.core_not_ready")
             return
         }
-        guard account != nil else {
+        guard let activeAccount = account else {
             selectedTab = .account
             alertMessage = L10n.tr("download.auth_required_message")
             return
@@ -209,6 +286,9 @@ final class AppStoreModel: ObservableObject {
             artworkUrl: app.artworkUrl,
             platform: platform,
             autoPurchase: app.price <= 0,
+            accountId: activeAccount.id,
+            accountLabel: Self.accountDisplayLabel(for: activeAccount),
+            accountCountryCode: activeAccount.countryCode,
             cancelToken: token,
             stageText: L10n.tr("download.stage.initializing"),
             receivedBytes: 0,
@@ -225,19 +305,28 @@ final class AppStoreModel: ObservableObject {
     }
 
     /// Resumes a paused or failed download task in place, reusing the persisted `.partial`
-    /// file on disk via HTTP `Range` without losing already-downloaded bytes.
+    /// file on disk via HTTP `Range` and pinning to the task's original `accountId`.
     func resumeDownload(id: String) {
         guard core != nil else {
             alertMessage = startupError ?? L10n.tr("error.core_not_ready")
             return
         }
-        guard account != nil else {
+        guard let idx = activeDownloads.firstIndex(where: { $0.id == id }) else { return }
+        guard activeDownloads[idx].isResumable else { return }
+        if accounts.isEmpty && account == nil {
             selectedTab = .account
             alertMessage = L10n.tr("download.auth_required_message")
             return
         }
-        guard let idx = activeDownloads.firstIndex(where: { $0.id == id }) else { return }
-        guard activeDownloads[idx].isResumable else { return }
+        let targetAccountId = activeDownloads[idx].accountId
+        if !targetAccountId.isEmpty,
+           !accounts.contains(where: { $0.id == targetAccountId }),
+           account?.id != targetAccountId
+        {
+            selectedTab = .account
+            alertMessage = L10n.fmt("download.account_removed_message", activeDownloads[idx].accountLabel)
+            return
+        }
 
         let freshToken = FfiCancelToken()
         activeDownloads[idx].cancelToken = freshToken
@@ -312,7 +401,8 @@ final class AppStoreModel: ObservableObject {
             }) else { return }
 
             do {
-                let record = try await core.downloadIpa(
+                let record = try await core.downloadIpaForAccount(
+                    accountId: snapshot.accountId.isEmpty ? nil : snapshot.accountId,
                     appId: snapshot.appId,
                     bundleId: snapshot.bundleId,
                     appName: snapshot.appName,

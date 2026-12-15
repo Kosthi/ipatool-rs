@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use ipatool_core::model::app::App;
 use ipatool_core::model::storefront::country_code_from_store_front;
-use ipatool_core::model::{Account, PackageFormat, Platform};
+use ipatool_core::model::{
+    Account, AccountId, AccountMetadata, AccountSummary, PackageFormat, Platform,
+};
 use ipatool_core::ota::{OtaEvent, OtaServer, OtaSessionInfo};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -78,16 +80,24 @@ impl From<FfiPackageFormat> for PackageFormat {
 /// Signed-in Apple Account summary (never exposes raw password or token to UI).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiAccountInfo {
+    pub id: String,
+    pub alias: Option<String>,
     pub email: String,
     pub name: String,
     pub directory_services_id: String,
     pub store_front: String,
     pub country_code: String,
     pub pod: Option<String>,
+    pub active: bool,
 }
 
-impl From<&Account> for FfiAccountInfo {
-    fn from(account: &Account) -> Self {
+impl FfiAccountInfo {
+    pub fn from_account(
+        account: &Account,
+        id: &AccountId,
+        alias: Option<String>,
+        active: bool,
+    ) -> Self {
         let country_code = country_code_from_store_front(&account.store_front)
             .unwrap_or("US")
             .to_string();
@@ -97,12 +107,61 @@ impl From<&Account> for FfiAccountInfo {
             account.name.clone()
         };
         Self {
+            id: id.as_str().to_string(),
+            alias,
             email: account.email.clone(),
             name: display_name,
             directory_services_id: account.directory_services_id.clone(),
             store_front: account.store_front.clone(),
             country_code,
             pod: account.pod.clone(),
+            active,
+        }
+    }
+
+    pub fn from_metadata(meta: &AccountMetadata, active: bool) -> Self {
+        let country_code = meta.country_code().unwrap_or("US").to_string();
+        let display_name = if meta.name.trim().is_empty() {
+            meta.email.clone()
+        } else {
+            meta.name.clone()
+        };
+        Self {
+            id: meta.id.as_str().to_string(),
+            alias: meta.alias.clone(),
+            email: meta.email.clone(),
+            name: display_name,
+            directory_services_id: meta.directory_services_id.clone(),
+            store_front: meta.store_front.clone(),
+            country_code,
+            pod: meta.pod.clone(),
+            active,
+        }
+    }
+}
+
+impl From<&AccountSummary> for FfiAccountInfo {
+    fn from(summary: &AccountSummary) -> Self {
+        let country_code = summary
+            .country_code
+            .clone()
+            .or_else(|| country_code_from_store_front(&summary.store_front).map(String::from))
+            .unwrap_or_else(|| "US".to_string());
+        let display_name = if summary.name.trim().is_empty() {
+            summary.email.clone()
+        } else {
+            summary.name.clone()
+        };
+        Self {
+            id: summary.id.as_str().to_string(),
+            alias: summary.alias.clone(),
+            email: summary.email.clone(),
+            name: display_name,
+            directory_services_id: summary.directory_services_id.clone(),
+            store_front: summary.store_front.clone(),
+            country_code,
+            pod: summary.pod.clone(),
+            active: summary.active,
         }
     }
 }

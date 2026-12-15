@@ -1,7 +1,11 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use tokio::sync::Mutex;
+
+use ipatool_core::client::AppleClient;
 use ipatool_core::credential::StoreLocation;
-use ipatool_core::model::{Account, App, Platform};
+use ipatool_core::model::{Account, AccountId, App, Platform};
 use ipatool_core::ota::OtaEvent;
 
 use super::app::{ActiveTab, DownloadStage};
@@ -83,12 +87,18 @@ pub enum Action {
 
     SubmitLogin,
     LoginSuccess {
+        account_id: AccountId,
         account: Account,
         location: StoreLocation,
+        client: Arc<Mutex<AppleClient>>,
     },
     LoginError(String),
-    Logout,
-    AccountRefreshed(Account),
+    SwitchAccount(AccountId),
+    RevokeAccount(AccountId),
+    AccountRefreshed {
+        account_id: AccountId,
+        account: Account,
+    },
 
     Purchase {
         app_id: i64,

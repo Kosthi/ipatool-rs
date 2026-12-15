@@ -1,15 +1,19 @@
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use anyhow::{Context, Result};
 use ratatui::widgets::{ListState, TableState};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tui_input::Input;
 
-use ipatool_core::client::AppleClient;
+use ipatool_core::account_store::AccountStore;
+use ipatool_core::client::{AppleClient, SharedAmdState};
+use ipatool_core::guid::MachineIdentity;
 use ipatool_core::model::storefront::country_code_from_store_front;
-use ipatool_core::model::{Account, App, Platform};
+use ipatool_core::model::{Account, AccountId, AccountSummary, App, Platform};
 use ipatool_core::ota::OtaServer;
 
 use super::action::Action;
@@ -91,6 +95,9 @@ impl std::fmt::Display for DownloadStage {
 
 pub struct DownloadTask {
     pub id: usize,
+    pub account_id: AccountId,
+    pub account_email: String,
+    pub account_label: String,
     pub app_id: i64,
     pub bundle_id: String,
     pub app_name: String,
@@ -130,12 +137,21 @@ pub struct App_ {
     pub next_download_id: usize,
 
     pub account: Option<Account>,
+    pub account_id: Option<AccountId>,
+    pub accounts: Vec<AccountSummary>,
+    pub account_list_state: ListState,
+    pub showing_login_form: bool,
+    pub account_store: Arc<AccountStore>,
+    pub machine: MachineIdentity,
+    pub data_dir: PathBuf,
+    pub cache_dir: PathBuf,
+    pub shared_amd: SharedAmdState,
+    pub clients: HashMap<AccountId, Arc<Mutex<AppleClient>>>,
+    pub anonymous_client: Arc<Mutex<AppleClient>>,
     pub login_email: Input,
     pub login_password: String,
     pub login_auth_code: Input,
     pub login_error: Option<String>,
-
-    pub client: Arc<Mutex<AppleClient>>,
 
     pub ota_session: Option<(usize, OtaUiState)>,
     pub next_ota_session_id: usize,
@@ -146,24 +162,34 @@ pub struct App_ {
 }
 
 impl App_ {
-    pub fn new(client: AppleClient, action_tx: UnboundedSender<Action>) -> Self {
-        let account = ipatool_core::credential::load_account().ok().flatten();
-
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        account_store: Arc<AccountStore>,
+        machine: MachineIdentity,
+        data_dir: PathBuf,
+        cache_dir: PathBuf,
+        account_id: Option<AccountId>,
+        account: Option<Account>,
+        action_tx: UnboundedSender<Action>,
+    ) -> Result<Self> {
         let search_country = account
             .as_ref()
             .and_then(|a| country_code_from_store_front(&a.store_front))
             .unwrap_or("US")
             .to_string();
 
-        let client = {
-            let mut c = client;
-            if let Some(ref acc) = account {
-                c.set_account(acc.clone());
-            }
-            Arc::new(Mutex::new(c))
-        };
+        let shared_amd = SharedAmdState::new();
+        let anonymous_client = AppleClient::new(machine.clone(), None, &cache_dir)
+            .map(|c| {
+                c.with_adi_state_dir(data_dir.join("adi"))
+                    .with_shared_amd_state(shared_amd.clone())
+            })
+            .context("failed to create anonymous Apple client")?;
 
-        Self {
+        let accounts = account_store.summaries();
+        let showing_login_form = accounts.is_empty();
+
+        let mut app = Self {
             active_tab: ActiveTab::Search,
             input_mode: InputMode::Normal,
             should_quit: false,
@@ -185,19 +211,173 @@ impl App_ {
             next_download_id: 0,
 
             account,
+            account_id,
+            accounts,
+            account_list_state: ListState::default(),
+            showing_login_form,
+            account_store,
+            machine,
+            data_dir,
+            cache_dir,
+            shared_amd,
+            clients: HashMap::new(),
+            anonymous_client: Arc::new(Mutex::new(anonymous_client)),
             login_email: Input::default(),
             login_password: String::new(),
             login_auth_code: Input::default(),
             login_error: None,
-
-            client,
 
             ota_session: None,
             next_ota_session_id: 0,
             closing_ota: None,
 
             status_message: String::new(),
+        };
+
+        app.fix_account_selection();
+        if let (Some(id), Some(acc)) = (app.account_id.clone(), app.account.clone()) {
+            app.session_client_for(&id, &acc)?;
         }
+
+        Ok(app)
+    }
+
+    pub fn build_isolated_client(&self, cookie_path: Option<&Path>) -> Result<AppleClient> {
+        AppleClient::new(self.machine.clone(), cookie_path, &self.cache_dir)
+            .map(|c| {
+                c.with_adi_state_dir(self.data_dir.join("adi"))
+                    .with_shared_amd_state(self.shared_amd.clone())
+            })
+            .context("failed to create isolated Apple client")
+    }
+
+    /// Returns the cached account-isolated [`AppleClient`] for `id`, or lazily constructs
+    /// one bound to `account_store.cookie_path_for(id)` while sharing machine identity,
+    /// `adi` directory, and [`SharedAmdState`].
+    pub fn session_client_for(
+        &mut self,
+        id: &AccountId,
+        account: &Account,
+    ) -> Result<Arc<Mutex<AppleClient>>> {
+        if let Some(existing) = self.clients.get(id) {
+            return Ok(Arc::clone(existing));
+        }
+        let cookie_path = self.account_store.cookie_path_for(id);
+        let mut client = self.build_isolated_client(Some(&cookie_path))?;
+        client.set_account(account.clone());
+        let arc = Arc::new(Mutex::new(client));
+        self.clients.insert(id.clone(), Arc::clone(&arc));
+        Ok(arc)
+    }
+
+    /// Atomically flushes every active session client's cookie jar to its respective
+    /// `<data_dir>/accounts/<id>/cookies.json` path upon TUI exit.
+    pub async fn persist_all_session_cookies(&self) {
+        let registered: HashSet<AccountId> = self
+            .account_store
+            .list()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        for (id, client_arc) in &self.clients {
+            if !registered.contains(id) {
+                continue;
+            }
+            let cookie_path = self.account_store.cookie_path_for(id);
+            let client = client_arc.lock().await;
+            client.save_cookies_to(&cookie_path).ok();
+        }
+    }
+
+    pub fn effective_account_id(&self) -> Option<AccountId> {
+        self.account_id.clone().or_else(|| {
+            self.account
+                .as_ref()
+                .and_then(|a| AccountId::from_account(a).ok())
+        })
+    }
+
+    pub fn selected_account_summary(&self) -> Option<&AccountSummary> {
+        let idx = self.account_list_state.selected()?;
+        self.accounts.get(idx)
+    }
+
+    pub fn fix_account_selection(&mut self) {
+        if self.accounts.is_empty() {
+            self.account_list_state.select(None);
+            return;
+        }
+        if let Some(sel) = self.account_list_state.selected()
+            && sel < self.accounts.len()
+        {
+            return;
+        }
+        let default_idx = self
+            .account_id
+            .as_ref()
+            .and_then(|cur| self.accounts.iter().position(|a| a.id == *cur))
+            .or_else(|| self.accounts.iter().position(|a| a.active))
+            .unwrap_or(0);
+        self.account_list_state.select(Some(default_idx));
+    }
+
+    pub fn refresh_accounts(&mut self, select_id: Option<&AccountId>) {
+        let prev_idx = self.account_list_state.selected();
+        let prev_id = self.selected_account_summary().map(|s| s.id.clone());
+
+        self.accounts = self.account_store.summaries();
+        if self.accounts.is_empty() {
+            self.account_list_state.select(None);
+            return;
+        }
+
+        let target_idx = select_id
+            .and_then(|id| self.accounts.iter().position(|a| a.id == *id))
+            .or_else(|| {
+                prev_id
+                    .as_ref()
+                    .and_then(|id| self.accounts.iter().position(|a| a.id == *id))
+            })
+            .or_else(|| prev_idx.map(|idx| idx.min(self.accounts.len() - 1)))
+            .or_else(|| {
+                self.account_id
+                    .as_ref()
+                    .and_then(|id| self.accounts.iter().position(|a| a.id == *id))
+            })
+            .or_else(|| self.accounts.iter().position(|a| a.active))
+            .unwrap_or(0);
+
+        self.account_list_state.select(Some(target_idx));
+    }
+
+    pub fn cancel_inflight_search(&mut self) {
+        self.search_seq = self.search_seq.wrapping_add(1);
+        if let Some(prev) = self.search_task.take() {
+            prev.abort();
+        }
+        self.is_loading = false;
+    }
+
+    pub fn account_label_for(&self, id: &AccountId, email: &str) -> String {
+        let alias = self
+            .accounts
+            .iter()
+            .find(|a| a.id == *id)
+            .and_then(|a| a.alias.as_deref());
+        short_account_label(alias, email, id)
+    }
+
+    pub fn header_account_label(&self) -> Option<String> {
+        let account = self.account.as_ref()?;
+        let alias = self
+            .account_id
+            .as_ref()
+            .and_then(|id| self.accounts.iter().find(|a| a.id == *id))
+            .and_then(|a| a.alias.as_deref());
+        if let Some(a) = alias.map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(a.to_string());
+        }
+        Some(truncate_email_for_badge(&account.email))
     }
 
     pub fn selected_app(&self) -> Option<&App> {
@@ -230,5 +410,40 @@ impl App_ {
         self.downloads
             .retain(|d| d.stage != DownloadStage::Complete);
         self.fix_download_selection();
+    }
+}
+
+pub fn short_account_label(alias: Option<&str>, email: &str, fallback_id: &AccountId) -> String {
+    if let Some(a) = alias.map(str::trim).filter(|s| !s.is_empty()) {
+        return a.to_string();
+    }
+    let trimmed = email.trim();
+    let base = trimmed
+        .split_once('@')
+        .map_or(trimmed, |(local, _)| local)
+        .trim();
+    if base.is_empty() {
+        return fallback_id.as_str().to_string();
+    }
+    if base.chars().count() <= 16 {
+        base.to_string()
+    } else {
+        format!("{}…", base.chars().take(15).collect::<String>())
+    }
+}
+
+pub fn truncate_email_for_badge(email: &str) -> String {
+    let trimmed = email.trim();
+    if let Some((local, _domain)) = trimmed.split_once('@') {
+        let short_local = if local.chars().count() <= 12 {
+            local.to_string()
+        } else {
+            format!("{}…", local.chars().take(11).collect::<String>())
+        };
+        format!("{short_local}@…")
+    } else if trimmed.chars().count() <= 14 {
+        trimmed.to_string()
+    } else {
+        format!("{}…", trimmed.chars().take(13).collect::<String>())
     }
 }

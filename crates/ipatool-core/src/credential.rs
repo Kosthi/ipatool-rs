@@ -1,38 +1,66 @@
-//! Keeps the signed-in account in the platform credential store (macOS/iOS
+//! Keeps signed-in accounts in the platform credential store (macOS/iOS
 //! Keychain, Linux Secret Service, Windows Credential Manager) or in
-//! `<data_dir>/credentials.json`, a plain-text file created with `0600`
-//! permissions on Unix.
+//! `<data_dir>/accounts/<id>/credentials.json`, a plain-text file created
+//! atomically with `0600` permissions on Unix.
 //!
 //! The password is stored too, so an expired session can be renewed without
 //! a prompt.
 //!
 //! `IPATOOL_CREDENTIAL_STORE` picks the store:
-//! - `auto` (default): the native store. While it fails, the file is used
-//!   instead.
-//! - `file`: only the file.
+//! - `auto` (default): the native store. While it fails, the per-account file
+//!   is used instead.
+//! - `file`: only the per-account file.
 
 use std::ffi::OsString;
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::account_store::AccountStore;
 use crate::error::IpaError;
-use crate::fs_util::data_dir;
-use crate::model::account::Account;
+use crate::fs_util::{data_dir, write_private_atomic};
+use crate::model::account::{Account, AccountId};
 
-const SERVICE_NAME: &str = "ipatool-rs";
-const ACCOUNT_KEY: &str = "account";
-const CREDENTIALS_FILE_NAME: &str = "credentials.json";
-const STORE_MODE_ENV: &str = "IPATOOL_CREDENTIAL_STORE";
+pub const SERVICE_NAME: &str = "ipatool-rs";
+/// Legacy v0.4.0 single-account keyring entry name.
+pub const LEGACY_ACCOUNT_KEY: &str = "account";
+pub const CREDENTIALS_FILE_NAME: &str = "credentials.json";
+pub const ACCOUNTS_DIR_NAME: &str = "accounts";
+pub const STORE_MODE_ENV: &str = "IPATOOL_CREDENTIAL_STORE";
 
-/// Where [`store_account`] saved the credentials.
+/// Formats the multi-account keyring key (`"account:<id>"`) under [`SERVICE_NAME`].
+pub fn account_keyring_key(id: &AccountId) -> String {
+    format!("account:{}", id.as_str())
+}
+
+/// Path to the per-account fallback credentials file (`<data_dir>/accounts/<id>/credentials.json`).
+pub fn account_credentials_file(data_dir: &Path, id: &AccountId) -> PathBuf {
+    data_dir
+        .join(ACCOUNTS_DIR_NAME)
+        .join(id.as_str())
+        .join(CREDENTIALS_FILE_NAME)
+}
+
+/// Path to the legacy v0.4.0 single-account credentials file (`<data_dir>/credentials.json`).
+pub fn legacy_credentials_file(data_dir: &Path) -> PathBuf {
+    data_dir.join(CREDENTIALS_FILE_NAME)
+}
+
+/// Where [`store_account`] / [`store_account_secret`] saved the credentials.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreLocation {
     Native,
     File(PathBuf),
 }
 
-/// Which store keeps the account.
+impl StoreLocation {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::File(_) => "file",
+        }
+    }
+}
+
+/// Which store keeps the account secrets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreMode {
     /// The native store, or the credentials file while it fails.
@@ -61,63 +89,177 @@ impl StoreMode {
     }
 }
 
-/// The native credential store, which holds one entry.
-trait NativeStore {
-    fn store(&self, secret: &str) -> Result<(), String>;
-    fn load(&self) -> Result<Option<String>, String>;
-    fn delete(&self) -> Result<(), String>;
+/// Keyed native credential store abstraction.
+pub(crate) trait NativeStore: Send + Sync {
+    fn store(&self, key: &str, secret: &str) -> Result<(), String>;
+    fn load(&self, key: &str) -> Result<Option<String>, String>;
+    fn delete(&self, key: &str) -> Result<(), String>;
 }
 
-struct PlatformStore;
+pub(crate) struct PlatformStore;
 
 impl NativeStore for PlatformStore {
-    fn store(&self, secret: &str) -> Result<(), String> {
-        native::store(secret)
+    fn store(&self, key: &str, secret: &str) -> Result<(), String> {
+        native::store(key, secret)
     }
 
-    fn load(&self) -> Result<Option<String>, String> {
-        native::load()
+    fn load(&self, key: &str) -> Result<Option<String>, String> {
+        native::load(key)
     }
 
-    fn delete(&self) -> Result<(), String> {
-        native::delete()
+    fn delete(&self, key: &str) -> Result<(), String> {
+        native::delete(key)
     }
 }
 
+/// Stores `account` in [`AccountStore`] as the active account using environment defaults.
 pub fn store_account(account: &Account) -> Result<StoreLocation, IpaError> {
     store_account_in(&data_dir(), StoreMode::from_env()?, account)
 }
 
+/// Loads the active account from [`AccountStore`] using environment defaults.
 pub fn load_account() -> Result<Option<Account>, IpaError> {
     load_account_in(&data_dir(), StoreMode::from_env()?)
 }
 
+/// Revokes the active account in [`AccountStore`] using environment defaults.
 pub fn delete_account() -> Result<(), IpaError> {
     delete_account_in(&data_dir(), StoreMode::from_env()?)
 }
 
-/// [`store_account`] with the credentials file kept in `data_dir`.
+/// Backward-compatible wrapper that stores `account` as the active account in `data_dir`'s
+/// [`AccountStore`].
 pub fn store_account_in(
     data_dir: &Path,
     mode: StoreMode,
     account: &Account,
 ) -> Result<StoreLocation, IpaError> {
-    store_account_with(&PlatformStore, mode, &credentials_file(data_dir), account)
+    let store = AccountStore::open_in_with_mode(data_dir, mode)?;
+    let outcome = store.upsert_login(account, None, true)?;
+    Ok(outcome.location)
 }
 
-/// [`load_account`] with the credentials file kept in `data_dir`.
+/// Backward-compatible wrapper that loads the active account from `data_dir`'s
+/// [`AccountStore`] (performing v0.4.0 lazy migration if needed).
 pub fn load_account_in(data_dir: &Path, mode: StoreMode) -> Result<Option<Account>, IpaError> {
-    load_account_with(&PlatformStore, mode, &credentials_file(data_dir))
+    let store = AccountStore::open_in_with_mode(data_dir, mode)?;
+    store.load_active_account()
 }
 
-/// [`delete_account`] with the credentials file kept in `data_dir`.
+/// Backward-compatible wrapper that revokes the active account in `data_dir`'s
+/// [`AccountStore`] (and cleans any legacy single-key residue).
 pub fn delete_account_in(data_dir: &Path, mode: StoreMode) -> Result<(), IpaError> {
-    delete_account_with(&PlatformStore, mode, &credentials_file(data_dir))
+    let store = AccountStore::open_in_with_mode(data_dir, mode)?;
+    if let Some(active_id) = store.active_account_id() {
+        store.revoke(&active_id)?;
+    } else {
+        delete_legacy_account(data_dir, mode)?;
+    }
+    Ok(())
 }
 
-fn store_account_with(
+/// Stores the secret record for `id` in `"account:<id>"` (or `<data_dir>/accounts/<id>/credentials.json`).
+pub fn store_account_secret(
+    data_dir: &Path,
+    mode: StoreMode,
+    id: &AccountId,
+    account: &Account,
+) -> Result<StoreLocation, IpaError> {
+    store_account_secret_with(&PlatformStore, data_dir, mode, id, account)
+}
+
+/// Loads the secret record for `id` from `"account:<id>"` (or `<data_dir>/accounts/<id>/credentials.json`).
+pub fn load_account_secret(
+    data_dir: &Path,
+    mode: StoreMode,
+    id: &AccountId,
+) -> Result<Option<Account>, IpaError> {
+    load_account_secret_with(&PlatformStore, data_dir, mode, id)
+}
+
+/// Deletes the secret record for `id` from both `"account:<id>"` and `<data_dir>/accounts/<id>/credentials.json`.
+pub fn delete_account_secret(
+    data_dir: &Path,
+    mode: StoreMode,
+    id: &AccountId,
+) -> Result<(), IpaError> {
+    delete_account_secret_with(&PlatformStore, data_dir, mode, id)
+}
+
+/// Probes legacy v0.4.0 single-account credentials (`"account"` keyring entry or `<data_dir>/credentials.json`).
+pub fn load_legacy_account(data_dir: &Path, mode: StoreMode) -> Result<Option<Account>, IpaError> {
+    load_legacy_account_with(&PlatformStore, data_dir, mode)
+}
+
+/// Cleans legacy v0.4.0 single-account credentials (`"account"` keyring entry and `<data_dir>/credentials.json`).
+pub fn delete_legacy_account(data_dir: &Path, mode: StoreMode) -> Result<(), IpaError> {
+    delete_legacy_account_with(&PlatformStore, data_dir, mode)
+}
+
+pub(crate) fn store_account_secret_with(
+    native: &dyn NativeStore,
+    data_dir: &Path,
+    mode: StoreMode,
+    id: &AccountId,
+    account: &Account,
+) -> Result<StoreLocation, IpaError> {
+    let key = account_keyring_key(id);
+    let file = account_credentials_file(data_dir, id);
+    store_keyed_with(native, mode, &key, &file, account)
+}
+
+pub(crate) fn load_account_secret_with(
+    native: &dyn NativeStore,
+    data_dir: &Path,
+    mode: StoreMode,
+    id: &AccountId,
+) -> Result<Option<Account>, IpaError> {
+    let key = account_keyring_key(id);
+    let file = account_credentials_file(data_dir, id);
+    load_keyed_with(native, mode, &key, &file)
+}
+
+pub(crate) fn delete_account_secret_with(
+    native: &dyn NativeStore,
+    data_dir: &Path,
+    mode: StoreMode,
+    id: &AccountId,
+) -> Result<(), IpaError> {
+    let key = account_keyring_key(id);
+    let file = account_credentials_file(data_dir, id);
+    delete_keyed_with(native, mode, &key, &file)
+}
+
+pub(crate) fn load_legacy_account_with(
+    native: &dyn NativeStore,
+    data_dir: &Path,
+    mode: StoreMode,
+) -> Result<Option<Account>, IpaError> {
+    load_keyed_with(
+        native,
+        mode,
+        LEGACY_ACCOUNT_KEY,
+        &legacy_credentials_file(data_dir),
+    )
+}
+
+pub(crate) fn delete_legacy_account_with(
+    native: &dyn NativeStore,
+    data_dir: &Path,
+    mode: StoreMode,
+) -> Result<(), IpaError> {
+    delete_keyed_with(
+        native,
+        mode,
+        LEGACY_ACCOUNT_KEY,
+        &legacy_credentials_file(data_dir),
+    )
+}
+
+fn store_keyed_with(
     native: &dyn NativeStore,
     mode: StoreMode,
+    key: &str,
     file: &Path,
     account: &Account,
 ) -> Result<StoreLocation, IpaError> {
@@ -126,10 +268,10 @@ fn store_account_with(
 
     let mut native_err = None;
     if mode == StoreMode::Auto {
-        match native.store(&json) {
+        match native.store(key, &json) {
             Ok(()) => {
-                // A file left by an earlier fallback would otherwise come back
-                // whenever the native store fails.
+                // Remove any fallback file left by an earlier native outage so stale
+                // secrets cannot resurface if the native store fails later.
                 if let Err(err) = remove_file(file) {
                     tracing::warn!("{err}");
                 }
@@ -154,13 +296,14 @@ fn store_account_with(
     }
 }
 
-fn load_account_with(
+fn load_keyed_with(
     native: &dyn NativeStore,
     mode: StoreMode,
+    key: &str,
     file: &Path,
 ) -> Result<Option<Account>, IpaError> {
     if mode == StoreMode::Auto {
-        match native.load() {
+        match native.load(key) {
             Ok(Some(raw)) => return from_json(&raw).map(Some),
             Ok(None) => {}
             Err(err) => tracing::debug!("native credential store failed ({err})"),
@@ -169,13 +312,14 @@ fn load_account_with(
     read_file(file)?.map(|raw| from_json(&raw)).transpose()
 }
 
-fn delete_account_with(
+fn delete_keyed_with(
     native: &dyn NativeStore,
     mode: StoreMode,
+    key: &str,
     file: &Path,
 ) -> Result<(), IpaError> {
     if mode == StoreMode::Auto
-        && let Err(err) = native.delete()
+        && let Err(err) = native.delete(key)
     {
         tracing::warn!("native credential store failed ({err})");
     }
@@ -187,23 +331,9 @@ fn from_json(raw: &str) -> Result<Account, IpaError> {
         .map_err(|e| IpaError::Other(format!("failed to parse stored account: {e}")))
 }
 
-fn credentials_file(data_dir: &Path) -> PathBuf {
-    data_dir.join(CREDENTIALS_FILE_NAME)
-}
-
-/// Writes the file, created with `0600` permissions on Unix.
+/// Atomically writes the file with `0600` permissions on Unix.
 fn write_file(path: &Path, contents: &str) -> Result<(), IpaError> {
-    let write = || -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut options = OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        options.open(path)?.write_all(contents.as_bytes())
-    };
-    write().map_err(|e| {
+    write_private_atomic(path, contents.as_bytes()).map_err(|e| {
         IpaError::Credential(format!(
             "failed to write credentials file {}: {e}",
             path.display()
@@ -256,20 +386,20 @@ mod native {
     use security_framework::os::macos::keychain::SecKeychain;
     use security_framework::os::macos::passwords::find_generic_password;
 
-    use super::{ACCOUNT_KEY, SERVICE_NAME};
+    use super::SERVICE_NAME;
 
     const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
 
-    pub fn store(secret: &str) -> Result<(), String> {
-        store_in(&default_keychain()?, secret)
+    pub fn store(key: &str, secret: &str) -> Result<(), String> {
+        store_in(&default_keychain()?, key, secret)
     }
 
-    pub fn load() -> Result<Option<String>, String> {
-        load_from(&default_keychain()?)
+    pub fn load(key: &str) -> Result<Option<String>, String> {
+        load_from(&default_keychain()?, key)
     }
 
-    pub fn delete() -> Result<(), String> {
-        delete_from(&default_keychain()?)
+    pub fn delete(key: &str) -> Result<(), String> {
+        delete_from(&default_keychain()?, key)
     }
 
     fn default_keychain() -> Result<SecKeychain, String> {
@@ -278,19 +408,15 @@ mod native {
 
     /// Replaces the entry instead of updating it: updating an entry another
     /// `ipatool` build created asks for keychain access, deleting it does not.
-    pub(super) fn store_in(keychain: &SecKeychain, secret: &str) -> Result<(), String> {
-        delete_from(keychain)?;
+    pub(super) fn store_in(keychain: &SecKeychain, key: &str, secret: &str) -> Result<(), String> {
+        delete_from(keychain, key)?;
         keychain
-            .add_generic_password(SERVICE_NAME, ACCOUNT_KEY, secret.as_bytes())
+            .add_generic_password(SERVICE_NAME, key, secret.as_bytes())
             .map_err(|e| failure("add keychain entry", e))
     }
 
-    pub(super) fn load_from(keychain: &SecKeychain) -> Result<Option<String>, String> {
-        match find_generic_password(
-            Some(std::slice::from_ref(keychain)),
-            SERVICE_NAME,
-            ACCOUNT_KEY,
-        ) {
+    pub(super) fn load_from(keychain: &SecKeychain, key: &str) -> Result<Option<String>, String> {
+        match find_generic_password(Some(std::slice::from_ref(keychain)), SERVICE_NAME, key) {
             Ok((password, _)) => String::from_utf8(password.to_vec())
                 .map(Some)
                 .map_err(|e| format!("keychain entry is not UTF-8: {e}")),
@@ -299,12 +425,12 @@ mod native {
         }
     }
 
-    pub(super) fn delete_from(keychain: &SecKeychain) -> Result<(), String> {
+    pub(super) fn delete_from(keychain: &SecKeychain, key: &str) -> Result<(), String> {
         let result = ItemSearchOptions::new()
             .keychains(std::slice::from_ref(keychain))
             .class(ItemClass::generic_password())
             .service(SERVICE_NAME)
-            .account(ACCOUNT_KEY)
+            .account(key)
             .delete();
         match result {
             Ok(()) => Ok(()),
@@ -323,7 +449,7 @@ mod native {
     use std::ffi::c_void;
     use std::ptr;
 
-    use super::{ACCOUNT_KEY, SERVICE_NAME};
+    use super::SERVICE_NAME;
 
     type CFIndex = isize;
     type CFTypeRef = *const c_void;
@@ -446,11 +572,11 @@ mod native {
         CfGuard::new(ptr, "CFDictionary")
     }
 
-    pub fn store(secret: &str) -> Result<(), String> {
-        delete()?;
+    pub fn store(key: &str, secret: &str) -> Result<(), String> {
+        delete(key)?;
 
         let service = cf_string(SERVICE_NAME)?;
-        let account = cf_string(ACCOUNT_KEY)?;
+        let account = cf_string(key)?;
         let value = cf_data(secret.as_bytes())?;
 
         // SAFETY: Security.framework string constants are static process-lifetime CFStringRefs.
@@ -476,9 +602,9 @@ mod native {
         }
     }
 
-    pub fn load() -> Result<Option<String>, String> {
+    pub fn load(key: &str) -> Result<Option<String>, String> {
         let service = cf_string(SERVICE_NAME)?;
-        let account = cf_string(ACCOUNT_KEY)?;
+        let account = cf_string(key)?;
 
         // SAFETY: Security/CoreFoundation constants are static process-lifetime objects.
         let query = unsafe {
@@ -521,9 +647,9 @@ mod native {
         }
     }
 
-    pub fn delete() -> Result<(), String> {
+    pub fn delete(key: &str) -> Result<(), String> {
         let service = cf_string(SERVICE_NAME)?;
-        let account = cf_string(ACCOUNT_KEY)?;
+        let account = cf_string(key)?;
 
         // SAFETY: Security.framework string constants are static process-lifetime CFStringRefs.
         let query = unsafe {
@@ -546,7 +672,7 @@ mod native {
 
 #[cfg(any(target_os = "linux", windows))]
 mod native {
-    use super::{ACCOUNT_KEY, SERVICE_NAME};
+    use super::SERVICE_NAME;
 
     /// Runs a Secret Service call on a worker thread and gives up after a timeout,
     /// so a call waiting on an unanswered unlock prompt does not hang `ipatool`.
@@ -577,25 +703,32 @@ mod native {
         f()
     }
 
-    fn entry() -> Result<keyring::Entry, String> {
-        keyring::Entry::new(SERVICE_NAME, ACCOUNT_KEY).map_err(|e| e.to_string())
+    fn entry(key: &str) -> Result<keyring::Entry, String> {
+        keyring::Entry::new(SERVICE_NAME, key).map_err(|e| e.to_string())
     }
 
-    pub fn store(secret: &str) -> Result<(), String> {
+    pub fn store(key: &str, secret: &str) -> Result<(), String> {
+        let key = key.to_owned();
         let secret = secret.to_owned();
-        run(move || entry()?.set_password(&secret).map_err(|e| e.to_string()))
+        run(move || {
+            entry(&key)?
+                .set_password(&secret)
+                .map_err(|e| e.to_string())
+        })
     }
 
-    pub fn load() -> Result<Option<String>, String> {
-        run(|| match entry()?.get_password() {
+    pub fn load(key: &str) -> Result<Option<String>, String> {
+        let key = key.to_owned();
+        run(move || match entry(&key)?.get_password() {
             Ok(secret) => Ok(Some(secret)),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(e) => Err(e.to_string()),
         })
     }
 
-    pub fn delete() -> Result<(), String> {
-        run(|| match entry()?.delete_credential() {
+    pub fn delete(key: &str) -> Result<(), String> {
+        let key = key.to_owned();
+        run(move || match entry(&key)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(e) => Err(e.to_string()),
         })
@@ -603,10 +736,93 @@ mod native {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_support {
+    use std::collections::HashMap;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::NativeStore;
+    use crate::model::account::Account;
+
+    #[derive(Default)]
+    pub(crate) struct MockNative {
+        values: Mutex<HashMap<String, String>>,
+        failing: AtomicBool,
+    }
+
+    impl MockNative {
+        pub(crate) fn holding(key: &str, account: &Account) -> Self {
+            let mut map = HashMap::new();
+            map.insert(key.to_string(), serde_json::to_string(account).unwrap());
+            Self {
+                values: Mutex::new(map),
+                failing: AtomicBool::new(false),
+            }
+        }
+
+        pub(crate) fn failing() -> Self {
+            Self {
+                values: Mutex::new(HashMap::new()),
+                failing: AtomicBool::new(true),
+            }
+        }
+
+        pub(crate) fn set_failing(&self, fail: bool) {
+            self.failing.store(fail, Ordering::SeqCst);
+        }
+
+        pub(crate) fn get(&self, key: &str) -> Option<String> {
+            self.values.lock().unwrap().get(key).cloned()
+        }
+
+        pub(crate) fn insert_raw(&self, key: &str, value: &str) {
+            self.values
+                .lock()
+                .unwrap()
+                .insert(key.to_string(), value.to_string());
+        }
+
+        pub(crate) fn len(&self) -> usize {
+            self.values.lock().unwrap().len()
+        }
+
+        fn check(&self) -> Result<(), String> {
+            if self.failing.load(Ordering::SeqCst) {
+                Err("keyring is locked".to_string())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl NativeStore for MockNative {
+        fn store(&self, key: &str, secret: &str) -> Result<(), String> {
+            self.check()?;
+            self.values
+                .lock()
+                .unwrap()
+                .insert(key.to_string(), secret.to_string());
+            Ok(())
+        }
+
+        fn load(&self, key: &str) -> Result<Option<String>, String> {
+            self.check()?;
+            Ok(self.get(key))
+        }
+
+        fn delete(&self, key: &str) -> Result<(), String> {
+            self.check()?;
+            self.values.lock().unwrap().remove(key);
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use super::test_support::MockNative;
     use super::*;
 
     fn sample_account(name: &str) -> Account {
@@ -639,8 +855,8 @@ mod tests {
             Self(dir)
         }
 
-        fn cred_file(&self) -> PathBuf {
-            self.0.join(".ipatool").join(CREDENTIALS_FILE_NAME)
+        fn data_dir(&self) -> PathBuf {
+            self.0.join(".ipatool")
         }
     }
 
@@ -650,61 +866,8 @@ mod tests {
         }
     }
 
-    #[derive(Default)]
-    struct MockNative {
-        value: Mutex<Option<String>>,
-        failing: bool,
-    }
-
-    impl MockNative {
-        fn holding(account: &Account) -> Self {
-            Self {
-                value: Mutex::new(Some(to_json(account))),
-                failing: false,
-            }
-        }
-
-        fn failing() -> Self {
-            Self {
-                failing: true,
-                ..Self::default()
-            }
-        }
-
-        fn value(&self) -> Option<String> {
-            self.value.lock().unwrap().clone()
-        }
-
-        fn check(&self) -> Result<(), String> {
-            if self.failing {
-                Err("keyring is locked".to_string())
-            } else {
-                Ok(())
-            }
-        }
-    }
-
-    impl NativeStore for MockNative {
-        fn store(&self, secret: &str) -> Result<(), String> {
-            self.check()?;
-            *self.value.lock().unwrap() = Some(secret.to_string());
-            Ok(())
-        }
-
-        fn load(&self) -> Result<Option<String>, String> {
-            self.check()?;
-            Ok(self.value())
-        }
-
-        fn delete(&self) -> Result<(), String> {
-            self.check()?;
-            *self.value.lock().unwrap() = None;
-            Ok(())
-        }
-    }
-
     fn name_of(account: Option<Account>) -> Option<String> {
-        account.map(|account| account.name)
+        account.map(|account| account.name.clone())
     }
 
     #[test]
@@ -723,20 +886,24 @@ mod tests {
     }
 
     #[test]
-    fn auto_uses_the_native_store_and_removes_an_older_file() {
+    fn auto_uses_the_native_store_and_removes_an_older_fallback_file() {
         let dir = TempDir::new();
-        let path = dir.cred_file();
+        let data = dir.data_dir();
+        let id = AccountId::new("123456789").unwrap();
+        let path = account_credentials_file(&data, &id);
         let native = MockNative::default();
 
-        store_account_with(&native, StoreMode::File, &path, &sample_account("Old")).unwrap();
+        store_account_secret_with(&native, &data, StoreMode::File, &id, &sample_account("Old"))
+            .unwrap();
         assert!(path.exists());
 
         let location =
-            store_account_with(&native, StoreMode::Auto, &path, &sample_account("New")).unwrap();
+            store_account_secret_with(&native, &data, StoreMode::Auto, &id, &sample_account("New"))
+                .unwrap();
         assert_eq!(location, StoreLocation::Native);
         assert!(!path.exists());
         assert_eq!(
-            name_of(load_account_with(&native, StoreMode::Auto, &path).unwrap()),
+            name_of(load_account_secret_with(&native, &data, StoreMode::Auto, &id).unwrap()),
             Some("New".to_string())
         );
     }
@@ -744,24 +911,30 @@ mod tests {
     #[test]
     fn auto_load_prefers_the_native_entry_over_the_file() {
         let dir = TempDir::new();
-        let path = dir.cred_file();
-        let native = MockNative::holding(&sample_account("Native"));
+        let data = dir.data_dir();
+        let id = AccountId::new("123456789").unwrap();
+        let key = account_keyring_key(&id);
+        let path = account_credentials_file(&data, &id);
+        let native = MockNative::holding(&key, &sample_account("Native"));
         write_file(&path, &to_json(&sample_account("File"))).unwrap();
 
         assert_eq!(
-            name_of(load_account_with(&native, StoreMode::Auto, &path).unwrap()),
+            name_of(load_account_secret_with(&native, &data, StoreMode::Auto, &id).unwrap()),
             Some("Native".to_string())
         );
     }
 
     #[test]
-    fn auto_falls_back_to_the_file_while_native_fails() {
+    fn auto_falls_back_to_the_per_account_file_while_native_fails() {
         let dir = TempDir::new();
-        let path = dir.cred_file();
+        let data = dir.data_dir();
+        let id = AccountId::new("123456789").unwrap();
+        let path = account_credentials_file(&data, &id);
         let native = MockNative::failing();
         let account = sample_account("Fallback");
 
-        let location = store_account_with(&native, StoreMode::Auto, &path, &account).unwrap();
+        let location =
+            store_account_secret_with(&native, &data, StoreMode::Auto, &id, &account).unwrap();
         assert_eq!(location, StoreLocation::File(path.clone()));
         #[cfg(unix)]
         {
@@ -770,23 +943,23 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
 
-        // The password is kept so an expired session can be renewed unattended.
-        let loaded = load_account_with(&native, StoreMode::Auto, &path)
+        let loaded = load_account_secret_with(&native, &data, StoreMode::Auto, &id)
             .unwrap()
             .unwrap();
         assert_eq!(to_json(&loaded), to_json(&account));
 
-        delete_account_with(&native, StoreMode::Auto, &path).unwrap();
+        delete_account_secret_with(&native, &data, StoreMode::Auto, &id).unwrap();
         assert!(!path.exists());
     }
 
     #[test]
     fn auto_load_is_signed_out_while_native_fails_and_there_is_no_file() {
         let dir = TempDir::new();
-        let path = dir.cred_file();
+        let data = dir.data_dir();
+        let id = AccountId::new("123456789").unwrap();
 
         assert!(
-            load_account_with(&MockNative::failing(), StoreMode::Auto, &path)
+            load_account_secret_with(&MockNative::failing(), &data, StoreMode::Auto, &id)
                 .unwrap()
                 .is_none()
         );
@@ -795,32 +968,82 @@ mod tests {
     #[test]
     fn file_mode_leaves_the_native_store_alone() {
         let dir = TempDir::new();
-        let path = dir.cred_file();
-        let native = MockNative::holding(&sample_account("Native"));
-        let before = native.value();
+        let data = dir.data_dir();
+        let id = AccountId::new("123456789").unwrap();
+        let key = account_keyring_key(&id);
+        let path = account_credentials_file(&data, &id);
+        let native = MockNative::holding(&key, &sample_account("Native"));
+        let before = native.get(&key);
 
-        let location =
-            store_account_with(&native, StoreMode::File, &path, &sample_account("File")).unwrap();
+        let location = store_account_secret_with(
+            &native,
+            &data,
+            StoreMode::File,
+            &id,
+            &sample_account("File"),
+        )
+        .unwrap();
         assert_eq!(location, StoreLocation::File(path.clone()));
         assert_eq!(
-            name_of(load_account_with(&native, StoreMode::File, &path).unwrap()),
+            name_of(load_account_secret_with(&native, &data, StoreMode::File, &id).unwrap()),
             Some("File".to_string())
         );
-        delete_account_with(&native, StoreMode::File, &path).unwrap();
+        delete_account_secret_with(&native, &data, StoreMode::File, &id).unwrap();
         assert!(!path.exists());
-        assert_eq!(native.value(), before);
+        assert_eq!(native.get(&key), before);
     }
 
     #[test]
-    fn file_mode_in_a_data_dir_keeps_the_account_in_that_dir() {
+    fn mock_native_isolates_multiple_account_keys() {
+        let dir = TempDir::new();
+        let data = dir.data_dir();
+        let native = MockNative::default();
+
+        let id1 = AccountId::new("111").unwrap();
+        let mut acc1 = sample_account("One");
+        acc1.directory_services_id = "111".into();
+
+        let id2 = AccountId::new("222").unwrap();
+        let mut acc2 = sample_account("Two");
+        acc2.directory_services_id = "222".into();
+
+        store_account_secret_with(&native, &data, StoreMode::Auto, &id1, &acc1).unwrap();
+        store_account_secret_with(&native, &data, StoreMode::Auto, &id2, &acc2).unwrap();
+        assert_eq!(native.len(), 2);
+
+        assert_eq!(
+            name_of(load_account_secret_with(&native, &data, StoreMode::Auto, &id1).unwrap()),
+            Some("One".into())
+        );
+        assert_eq!(
+            name_of(load_account_secret_with(&native, &data, StoreMode::Auto, &id2).unwrap()),
+            Some("Two".into())
+        );
+
+        delete_account_secret_with(&native, &data, StoreMode::Auto, &id1).unwrap();
+        assert!(
+            load_account_secret_with(&native, &data, StoreMode::Auto, &id1)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            name_of(load_account_secret_with(&native, &data, StoreMode::Auto, &id2).unwrap()),
+            Some("Two".into())
+        );
+    }
+
+    #[test]
+    fn top_level_compat_wrappers_delegate_through_account_store() {
         let dir = TempDir::new();
         let account = sample_account("Scoped");
+        let id = AccountId::from_account(&account).unwrap();
 
         let location = store_account_in(&dir.0, StoreMode::File, &account).unwrap();
         assert_eq!(
             location,
-            StoreLocation::File(dir.0.join(CREDENTIALS_FILE_NAME))
+            StoreLocation::File(account_credentials_file(&dir.0, &id))
         );
+        assert!(dir.0.join("accounts.json").exists());
         assert_eq!(
             name_of(load_account_in(&dir.0, StoreMode::File).unwrap()),
             Some("Scoped".to_string())
@@ -858,19 +1081,23 @@ mod tests {
             .expect("create an isolated keychain");
         keychain.unlock(Some("ipatool-test-pass")).unwrap();
 
+        let key1 = "account:111";
+        let key2 = "account:222";
         let first = to_json(&sample_account("中文账号"));
-        native::store_in(&keychain, &first).unwrap();
-        assert_eq!(native::load_from(&keychain).unwrap(), Some(first));
+        native::store_in(&keychain, key1, &first).unwrap();
+        assert_eq!(native::load_from(&keychain, key1).unwrap(), Some(first));
 
         let mut large = sample_account("Large");
         large.password_token = "T".repeat(6000);
         let large = to_json(&large);
-        native::store_in(&keychain, &large).unwrap();
-        assert_eq!(native::load_from(&keychain).unwrap(), Some(large));
+        native::store_in(&keychain, key2, &large).unwrap();
+        assert_eq!(native::load_from(&keychain, key2).unwrap(), Some(large));
 
-        native::delete_from(&keychain).unwrap();
-        assert_eq!(native::load_from(&keychain).unwrap(), None);
-        native::delete_from(&keychain).unwrap();
+        native::delete_from(&keychain, key1).unwrap();
+        assert_eq!(native::load_from(&keychain, key1).unwrap(), None);
+        assert!(native::load_from(&keychain, key2).unwrap().is_some());
+        native::delete_from(&keychain, key2).unwrap();
+        native::delete_from(&keychain, key2).unwrap();
 
         let _ = std::process::Command::new("/usr/bin/security")
             .arg("delete-keychain")

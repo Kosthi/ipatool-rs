@@ -1,3 +1,4 @@
+pub mod account_store;
 pub mod adi;
 pub mod api;
 pub mod client;

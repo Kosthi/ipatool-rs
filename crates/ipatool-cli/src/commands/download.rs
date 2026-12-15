@@ -4,21 +4,55 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+use ipatool_core::account_store::AccountStore;
 use ipatool_core::api;
 use ipatool_core::client::AppleClient;
 use ipatool_core::ipa::patch;
 use ipatool_core::model::storefront::country_code_from_store_front;
-use ipatool_core::model::{Account, PackageFormat, Platform};
+use ipatool_core::model::{Account, AccountId, PackageFormat, Platform};
 
 use super::{
-    app_not_found_error, is_empty_song_list_error, purchase_with_recovery, reauth_or_fail,
-    version_not_found_error,
+    app_not_found_error, is_empty_song_list_error, maybe_emit_cross_region_hint,
+    purchase_with_recovery, reauth_or_fail, version_not_found_error,
 };
 
 const MAX_ATTEMPTS: u32 = 3;
 
 pub async fn download(
     client: &AppleClient,
+    store: &AccountStore,
+    account_id: &AccountId,
+    bundle_identifier: Option<&str>,
+    app_id: Option<i64>,
+    version_id: Option<&str>,
+    output: Option<PathBuf>,
+    do_purchase: bool,
+    accept_terms: bool,
+    platform: Platform,
+    account: &Account,
+    explicit_account: bool,
+) -> Result<()> {
+    download_inner(
+        client,
+        store,
+        account_id,
+        bundle_identifier,
+        app_id,
+        version_id,
+        output,
+        do_purchase,
+        accept_terms,
+        platform,
+        account,
+    )
+    .await
+    .inspect_err(|err| maybe_emit_cross_region_hint(err, store, account_id, explicit_account))
+}
+
+async fn download_inner(
+    client: &AppleClient,
+    store: &AccountStore,
+    account_id: &AccountId,
     bundle_identifier: Option<&str>,
     app_id: Option<i64>,
     version_id: Option<&str>,
@@ -80,6 +114,8 @@ pub async fn download(
                 eprintln!("License not found, purchasing...");
                 purchase_with_recovery(
                     client,
+                    store,
+                    account_id,
                     resolved_app_id,
                     platform,
                     &mut account,
@@ -98,7 +134,7 @@ pub async fn download(
                     "Token expired, re-authenticating (attempt {})...",
                     attempt + 1
                 );
-                account = reauth_or_fail(client, &account).await?;
+                account = reauth_or_fail(client, store, account_id, &account).await?;
             }
             Err(e) if e.is_license_not_found() => {
                 return Err(e).context("license not found (use --purchase to acquire)");
@@ -207,7 +243,9 @@ pub async fn download(
                         {
                             guard.clone()
                         } else {
-                            let new_acc = reauth_or_fail(client, &guard).await.map_err(|err| {
+                            let new_acc = reauth_or_fail(client, store, account_id, &guard)
+                                .await
+                                .map_err(|err| {
                                 let is_transient = err
                                     .downcast_ref::<ipatool_core::error::ClientError>()
                                     .is_some_and(|ce| {

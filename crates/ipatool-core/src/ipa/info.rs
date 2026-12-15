@@ -129,6 +129,50 @@ pub fn inspect_ipa(path: &Path) -> Result<IpaMetadata, IpaError> {
     })
 }
 
+/// Reads the `apple-id` string from `iTunesMetadata.plist` inside an `.ipa` archive.
+///
+/// Matches both the archive entry name (`iTunesMetadata.plist`) and dictionary key
+/// (`apple-id`) case-insensitively, trims surrounding whitespace, and returns `None`
+/// when the file is missing, unreadable, malformed, or lacks a non-empty `apple-id`.
+pub fn read_ipa_apple_id(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut zip = zip::ZipArchive::new(file).ok()?;
+
+    let mut buf = Vec::new();
+    if let Ok(entry) = zip.by_name("iTunesMetadata.plist") {
+        entry.take(8 * 1024 * 1024).read_to_end(&mut buf).ok()?;
+    } else {
+        let mut found_idx = None;
+        for i in 0..zip.len() {
+            if let Ok(entry) = zip.by_index_raw(i)
+                && entry.name().eq_ignore_ascii_case("iTunesMetadata.plist")
+            {
+                found_idx = Some(i);
+                break;
+            }
+        }
+        let idx = found_idx?;
+        zip.by_index(idx)
+            .ok()?
+            .take(8 * 1024 * 1024)
+            .read_to_end(&mut buf)
+            .ok()?;
+    }
+
+    let dict: plist::Dictionary = plist::from_bytes(&buf).ok()?;
+    let raw = dict
+        .get("apple-id")
+        .or_else(|| {
+            dict.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("apple-id"))
+                .map(|(_, v)| v)
+        })
+        .and_then(|v| v.as_string())?;
+
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 fn read_plist_dict(
     zip: &mut zip::ZipArchive<std::fs::File>,
     entry_name: &str,
@@ -239,5 +283,100 @@ mod tests {
         assert_eq!(parsed.external_version_id, Some(854321000));
         assert!(parsed.has_sinf);
         assert!(parsed.file_size > 0);
+    }
+
+    #[test]
+    fn read_ipa_apple_id_handles_valid_missing_and_corrupt_archives() {
+        let base =
+            std::env::temp_dir().join(format!("ipatool_read_apple_id_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+
+        // 1. Valid IPA with trimmed whitespace and mixed-case `apple-id` key/value.
+        let valid_ipa = base.join("valid.ipa");
+        {
+            let mut zip_buf = std::io::Cursor::new(Vec::new());
+            {
+                let mut zip = zip::ZipWriter::new(&mut zip_buf);
+                let mut meta = plist::Dictionary::new();
+                meta.insert(
+                    "Apple-ID".into(),
+                    plist::Value::String("  Alice@Example.COM \n".into()),
+                );
+                let mut plist_bytes = Vec::new();
+                plist::to_writer_binary(&mut plist_bytes, &meta).unwrap();
+                zip.start_file("iTunesMetadata.plist", opts).unwrap();
+                zip.write_all(&plist_bytes).unwrap();
+                zip.finish().unwrap();
+            }
+            std::fs::write(&valid_ipa, zip_buf.into_inner()).unwrap();
+        }
+        assert_eq!(
+            crate::ipa::read_ipa_apple_id(&valid_ipa).as_deref(),
+            Some("Alice@Example.COM")
+        );
+
+        // 2. Valid ZIP + `iTunesMetadata.plist` missing `apple-id` (or blank whitespace).
+        let missing_field_ipa = base.join("missing_apple_id.ipa");
+        {
+            let mut zip_buf = std::io::Cursor::new(Vec::new());
+            {
+                let mut zip = zip::ZipWriter::new(&mut zip_buf);
+                let mut meta = plist::Dictionary::new();
+                meta.insert("itemName".into(), plist::Value::String("Demo".into()));
+                let mut plist_bytes = Vec::new();
+                plist::to_writer_xml(&mut plist_bytes, &meta).unwrap();
+                zip.start_file("iTunesMetadata.plist", opts).unwrap();
+                zip.write_all(&plist_bytes).unwrap();
+                zip.finish().unwrap();
+            }
+            std::fs::write(&missing_field_ipa, zip_buf.into_inner()).unwrap();
+        }
+        assert_eq!(crate::ipa::read_ipa_apple_id(&missing_field_ipa), None);
+
+        let blank_field_ipa = base.join("blank_apple_id.ipa");
+        {
+            let mut zip_buf = std::io::Cursor::new(Vec::new());
+            {
+                let mut zip = zip::ZipWriter::new(&mut zip_buf);
+                let mut meta = plist::Dictionary::new();
+                meta.insert("apple-id".into(), plist::Value::String("   \t ".into()));
+                let mut plist_bytes = Vec::new();
+                plist::to_writer_binary(&mut plist_bytes, &meta).unwrap();
+                zip.start_file("iTunesMetadata.plist", opts).unwrap();
+                zip.write_all(&plist_bytes).unwrap();
+                zip.finish().unwrap();
+            }
+            std::fs::write(&blank_field_ipa, zip_buf.into_inner()).unwrap();
+        }
+        assert_eq!(crate::ipa::read_ipa_apple_id(&blank_field_ipa), None);
+
+        // 3. Valid ZIP without `iTunesMetadata.plist` at all.
+        let no_meta_ipa = base.join("no_metadata.ipa");
+        {
+            let mut zip_buf = std::io::Cursor::new(Vec::new());
+            {
+                let mut zip = zip::ZipWriter::new(&mut zip_buf);
+                zip.start_file("Payload/App.app/Info.plist", opts).unwrap();
+                zip.write_all(b"dummy").unwrap();
+                zip.finish().unwrap();
+            }
+            std::fs::write(&no_meta_ipa, zip_buf.into_inner()).unwrap();
+        }
+        assert_eq!(crate::ipa::read_ipa_apple_id(&no_meta_ipa), None);
+
+        // 4. Corrupt non-ZIP file and nonexistent path silently degrade to `None`.
+        let corrupt_ipa = base.join("corrupt.ipa");
+        std::fs::write(&corrupt_ipa, b"definitely not a zip archive").unwrap();
+        assert_eq!(crate::ipa::read_ipa_apple_id(&corrupt_ipa), None);
+        assert_eq!(
+            crate::ipa::read_ipa_apple_id(&base.join("nonexistent.ipa")),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

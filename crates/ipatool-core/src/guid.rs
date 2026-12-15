@@ -1,9 +1,7 @@
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::Path;
 
 use crate::error::IpaError;
-use crate::fs_util::data_dir;
+use crate::fs_util::{data_dir, write_private_atomic};
 
 const PERSISTED_MAC_FILE: &str = "device_mac";
 
@@ -136,37 +134,8 @@ fn parse_mac_hex(raw: &str) -> Option<[u8; 6]> {
 /// Writes `mac` to a `0600` temp file and renames it onto `path`, so `path` never holds a
 /// half-written identity.
 fn write_persisted_mac(path: &Path, mac: &[u8; 6]) -> Result<(), IpaError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    let mut tmp_os = path.as_os_str().to_os_string();
-    tmp_os.push(format!(".{}.tmp", std::process::id()));
-    let tmp_path = std::path::PathBuf::from(tmp_os);
-
     let hex = format_mac_hex(mac);
-    let write_res = (|| -> std::io::Result<()> {
-        let mut opts = OpenOptions::new();
-        opts.create(true).write(true).truncate(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-        let mut f = opts.open(&tmp_path)?;
-        f.write_all(hex.as_bytes())?;
-        f.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(IpaError::Io(err));
-    }
-
-    if let Err(err) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(IpaError::Io(err));
-    }
-
-    Ok(())
+    write_private_atomic(path, hex.as_bytes()).map_err(IpaError::Io)
 }
 
 #[cfg(test)]

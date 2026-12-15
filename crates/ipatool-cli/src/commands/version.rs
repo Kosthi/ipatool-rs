@@ -1,19 +1,50 @@
 use anyhow::{Context, Result};
 
+use ipatool_core::account_store::AccountStore;
 use ipatool_core::api;
 use ipatool_core::client::AppleClient;
 use ipatool_core::model::storefront::country_code_from_store_front;
-use ipatool_core::model::{Account, Platform};
+use ipatool_core::model::{Account, AccountId, Platform};
 
 use super::{
-    app_not_found_error, is_empty_song_list_error, reauth_or_fail, version_not_found_error,
+    RegionOrAccountHintError, app_not_found_error, is_empty_song_list_error,
+    maybe_emit_cross_region_hint, reauth_or_fail, version_not_found_error,
 };
 use crate::output::{self, OutputFormat};
 
 const MAX_VERSION_ATTEMPTS: u32 = 3;
 
+#[allow(clippy::too_many_arguments)]
 pub async fn list(
     client: &AppleClient,
+    store: &AccountStore,
+    account_id: &AccountId,
+    app_id: Option<i64>,
+    bundle_identifier: Option<&str>,
+    platform: Platform,
+    account: &Account,
+    explicit_account: bool,
+    format: OutputFormat,
+) -> Result<()> {
+    list_inner(
+        client,
+        store,
+        account_id,
+        app_id,
+        bundle_identifier,
+        platform,
+        account,
+        format,
+    )
+    .await
+    .inspect_err(|err| maybe_emit_cross_region_hint(err, store, account_id, explicit_account))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn list_inner(
+    client: &AppleClient,
+    store: &AccountStore,
+    account_id: &AccountId,
     app_id: Option<i64>,
     bundle_identifier: Option<&str>,
     platform: Platform,
@@ -43,7 +74,7 @@ pub async fn list(
                     "Token expired, re-authenticating (attempt {})...",
                     attempt + 1
                 );
-                account = reauth_or_fail(client, &account).await?;
+                account = reauth_or_fail(client, store, account_id, &account).await?;
             }
             Err(e) => return Err(e).context("failed to list versions"),
         }
@@ -87,8 +118,39 @@ pub async fn list(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn meta(
     client: &AppleClient,
+    store: &AccountStore,
+    account_id: &AccountId,
+    app_id: Option<i64>,
+    bundle_identifier: Option<&str>,
+    version_id: &str,
+    platform: Platform,
+    account: &Account,
+    explicit_account: bool,
+    format: OutputFormat,
+) -> Result<()> {
+    meta_inner(
+        client,
+        store,
+        account_id,
+        app_id,
+        bundle_identifier,
+        version_id,
+        platform,
+        account,
+        format,
+    )
+    .await
+    .inspect_err(|err| maybe_emit_cross_region_hint(err, store, account_id, explicit_account))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn meta_inner(
+    client: &AppleClient,
+    store: &AccountStore,
+    account_id: &AccountId,
     app_id: Option<i64>,
     bundle_identifier: Option<&str>,
     version_id: &str,
@@ -133,7 +195,7 @@ pub async fn meta(
                     "Token expired, re-authenticating (attempt {})...",
                     attempt + 1
                 );
-                account = reauth_or_fail(client, &account).await?;
+                account = reauth_or_fail(client, store, account_id, &account).await?;
             }
             Err(e) => return Err(e).context("failed to get version metadata"),
         }
@@ -198,12 +260,13 @@ fn license_not_found_error(bundle_identifier: Option<&str>, platform: Platform) 
     } else {
         format!(" --platform {platform}")
     };
-    match bundle_identifier {
-        Some(bid) => anyhow::anyhow!(
+    let msg = match bundle_identifier {
+        Some(bid) => format!(
             "license not found for {bid}; run `ipatool purchase -b {bid}{plat_flag}` first, then retry"
         ),
-        None => anyhow::anyhow!(
+        None => format!(
             "license not found; run `ipatool purchase -b <bundle-id>{plat_flag}` first, then retry"
         ),
-    }
+    };
+    RegionOrAccountHintError(msg).into()
 }
