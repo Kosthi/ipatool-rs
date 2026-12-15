@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-15
+
+### 🚀 Features
+
+- **ios:** add no-JIT iOS app (`ipatool-ios.ipa`), 5-platform App Store support (`iphone`, `ipad`, `tvos`, `macos`, `visionos`), resumable HTTP Range downloads, and loopback OTA installation ([#32](https://github.com/Kosthi/ipatool-rs/pull/32), closes [#33](https://github.com/Kosthi/ipatool-rs/issues/33))
+### 📚 Documentation
+
+- document no-JIT iOS app installation, SideStore/AltStore one-click source subscription, and build workflow in READMEs
+### ⚙️ Miscellaneous
+
+- **ci:** automatically build and attach `ipatool-ios.ipa`, `.sha256` checksum, and `altstore-source.json` to GitHub Releases
 ## [0.3.1] - 2026-12-13
 
 ### 🚀 Features
@@ -154,6 +165,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - add installable release artifacts
 - add CI and release workflows
 - add commit convention and changelog tooling
+[0.4.0]: https://github.com/Kosthi/ipatool-rs/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/Kosthi/ipatool-rs/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Kosthi/ipatool-rs/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Kosthi/ipatool-rs/compare/v0.1.9...v0.2.0
