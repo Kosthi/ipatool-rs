@@ -175,11 +175,11 @@ private struct ActiveDownloadRow: View {
                     .foregroundColor(task.isRetrying ? .orange : .secondary)
                     .lineLimit(1)
                 Spacer()
-                if let total = task.totalBytes, total > 0 {
-                    Text("\(Formatters.bytes(task.receivedBytes)) / \(Formatters.bytes(total))")
+                if let total = task.displayedTotalBytes, total > 0 {
+                    Text("\(Formatters.bytes(task.displayedBytes)) / \(Formatters.bytes(total))")
                         .font(.caption2.monospacedDigit())
-                } else if task.receivedBytes > 0 {
-                    Text(Formatters.bytes(task.receivedBytes))
+                } else if task.displayedBytes > 0 {
+                    Text(Formatters.bytes(task.displayedBytes))
                         .font(.caption2.monospacedDigit())
                 }
                 if task.bytesPerSec > 0 && !task.isResumable {

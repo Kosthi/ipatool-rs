@@ -221,7 +221,7 @@ impl Guest<'_> {
 }
 
 /// Callback invoked before each instruction covered by a code hook.
-type CodeHook = Box<dyn FnMut(Guest<'_>, u64, u32) -> Result<(), ClientError>>;
+type CodeHook = Box<dyn FnMut(Guest<'_>, u64, u32) -> Result<(), ClientError> + Send>;
 
 /// A registered code hook: the boxed callback plus the state the C trampoline
 /// needs to reach it.
@@ -250,6 +250,12 @@ pub struct Engine {
     #[cfg(not(feature = "unicorn-tci"))]
     _dependencies: Vec<Library>,
 }
+
+// SAFETY: `Engine` owns the sole Unicorn `Handle` (moving transfers unique
+// ownership; `Engine` is `!Sync` so concurrent access is impossible), `Box<Api>`
+// and `Box<HookData>` keep stable heap addresses across moves, every registered
+// `CodeHook` is `Send`, and `libloading::Library` is `Send`.
+unsafe impl Send for Engine {}
 
 impl Engine {
     /// Opens the statically linked Unicorn-TCI x86-64 emulator without runtime
@@ -335,11 +341,28 @@ impl Engine {
         Self::open_static()
     }
 
+    #[cfg(feature = "unicorn-tci")]
+    pub async fn open_with_http(
+        _http: &reqwest::Client,
+        _cache_dir: &Path,
+    ) -> Result<Self, ClientError> {
+        Self::open_static()
+    }
+
     /// Downloads (or reuses) the pinned Unicorn build and opens an x86-64
     /// emulator.
     #[cfg(not(feature = "unicorn-tci"))]
     pub async fn open(client: &AppleClient, cache_dir: &Path) -> Result<Self, ClientError> {
-        let paths = library::ensure(client, cache_dir).await?;
+        Self::open_with_http(client.http(), cache_dir).await
+    }
+
+    /// Same as [`Self::open`], accepting a cloned HTTP client directly.
+    #[cfg(not(feature = "unicorn-tci"))]
+    pub async fn open_with_http(
+        http: &reqwest::Client,
+        cache_dir: &Path,
+    ) -> Result<Self, ClientError> {
+        let paths = library::ensure_with_http(http, cache_dir).await?;
 
         // SAFETY: `ensure` returns paths whose contents matched the pinned
         // digests for this platform's Unicorn build.
@@ -413,7 +436,7 @@ impl Engine {
         &mut self,
         begin: u64,
         end: u64,
-        callback: impl FnMut(Guest<'_>, u64, u32) -> Result<(), ClientError> + 'static,
+        callback: impl FnMut(Guest<'_>, u64, u32) -> Result<(), ClientError> + Send + 'static,
     ) -> Result<(), ClientError> {
         let mut data = Box::new(HookData {
             callback: Box::new(callback),

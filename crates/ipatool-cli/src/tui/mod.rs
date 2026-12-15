@@ -364,11 +364,18 @@ async fn process_action(app: &mut App_, action: Action) {
             if let Some(dl) = app.download_by_id_mut(id) {
                 dl.stage = stage;
                 dl.retry_status = None;
-                if progress > 0 || stage != DownloadStage::Patching {
-                    dl.progress = progress;
-                }
-                if total > 0 {
-                    dl.total = total;
+                if stage == DownloadStage::Decrypting {
+                    dl.decrypt_progress = progress;
+                    if total > 0 {
+                        dl.decrypt_total = total;
+                    }
+                } else {
+                    if progress > 0 || stage != DownloadStage::Patching {
+                        dl.progress = progress;
+                    }
+                    if total > 0 {
+                        dl.total = total;
+                    }
                 }
             }
         }
@@ -396,6 +403,8 @@ async fn process_action(app: &mut App_, action: Action) {
             let mut can_ota = false;
             if let Some(dl) = app.download_by_id_mut(id) {
                 dl.stage = DownloadStage::Complete;
+                dl.decrypt_progress = 0;
+                dl.decrypt_total = 0;
                 dl.retry_status = None;
                 dl.error = None;
                 dl.output_path = Some(path.clone());
@@ -412,6 +421,8 @@ async fn process_action(app: &mut App_, action: Action) {
         Action::DownloadError { id, error } => {
             if let Some(dl) = app.download_by_id_mut(id) {
                 dl.retry_status = None;
+                dl.decrypt_progress = 0;
+                dl.decrypt_total = 0;
                 if dl.cancel_token.is_cancelled() {
                     dl.stage = DownloadStage::Cancelled;
                     app.status_message =
@@ -434,6 +445,9 @@ async fn process_action(app: &mut App_, action: Action) {
                         if let Some(part) = removed.partial_path
                             && !app.inflight_partials.lock().unwrap().contains(&part)
                         {
+                            let _ = std::fs::remove_file(
+                                ipatool_core::ipa::patch::decrypted_stage_path(&part),
+                            );
                             let _ = std::fs::remove_file(part);
                         }
                         app.fix_download_selection();
@@ -455,6 +469,8 @@ async fn process_action(app: &mut App_, action: Action) {
         Action::DownloadCancelled(id) => {
             if let Some(dl) = app.download_by_id_mut(id) {
                 dl.stage = DownloadStage::Cancelled;
+                dl.decrypt_progress = 0;
+                dl.decrypt_total = 0;
                 dl.retry_status = None;
             }
             app.save_downloads();
@@ -760,7 +776,8 @@ async fn process_action(app: &mut App_, action: Action) {
                 | DownloadStage::Purchasing
                 | DownloadStage::Downloading
                 | DownloadStage::Retrying
-                | DownloadStage::Patching => {
+                | DownloadStage::Patching
+                | DownloadStage::Decrypting => {
                     dl.auto_install = true;
                     app.status_message = format!(
                         "OTA QR code will open automatically once {} finishes",
@@ -1654,25 +1671,86 @@ async fn run_download_task(
         return;
     }
 
+    let is_encrypted_pkg = package_format == PackageFormat::Pkg
+        && ipatool_core::ipa::patch::mac_dp_info(&item.sinfs).is_some();
+
     tx.send(Action::DownloadProgress {
         id,
-        stage: DownloadStage::Patching,
+        stage: if is_encrypted_pkg {
+            DownloadStage::Decrypting
+        } else {
+            DownloadStage::Patching
+        },
         progress: 0,
         total: 0,
     })
     .ok();
 
+    let pkg_agent = if is_encrypted_pkg {
+        let (http_for_agent, cache_dir_for_agent, hardware_id_for_agent) = {
+            let c = client.lock().await;
+            (
+                c.http().clone(),
+                c.cache_dir().to_path_buf(),
+                c.hardware_id().to_vec(),
+            )
+        };
+        let Some(agent_res) = cancel_token
+            .run_until_cancelled(ipatool_core::ipa::patch::open_pkg_decrypter_with(
+                &http_for_agent,
+                &cache_dir_for_agent,
+                &hardware_id_for_agent,
+                &item,
+            ))
+            .await
+        else {
+            tx.send(Action::DownloadCancelled(id)).ok();
+            return;
+        };
+        match agent_res {
+            Ok(agent) => agent,
+            Err(e) => {
+                tx.send(Action::DownloadError {
+                    id,
+                    error: e.to_string(),
+                })
+                .ok();
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
     let part_for_patch = partial_path.clone();
     let dest_for_patch = dest.clone();
     let email_for_patch = shared_account.lock().await.email.clone();
+    let cancel_for_patch = cancel_token.clone();
+    let tx_for_patch = tx.clone();
     let patch_res = tokio::task::spawn_blocking(move || {
-        ipatool_core::ipa::patch::finalize_downloaded_package(
+        let mut last_sent = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        ipatool_core::ipa::patch::finalize_downloaded_package_with_progress(
             &part_for_patch,
             &dest_for_patch,
             &item,
             &email_for_patch,
             platform,
             package_format,
+            pkg_agent,
+            Some(&cancel_for_patch),
+            |done, total| {
+                if done == total || last_sent.elapsed() >= std::time::Duration::from_millis(120) {
+                    last_sent = std::time::Instant::now();
+                    tx_for_patch
+                        .send(Action::DownloadProgress {
+                            id,
+                            stage: DownloadStage::Decrypting,
+                            progress: done,
+                            total,
+                        })
+                        .ok();
+                }
+            },
         )
     })
     .await;
@@ -1870,6 +1948,8 @@ fn enqueue_download(
         stage: DownloadStage::Queued,
         progress: 0,
         total: 0,
+        decrypt_progress: 0,
+        decrypt_total: 0,
         output_path: None,
         partial_path: None,
         external_version_id: external_version_id.clone(),
@@ -1920,6 +2000,8 @@ fn resume_download(app: &mut App_, id: usize) {
 
     let cancel_token = CancellationToken::new();
     dl.stage = DownloadStage::Queued;
+    dl.decrypt_progress = 0;
+    dl.decrypt_total = 0;
     dl.error = None;
     dl.retry_status = None;
     dl.cancel_token = cancel_token.clone();

@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::AmdHeaders;
 use super::AmdProvider;
@@ -36,7 +36,9 @@ const PAGE_SIZE: u64 = 0x1000;
 const MAX_OUTPUT: u32 = 16 << 20;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
-const CALL_INSTRUCTION_LIMIT: usize = 200_000_000;
+/// `0` lets Unicorn chain translated blocks at full JIT speed while
+/// `CALL_TIMEOUT` still guards against runaway guest execution.
+const CALL_INSTRUCTION_LIMIT: usize = 0;
 
 const ERR_NOT_PROVISIONED: i32 = -45061;
 const ERR_ERASE_NOT_PROVISIONED: i32 = -45062;
@@ -68,10 +70,6 @@ struct Inner {
 pub struct Machine {
     inner: Mutex<Inner>,
 }
-
-// SAFETY: Every access to the Unicorn handle and its registered hook state is
-// serialized by `Machine::inner`.
-unsafe impl Send for Inner {}
 
 impl Machine {
     pub async fn open(
@@ -266,6 +264,7 @@ impl Inner {
             guest.reg_write(reg::RSP, stack)?;
         }
 
+        let started = Instant::now();
         self.engine.start(
             function,
             RETURN_ADDRESS,
@@ -276,8 +275,17 @@ impl Inner {
         let guest = self.engine.guest();
         let rip = guest.reg_read(reg::RIP)?;
         if rip != RETURN_ADDRESS {
+            let elapsed = started.elapsed();
+            if elapsed >= CALL_TIMEOUT {
+                return Err(ClientError::Adi(format!(
+                    "guest timed out at {rip:#x} after {:.1}s (limit {}s)",
+                    elapsed.as_secs_f64(),
+                    CALL_TIMEOUT.as_secs()
+                )));
+            }
             return Err(ClientError::Adi(format!(
-                "guest stopped unexpectedly at {rip:#x}"
+                "guest stopped unexpectedly at {rip:#x} after {:.1}s",
+                elapsed.as_secs_f64()
             )));
         }
 

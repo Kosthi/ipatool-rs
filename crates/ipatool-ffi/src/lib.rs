@@ -19,7 +19,9 @@ use ipatool_core::error::{ClientError, StoreError};
 use ipatool_core::fs_util;
 use ipatool_core::guid::{MachineIdentity, generate_machine_identity_in};
 use ipatool_core::ipa::info::inspect_ipa;
-use ipatool_core::ipa::patch::prepare_staged_package;
+use ipatool_core::ipa::patch::{
+    decrypted_stage_path, mac_dp_info, open_pkg_decrypter, prepare_staged_package_with_progress,
+};
 use ipatool_core::model::storefront::{STOREFRONTS, country_code_from_store_front};
 use ipatool_core::model::{Account, PackageFormat, Platform};
 use ipatool_core::ota::{OtaCa, OtaServer, OtaServerConfig};
@@ -106,6 +108,7 @@ impl<'a> InflightDownload<'a> {
         let discarded = paths.remove(&self.path);
         self.committed = true;
         if discarded == Some(true) {
+            let _ = std::fs::remove_file(decrypted_stage_path(&self.path));
             let _ = std::fs::remove_file(&self.path);
             return Err(FfiError::Cancelled);
         }
@@ -121,6 +124,7 @@ impl Drop for InflightDownload<'_> {
         }
         let mut paths = self.inflight.lock().unwrap();
         if paths.remove(&self.path) == Some(true) {
+            let _ = std::fs::remove_file(decrypted_stage_path(&self.path));
             let _ = std::fs::remove_file(&self.path);
         }
     }
@@ -562,7 +566,9 @@ impl IpatoolCore {
 
     /// Acquires download info for `platform` (optionally auto-purchasing a free license), streams
     /// the `.ipa` or macOS `.pkg` to a resumable `.partial` file with automatic HTTP `Range`
-    /// retries and CDN URL refresh, finalizes in place without a 2x flash copy, and records it.
+    /// retries and CDN URL refresh, finalizes it (`.ipa` in place without a 2x flash copy;
+    /// FairPlay-protected macOS `.pkg` via a sibling `.partial.decrypted` stream so `.partial`
+    /// stays intact if interrupted), and records it.
     ///
     /// On network drop or cancellation, the `.partial` file is preserved on disk so subsequent
     /// calls resume seamlessly from the last flushed byte.
@@ -798,22 +804,63 @@ impl IpatoolCore {
                 return Err(FfiError::Cancelled);
             }
 
+            let is_encrypted_pkg =
+                core_pkg_format == PackageFormat::Pkg && mac_dp_info(&item.sinfs).is_some();
+
             if let Some(cb) = &progress {
-                cb.on_progress(FfiDownloadStage::Patching);
+                if is_encrypted_pkg {
+                    cb.on_progress(FfiDownloadStage::Decrypting {
+                        processed_bytes: 0,
+                        total_bytes: 0,
+                    });
+                } else {
+                    cb.on_progress(FfiDownloadStage::Patching);
+                }
             }
+
+            let pkg_agent = if is_encrypted_pkg {
+                token
+                    .run_until_cancelled(open_pkg_decrypter(&client, &item))
+                    .await
+                    .ok_or(FfiError::Cancelled)??
+            } else {
+                None
+            };
 
             let part_for_patch = partial_path.clone();
             let email_for_patch = account.email.clone();
             let meta_ver_owned = meta_ver.to_string();
+            let cancel_for_patch = token.clone();
+            let progress_for_patch = progress.clone();
 
             let finalized = tokio::task::spawn_blocking(move || -> Result<_, FfiError> {
-                prepare_staged_package(
+                let mut last_sent = Instant::now() - DOWNLOAD_PROGRESS_INTERVAL;
+                if let Err(err) = prepare_staged_package_with_progress(
                     &part_for_patch,
                     &item,
                     &email_for_patch,
                     core_platform,
                     core_pkg_format,
-                )?;
+                    pkg_agent,
+                    Some(&cancel_for_patch),
+                    |done, total| {
+                        let Some(cb) = progress_for_patch.as_deref() else {
+                            return;
+                        };
+                        if done == total || last_sent.elapsed() >= DOWNLOAD_PROGRESS_INTERVAL {
+                            last_sent = Instant::now();
+                            cb.on_progress(FfiDownloadStage::Decrypting {
+                                processed_bytes: done,
+                                total_bytes: total,
+                            });
+                        }
+                    },
+                ) {
+                    if cancel_for_patch.is_cancelled() {
+                        return Err(FfiError::Cancelled);
+                    }
+                    return Err(err.into());
+                }
 
                 match core_pkg_format {
                     PackageFormat::Ipa => {
@@ -920,12 +967,15 @@ impl IpatoolCore {
             *discarded = true;
             return 0;
         }
-        let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        if std::fs::remove_file(&path).is_ok() {
-            len
-        } else {
-            0
+        let decrypted = decrypted_stage_path(&path);
+        let mut freed = 0u64;
+        for candidate in [&decrypted, &path] {
+            let len = std::fs::metadata(candidate).map(|m| m.len()).unwrap_or(0);
+            if std::fs::remove_file(candidate).is_ok() {
+                freed = freed.saturating_add(len);
+            }
         }
+        freed
     }
 
     /// Returns all locally downloaded `.ipa` and `.pkg` packages, reconciled with the filesystem.
@@ -1027,7 +1077,8 @@ impl IpatoolCore {
 }
 
 impl IpatoolCore {
-    /// `.partial` files in the downloads folder that no running download is writing.
+    /// `.partial` and companion `.partial.decrypted` staging files in the downloads
+    /// folder that no running download is writing.
     fn idle_partial_files(&self) -> Vec<PathBuf> {
         let downloads_dir = self.registry.lock().unwrap().downloads_dir().to_path_buf();
         let Ok(entries) = std::fs::read_dir(&downloads_dir) else {
@@ -1037,7 +1088,20 @@ impl IpatoolCore {
         entries
             .flatten()
             .map(|entry| entry.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "partial") && !inflight.contains_key(p))
+            .filter(|p| {
+                let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                    return false;
+                };
+                if name.ends_with(".partial") {
+                    !inflight.contains_key(p)
+                } else if let Some(parent_name) = name.strip_suffix(".decrypted")
+                    && parent_name.ends_with(".partial")
+                {
+                    !inflight.contains_key(&downloads_dir.join(parent_name))
+                } else {
+                    false
+                }
+            })
             .collect()
     }
 
@@ -1506,6 +1570,36 @@ mod tests {
         );
         assert!(outside.exists());
         assert!(!partial.exists());
+
+        // Companion `.partial.decrypted` files are also removed by `discard_partial_path`,
+        // accounted for by `cache_size_bytes`, and purged by `clear_cache` when idle.
+        let pkg_partial = downloads.join("com.example.mac_macos_1_1.0.pkg.partial");
+        let pkg_decrypted = decrypted_stage_path(&pkg_partial);
+        std::fs::write(&pkg_partial, vec![0u8; 12]).unwrap();
+        std::fs::write(&pkg_decrypted, vec![0u8; 30]).unwrap();
+        assert_eq!(
+            core.discard_partial_path(pkg_partial.to_string_lossy().into_owned()),
+            42
+        );
+        assert!(!pkg_partial.exists());
+        assert!(!pkg_decrypted.exists());
+
+        // Orphaned `.partial.decrypted` left after a crash is purged by `clear_cache`,
+        // while one belonging to an active download is spared.
+        let orphan_decrypted =
+            downloads.join("com.example.orphan_macos_2_1.0.pkg.partial.decrypted");
+        let active_partial = downloads.join("com.example.active_macos_3_1.0.pkg.partial");
+        let active_decrypted = decrypted_stage_path(&active_partial);
+        std::fs::write(&orphan_decrypted, vec![0u8; 25]).unwrap();
+        std::fs::write(&active_partial, vec![0u8; 50]).unwrap();
+        std::fs::write(&active_decrypted, vec![0u8; 40]).unwrap();
+        let _guard = InflightDownload::claim(&core.inflight_downloads, &active_partial).unwrap();
+
+        assert_eq!(core.cache_size_bytes(), 25);
+        assert_eq!(core.clear_cache().unwrap(), 25);
+        assert!(!orphan_decrypted.exists());
+        assert!(active_partial.exists());
+        assert!(active_decrypted.exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }

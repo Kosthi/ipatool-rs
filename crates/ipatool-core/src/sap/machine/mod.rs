@@ -6,10 +6,11 @@
 //! whose names are obfuscated in the binary.
 
 pub mod shims;
+pub mod store_agent;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use shims::Shims;
 
@@ -22,31 +23,32 @@ use crate::sap::{SapMachine, unicorn};
 
 /// Where a called function returns to. Execution stops on reaching it; the
 /// `hlt` written there is a backstop in case it is ever entered.
-const RETURN_ADDRESS: u64 = 0x0000_0001_0000_0000;
-const HLT: u8 = 0xF4;
+pub(super) const RETURN_ADDRESS: u64 = 0x0000_0001_0000_0000;
+pub(super) const HLT: u8 = 0xF4;
 
-const CORE_FP_BASE: u64 = 0x0000_1000_0000_0000;
+pub(super) const CORE_FP_BASE: u64 = 0x0000_1000_0000_0000;
 const COMMERCE_BASE: u64 = 0x0000_1000_4000_0000;
 const KIT_BASE: u64 = 0x0000_1000_8000_0000;
 
 /// Arguments handed to the guest for the duration of one call.
-const SCRATCH_BASE: u64 = 0x0000_3000_0000_0000;
+pub(super) const SCRATCH_BASE: u64 = 0x0000_3000_0000_0000;
 const SCRATCH_SIZE: u64 = 32 << 20;
 
-const STACK_BASE: u64 = 0x0000_5000_0000_0000;
-const STACK_SIZE: u64 = 8 << 20;
-const STACK_END: u64 = STACK_BASE + STACK_SIZE;
+pub(super) const STACK_BASE: u64 = 0x0000_5000_0000_0000;
+pub(super) const STACK_SIZE: u64 = 8 << 20;
+pub(super) const STACK_END: u64 = STACK_BASE + STACK_SIZE;
 
-const PAGE_SIZE: u64 = 0x1000;
+pub(super) const PAGE_SIZE: u64 = 0x1000;
 const MAX_OUTPUT: u64 = 16 << 20;
 
 /// Bounds on a single guest call, so a fault inside Apple's code cannot hang
-/// the process.
+/// the process. `0` lets Unicorn chain translated blocks at full JIT speed
+/// while `CALL_TIMEOUT` still guards against runaway execution.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
-const CALL_INSTRUCTION_LIMIT: usize = 100_000_000;
+const CALL_INSTRUCTION_LIMIT: usize = 0;
 
 /// CoreFP entry points the guest reaches through `dlsym`.
-const CORE_EXPORTS: &[&str] = &[
+pub(super) const CORE_EXPORTS: &[&str] = &[
     "_WIn9UJ86JKdV4dM",
     "_X46O5IeS",
     "_YlCJ3lg",
@@ -72,12 +74,6 @@ struct Inner {
 pub struct Machine {
     inner: Mutex<Inner>,
 }
-
-// SAFETY: Unicorn is not thread-safe, and `Inner` owns the only handle to this
-// engine. Every path to it goes through `Machine`'s mutex, so no two threads
-// are ever inside the emulator at once. The shim state is separately locked and
-// only ever touched from a hook running under that same mutex.
-unsafe impl Send for Inner {}
 
 impl Machine {
     pub async fn open(
@@ -231,6 +227,7 @@ impl Inner {
             guest.reg_write(reg::RSP, stack)?;
         }
 
+        let started = Instant::now();
         self.engine.start(
             function,
             RETURN_ADDRESS,
@@ -242,8 +239,17 @@ impl Inner {
         let instruction = guest.reg_read(reg::RIP)?;
 
         if instruction != RETURN_ADDRESS {
+            let elapsed = started.elapsed();
+            if elapsed >= CALL_TIMEOUT {
+                return Err(ClientError::Sap(format!(
+                    "guest timed out at {instruction:#x} after {:.1}s (limit {}s)",
+                    elapsed.as_secs_f64(),
+                    CALL_TIMEOUT.as_secs()
+                )));
+            }
             return Err(ClientError::Sap(format!(
-                "guest stopped unexpectedly at {instruction:#x}"
+                "guest stopped unexpectedly at {instruction:#x} after {:.1}s",
+                elapsed.as_secs_f64()
             )));
         }
 
@@ -484,7 +490,7 @@ impl SapMachine for Machine {
 }
 
 /// The guest expects a 24-byte block: a length followed by the identifier.
-fn hardware_block(hardware_id: &[u8]) -> Result<[u8; 24], ClientError> {
+pub(super) fn hardware_block(hardware_id: &[u8]) -> Result<[u8; 24], ClientError> {
     if hardware_id.is_empty() || hardware_id.len() > 20 {
         return Err(ClientError::Sap(format!(
             "hardware ID must be 1-20 bytes, got {}",

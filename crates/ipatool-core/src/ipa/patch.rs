@@ -2,7 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use tokio_util::sync::CancellationToken;
+
 use crate::api::download::{DownloadItem, Sinf};
+use crate::client::AppleClient;
 use crate::error::IpaError;
 use crate::model::{PackageFormat, Platform};
 
@@ -66,52 +69,237 @@ pub fn validate_ipa_platform_slice(
     Ok(())
 }
 
-/// Validates and patches a completed `.partial` download in place without renaming it:
-/// - [`PackageFormat::Pkg`] (macOS `.pkg`): skips IPA ZIP `sinf`/`iTunesMetadata.plist`
-///   injection completely and returns `Ok(())`.
-/// - [`PackageFormat::Ipa`] (iPhone, iPad, tvOS, visionOS): verifies the `Info.plist` platform
-///   slice and injects `iTunesMetadata.plist` and `SC_Info/*.sinf` in place with zero 2x disk copy.
+/// Validates the `Info.plist` platform slice and injects `iTunesMetadata.plist` and
+/// `SC_Info/*.sinf` into a completed `.ipa.partial` file in place with zero 2x disk copy.
 ///
 /// A wrong platform slice or a corrupt archive deletes `staged_partial_path`. A plain I/O
 /// failure while patching (e.g. a full disk) keeps it, since [`patch_ipa_in_place`] leaves it
 /// resumable: retrying after freeing space needs no re-download.
-pub fn prepare_staged_package(
+fn prepare_staged_ipa(
+    staged_partial_path: &Path,
+    item: &DownloadItem,
+    email: &str,
+    platform: Platform,
+) -> Result<(), IpaError> {
+    if let Err(err) = validate_ipa_platform_slice(staged_partial_path, platform) {
+        if !matches!(err, IpaError::Io(_)) {
+            let _ = std::fs::remove_file(staged_partial_path);
+        }
+        return Err(err);
+    }
+    if let Err(err) = patch_ipa_in_place(staged_partial_path, item, email) {
+        if !matches!(err, IpaError::Io(_)) {
+            let _ = std::fs::remove_file(staged_partial_path);
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Extracts the primary macOS FairPlay `dpInfo` blob from `sinfs`, if present.
+///
+/// Prefers the entry with `id == 0`, falling back to the first non-empty `dpInfo`.
+pub fn mac_dp_info(sinfs: &[Sinf]) -> Option<Vec<u8>> {
+    let primary = sinfs
+        .iter()
+        .find(|s| s.id == 0 && !s.dp_info.is_empty())
+        .or_else(|| sinfs.iter().find(|s| !s.dp_info.is_empty()))?;
+
+    let distinct_others = sinfs
+        .iter()
+        .filter(|s| !s.dp_info.is_empty() && s.dp_info != primary.dp_info)
+        .count();
+    if distinct_others > 0 {
+        tracing::debug!(
+            selected_sinf_id = primary.id,
+            distinct_others,
+            "multiple distinct dpInfo blobs present; using primary entry"
+        );
+    }
+
+    Some(primary.dp_info.clone())
+}
+
+/// Returns the sibling staging path used while streaming macOS `.pkg` decryption
+/// (`<staged_partial_path>.decrypted`).
+pub fn decrypted_stage_path(staged_partial_path: &Path) -> PathBuf {
+    let mut name = staged_partial_path.as_os_str().to_os_string();
+    name.push(".decrypted");
+    PathBuf::from(name)
+}
+
+/// Initializes a [`crate::sap::machine::store_agent::StoreAgent`] if `item` carries
+/// macOS FairPlay `dpInfo`, or returns `Ok(None)` when no `dpInfo` is present.
+pub async fn open_pkg_decrypter(
+    client: &AppleClient,
+    item: &DownloadItem,
+) -> Result<Option<crate::sap::machine::store_agent::StoreAgent>, IpaError> {
+    open_pkg_decrypter_with(
+        client.http(),
+        client.cache_dir(),
+        client.hardware_id(),
+        item,
+    )
+    .await
+}
+
+/// Same as [`open_pkg_decrypter`], taking cloned client fields so callers holding an
+/// `AppleClient` mutex can release the lock before asset downloads or VM boot.
+pub async fn open_pkg_decrypter_with(
+    http: &reqwest::Client,
+    cache_dir: &Path,
+    hardware_id: &[u8],
+    item: &DownloadItem,
+) -> Result<Option<crate::sap::machine::store_agent::StoreAgent>, IpaError> {
+    let Some(dp_info) = mac_dp_info(&item.sinfs) else {
+        return Ok(None);
+    };
+    let agent = crate::sap::open_store_agent(http, cache_dir, hardware_id, &dp_info).await?;
+    Ok(Some(agent))
+}
+
+fn prepare_staged_macos_pkg_with_decrypt<F>(
+    staged_partial_path: &Path,
+    decrypt: Option<F>,
+    cancel: Option<&CancellationToken>,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<(), IpaError>
+where
+    F: FnMut(&mut [u8]) -> Result<(), IpaError>,
+{
+    let Some(mut decrypt_chunk) = decrypt else {
+        return match crate::sap::assets::xar::validate_archive(staged_partial_path) {
+            Ok(()) => Ok(()),
+            Err(IpaError::Io(io_err)) => Err(IpaError::Io(io_err)),
+            Err(err) => Err(IpaError::Other(format!(
+                "download response does not contain dpInfo and package is not a valid XAR .pkg: {err}"
+            ))),
+        };
+    };
+
+    // If a previous run crashed after renaming `.decrypted` onto `.partial` but before
+    // publishing to the final destination, `.partial` is already a valid plaintext XAR:
+    // avoid double-decrypting it into garbage on resume.
+    if crate::sap::assets::xar::validate_archive(staged_partial_path).is_ok() {
+        return Ok(());
+    }
+
+    let total_bytes = std::fs::metadata(staged_partial_path)?.len();
+    let decrypted = decrypted_stage_path(staged_partial_path);
+    let _ = std::fs::remove_file(&decrypted);
+
+    let decrypt_res = (|| -> Result<(), IpaError> {
+        let mut src = std::io::BufReader::new(std::fs::File::open(staged_partial_path)?);
+        let mut dst = std::io::BufWriter::new(std::fs::File::create(&decrypted)?);
+        let mut first_chunk = true;
+        crate::sap::machine::store_agent::decrypt_stream_with(
+            &mut src,
+            &mut dst,
+            cancel,
+            |chunk| {
+                decrypt_chunk(chunk)?;
+                if first_chunk {
+                    first_chunk = false;
+                    crate::sap::assets::xar::validate_header_prefix(chunk, total_bytes).map_err(
+                        |reason| {
+                            IpaError::Other(format!(
+                                "decrypted macOS .pkg failed XAR header validation: {reason}"
+                            ))
+                        },
+                    )?;
+                }
+                Ok(())
+            },
+            |done| {
+                on_progress(done, total_bytes);
+            },
+        )?;
+        dst.flush()?;
+        Ok(())
+    })();
+
+    if let Err(err) = decrypt_res {
+        let _ = std::fs::remove_file(&decrypted);
+        return Err(err);
+    }
+
+    if let Err(err) = crate::sap::assets::xar::validate_archive(&decrypted) {
+        let _ = std::fs::remove_file(&decrypted);
+        return match err {
+            IpaError::Io(io_err) => Err(IpaError::Io(io_err)),
+            other => Err(IpaError::Other(format!(
+                "decrypted macOS .pkg failed XAR validation: {other}"
+            ))),
+        };
+    }
+
+    std::fs::rename(&decrypted, staged_partial_path)?;
+    Ok(())
+}
+
+/// Validates and prepares a completed `.partial` download in place without renaming it
+/// to its final destination path, invoking `on_progress(done, total)` while decrypting
+/// macOS `.pkg` chunks:
+/// - [`PackageFormat::Ipa`]: verifies the `Info.plist` platform slice and injects
+///   `iTunesMetadata.plist` and `SC_Info/*.sinf` in place with zero 2x disk copy.
+/// - [`PackageFormat::Pkg`]: decrypts FairPlay-protected macOS `.pkg` archives (when
+///   `agent` is `Some`) via a sibling `.partial.decrypted` file, validates XAR structure,
+///   and atomically replaces `staged_partial_path` while preserving the original `.partial`
+///   across failures and cancellations.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_staged_package_with_progress(
     staged_partial_path: &Path,
     item: &DownloadItem,
     email: &str,
     platform: Platform,
     format: PackageFormat,
+    agent: Option<crate::sap::machine::store_agent::StoreAgent>,
+    cancel: Option<&CancellationToken>,
+    on_progress: impl FnMut(u64, u64),
 ) -> Result<(), IpaError> {
     match format {
-        PackageFormat::Pkg => Ok(()),
-        PackageFormat::Ipa => {
-            if let Err(err) = validate_ipa_platform_slice(staged_partial_path, platform) {
-                let _ = std::fs::remove_file(staged_partial_path);
-                return Err(err);
+        PackageFormat::Ipa => prepare_staged_ipa(staged_partial_path, item, email, platform),
+        PackageFormat::Pkg => {
+            match agent {
+                Some(mut agent) => prepare_staged_macos_pkg_with_decrypt(
+                    staged_partial_path,
+                    Some(|chunk: &mut [u8]| agent.decrypt_chunk(chunk).map_err(IpaError::from)),
+                    cancel,
+                    on_progress,
+                ),
+                None => prepare_staged_macos_pkg_with_decrypt::<
+                    fn(&mut [u8]) -> Result<(), IpaError>,
+                >(staged_partial_path, None, cancel, on_progress),
             }
-            if let Err(err) = patch_ipa_in_place(staged_partial_path, item, email) {
-                if !matches!(err, IpaError::Io(_)) {
-                    let _ = std::fs::remove_file(staged_partial_path);
-                }
-                return Err(err);
-            }
-            Ok(())
         }
     }
 }
 
-/// Finalizes a completed `.partial` download into `final_dest_path` by running
-/// [`prepare_staged_package`] in place and atomically renaming `staged_partial_path`
-/// onto `final_dest_path`.
-pub fn finalize_downloaded_package(
+/// Finalizes a completed `.partial` download into `final_dest_path` by preparing it in
+/// place via [`prepare_staged_package_with_progress`] and atomically renaming it onto
+/// `final_dest_path`.
+#[allow(clippy::too_many_arguments)]
+pub fn finalize_downloaded_package_with_progress(
     staged_partial_path: &Path,
     final_dest_path: &Path,
     item: &DownloadItem,
     email: &str,
     platform: Platform,
     format: PackageFormat,
+    agent: Option<crate::sap::machine::store_agent::StoreAgent>,
+    cancel: Option<&CancellationToken>,
+    on_progress: impl FnMut(u64, u64),
 ) -> Result<(), IpaError> {
-    prepare_staged_package(staged_partial_path, item, email, platform, format)?;
+    prepare_staged_package_with_progress(
+        staged_partial_path,
+        item,
+        email,
+        platform,
+        format,
+        agent,
+        cancel,
+        on_progress,
+    )?;
     std::fs::rename(staged_partial_path, final_dest_path)?;
     Ok(())
 }
@@ -1211,12 +1399,36 @@ mod tests {
         std::fs::remove_file(&inplace).ok();
     }
 
+    fn build_valid_test_xar(payload: &[u8]) -> Vec<u8> {
+        use flate2::Compression;
+        use flate2::write::ZlibEncoder;
+
+        let toc = format!(
+            r#"<xar><toc><file id="1"><name>Distribution</name><data><offset>0</offset><length>{}</length></data></file></toc></xar>"#,
+            payload.len()
+        );
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(toc.as_bytes()).unwrap();
+        let toc_compressed = encoder.finish().unwrap();
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"xar!");
+        out.extend_from_slice(&28u16.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&(toc_compressed.len() as u64).to_be_bytes());
+        out.extend_from_slice(&(toc.len() as u64).to_be_bytes());
+        out.extend_from_slice(&1u32.to_be_bytes());
+        out.extend_from_slice(&toc_compressed);
+        out.extend_from_slice(payload);
+        out
+    }
+
     #[test]
-    fn finalize_pkg_skips_ipa_zip_patching_and_preserves_raw_bytes() {
+    fn finalize_unencrypted_pkg_validates_xar_and_publishes_without_ipa_patching() {
         let partial = temp_path("macos-raw.pkg.partial");
         let dest = temp_path("macos-final.pkg");
-        let raw_xar_header_and_body = b"xar!\x00\x1c\x00\x01macos-installer-pkg-payload";
-        std::fs::write(&partial, raw_xar_header_and_body).unwrap();
+        let valid_xar = build_valid_test_xar(b"macos-installer-pkg-payload");
+        std::fs::write(&partial, &valid_xar).unwrap();
 
         let item = DownloadItem {
             url: "https://example.invalid/Xcode.pkg".into(),
@@ -1224,18 +1436,21 @@ mod tests {
             metadata: HashMap::new(),
         };
 
-        finalize_downloaded_package(
+        finalize_downloaded_package_with_progress(
             &partial,
             &dest,
             &item,
             "mac@example.com",
             Platform::MacOS,
             PackageFormat::Pkg,
+            None,
+            None,
+            |_, _| {},
         )
         .unwrap();
 
         assert!(!partial.exists());
-        assert_eq!(std::fs::read(&dest).unwrap(), raw_xar_header_and_body);
+        assert_eq!(std::fs::read(&dest).unwrap(), valid_xar);
         std::fs::remove_file(&dest).ok();
     }
 
@@ -1286,13 +1501,16 @@ mod tests {
         let wrong_dest = temp_path("tvos-wrong.ipa");
         write_platform_ipa(&wrong_partial, "iPhoneOS");
 
-        let err = finalize_downloaded_package(
+        let err = finalize_downloaded_package_with_progress(
             &wrong_partial,
             &wrong_dest,
             &item_with_sinfs(vec![sinf(b"sinf-bytes")]),
             "tv@example.com",
             Platform::AppleTV,
             PackageFormat::Ipa,
+            None,
+            None,
+            |_, _| {},
         )
         .unwrap_err();
         assert!(err.to_string().contains("tvOS"));
@@ -1303,13 +1521,16 @@ mod tests {
         let right_dest = temp_path("tvos-right.ipa");
         write_platform_ipa(&right_partial, "AppleTVOS");
 
-        finalize_downloaded_package(
+        finalize_downloaded_package_with_progress(
             &right_partial,
             &right_dest,
             &item_with_sinfs(vec![sinf(b"tv-sinf-bytes")]),
             "tv@example.com",
             Platform::AppleTV,
             PackageFormat::Ipa,
+            None,
+            None,
+            |_, _| {},
         )
         .unwrap();
 
@@ -1323,13 +1544,16 @@ mod tests {
     fn finalize_keeps_partial_on_io_error_and_drops_it_on_corrupt_archive() {
         let item = item_with_sinfs(vec![sinf(b"sinf-bytes")]);
         let finalize = |partial: &Path, dest: &Path| {
-            finalize_downloaded_package(
+            finalize_downloaded_package_with_progress(
                 partial,
                 dest,
                 &item,
                 "user@example.com",
                 Platform::IPhone,
                 PackageFormat::Ipa,
+                None,
+                None,
+                |_, _| {},
             )
         };
 
@@ -1381,12 +1605,15 @@ mod tests {
         std::fs::write(&existing_dest, b"original-finished-package").unwrap();
         write_base_ipa(&partial, None);
 
-        prepare_staged_package(
+        prepare_staged_package_with_progress(
             &partial,
             &item_with_sinfs(vec![sinf(b"staged-sinf")]),
             "user@example.com",
             Platform::IPhone,
             PackageFormat::Ipa,
+            None,
+            None,
+            |_, _| {},
         )
         .unwrap();
 
@@ -1399,5 +1626,218 @@ mod tests {
 
         std::fs::remove_file(&partial).ok();
         std::fs::remove_file(&existing_dest).ok();
+    }
+
+    #[test]
+    fn mac_dp_info_prefers_id_zero_and_tolerates_additional_entries() {
+        assert_eq!(mac_dp_info(&[]), None);
+        assert_eq!(
+            mac_dp_info(&[Sinf {
+                id: 0,
+                sinf: b"ios".to_vec(),
+                dp_info: Vec::new(),
+            }]),
+            None
+        );
+
+        assert_eq!(
+            mac_dp_info(&[
+                Sinf {
+                    id: 1,
+                    sinf: Vec::new(),
+                    dp_info: b"secondary".to_vec(),
+                },
+                Sinf {
+                    id: 0,
+                    sinf: Vec::new(),
+                    dp_info: b"primary".to_vec(),
+                },
+            ]),
+            Some(b"primary".to_vec())
+        );
+
+        // Falls back to the first non-empty entry when no `id == 0` exists.
+        assert_eq!(
+            mac_dp_info(&[
+                Sinf {
+                    id: 2,
+                    sinf: Vec::new(),
+                    dp_info: b"first".to_vec(),
+                },
+                Sinf {
+                    id: 3,
+                    sinf: Vec::new(),
+                    dp_info: b"second".to_vec(),
+                },
+            ]),
+            Some(b"first".to_vec())
+        );
+    }
+
+    #[test]
+    fn prepare_staged_macos_pkg_without_dp_info_rejects_encrypted_bytes_and_keeps_partial() {
+        let partial = temp_path("encrypted-no-dpinfo.pkg.partial");
+        let ciphertext = [0x5B, 0x08, 0x58, 0xAC, 0x61, 0xDD].repeat(8);
+        std::fs::write(&partial, &ciphertext).unwrap();
+
+        let err = prepare_staged_package_with_progress(
+            &partial,
+            &item_with_sinfs(Vec::new()),
+            "mac@example.com",
+            Platform::MacOS,
+            PackageFormat::Pkg,
+            None,
+            None,
+            |_, _| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("dpInfo"), "{err}");
+        assert_eq!(std::fs::read(&partial).unwrap(), ciphertext);
+        std::fs::remove_file(&partial).ok();
+    }
+
+    #[test]
+    fn prepare_staged_macos_pkg_decrypts_stream_and_reports_progress() {
+        let partial = temp_path("decrypt-ok.pkg.partial");
+        let decrypted_stage = decrypted_stage_path(&partial);
+        let plaintext = build_valid_test_xar(&vec![0x42u8; 40_000]);
+        let ciphertext: Vec<u8> = plaintext.iter().map(|b| b ^ 0xA5).collect();
+        std::fs::write(&partial, &ciphertext).unwrap();
+
+        let mut progress = Vec::new();
+        prepare_staged_macos_pkg_with_decrypt(
+            &partial,
+            Some(|chunk: &mut [u8]| {
+                for b in chunk.iter_mut() {
+                    *b ^= 0xA5;
+                }
+                Ok(())
+            }),
+            None,
+            |done, total| progress.push((done, total)),
+        )
+        .unwrap();
+
+        assert!(!decrypted_stage.exists());
+        assert_eq!(std::fs::read(&partial).unwrap(), plaintext);
+        assert_eq!(
+            progress.last().copied(),
+            Some((plaintext.len() as u64, plaintext.len() as u64))
+        );
+        assert!(progress.len() >= 2);
+        std::fs::remove_file(&partial).ok();
+    }
+
+    #[test]
+    fn prepare_staged_macos_pkg_fast_fails_on_first_chunk_and_keeps_partial() {
+        let partial = temp_path("decrypt-bad-key.pkg.partial");
+        let decrypted_stage = decrypted_stage_path(&partial);
+        let ciphertext = vec![0x77u8; 3 * crate::sap::machine::store_agent::STORE_AGENT_CHUNK_SIZE];
+        std::fs::write(&partial, &ciphertext).unwrap();
+
+        let mut chunks_seen = 0usize;
+        let err = prepare_staged_macos_pkg_with_decrypt(
+            &partial,
+            Some(|chunk: &mut [u8]| {
+                chunks_seen += 1;
+                for b in chunk.iter_mut() {
+                    *b ^= 0x11;
+                }
+                Ok(())
+            }),
+            None,
+            |_, _| {},
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("XAR header"), "{err}");
+        assert_eq!(chunks_seen, 1, "must fail fast on the first 32 KiB chunk");
+        assert!(!decrypted_stage.exists());
+        assert_eq!(
+            std::fs::read(&partial).unwrap(),
+            ciphertext,
+            "original .partial must be preserved"
+        );
+        std::fs::remove_file(&partial).ok();
+    }
+
+    #[test]
+    fn prepare_staged_macos_pkg_keeps_partial_on_cancel_and_post_validation_error() {
+        // 1. Cancellation cleans up `.partial.decrypted` and keeps `.partial`.
+        let partial = temp_path("decrypt-cancel.pkg.partial");
+        let decrypted_stage = decrypted_stage_path(&partial);
+        let plaintext = build_valid_test_xar(&vec![0x11u8; 70_000]);
+        let ciphertext: Vec<u8> = plaintext.iter().map(|b| b ^ 0x5A).collect();
+        std::fs::write(&partial, &ciphertext).unwrap();
+
+        let cancel = CancellationToken::new();
+        let err = prepare_staged_macos_pkg_with_decrypt(
+            &partial,
+            Some(|chunk: &mut [u8]| {
+                for b in chunk.iter_mut() {
+                    *b ^= 0x5A;
+                }
+                cancel.cancel();
+                Ok(())
+            }),
+            Some(&cancel),
+            |_, _| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        assert!(!decrypted_stage.exists());
+        assert_eq!(std::fs::read(&partial).unwrap(), ciphertext);
+        std::fs::remove_file(&partial).ok();
+
+        // 2. Post-stream XAR validation failure (valid header, truncated heap) keeps `.partial`.
+        let trunc_partial = temp_path("decrypt-truncated.pkg.partial");
+        let trunc_decrypted = decrypted_stage_path(&trunc_partial);
+        let full_xar = build_valid_test_xar(&vec![0x22u8; 4096]);
+        let truncated_plain = &full_xar[..full_xar.len() - 1024];
+        let truncated_cipher: Vec<u8> = truncated_plain.iter().map(|b| b ^ 0x33).collect();
+        std::fs::write(&trunc_partial, &truncated_cipher).unwrap();
+
+        let err = prepare_staged_macos_pkg_with_decrypt(
+            &trunc_partial,
+            Some(|chunk: &mut [u8]| {
+                for b in chunk.iter_mut() {
+                    *b ^= 0x33;
+                }
+                Ok(())
+            }),
+            None,
+            |_, _| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("XAR validation"), "{err}");
+        assert!(!trunc_decrypted.exists());
+        assert_eq!(std::fs::read(&trunc_partial).unwrap(), truncated_cipher);
+        std::fs::remove_file(&trunc_partial).ok();
+    }
+
+    #[test]
+    fn prepare_staged_macos_pkg_skips_redecrypt_when_partial_is_already_plaintext_xar() {
+        let partial = temp_path("already-plaintext.pkg.partial");
+        let plaintext = build_valid_test_xar(b"already-decrypted-before-crash");
+        std::fs::write(&partial, &plaintext).unwrap();
+
+        let mut calls = 0usize;
+        prepare_staged_macos_pkg_with_decrypt(
+            &partial,
+            Some(|_chunk: &mut [u8]| {
+                calls += 1;
+                Ok(())
+            }),
+            None,
+            |_, _| {},
+        )
+        .unwrap();
+
+        assert_eq!(
+            calls, 0,
+            "already-valid plaintext XAR must not be decrypted again"
+        );
+        assert_eq!(std::fs::read(&partial).unwrap(), plaintext);
+        std::fs::remove_file(&partial).ok();
     }
 }
