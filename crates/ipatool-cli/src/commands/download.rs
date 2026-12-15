@@ -11,7 +11,8 @@ use ipatool_core::model::storefront::country_code_from_store_front;
 use ipatool_core::model::{Account, PackageFormat, Platform};
 
 use super::{
-    app_not_found_error, is_empty_song_list_error, reauth_or_fail, version_not_found_error,
+    app_not_found_error, is_empty_song_list_error, purchase_with_recovery, reauth_or_fail,
+    version_not_found_error,
 };
 
 const MAX_ATTEMPTS: u32 = 3;
@@ -23,6 +24,7 @@ pub async fn download(
     version_id: Option<&str>,
     output: Option<PathBuf>,
     do_purchase: bool,
+    accept_terms: bool,
     platform: Platform,
     account: &Account,
 ) -> Result<()> {
@@ -76,7 +78,14 @@ pub async fn download(
             Err(e) if e.is_license_not_found() && do_purchase && !purchase_attempted => {
                 last_download_error = Some(e.to_string());
                 eprintln!("License not found, purchasing...");
-                purchase_for_download(client, resolved_app_id, platform, &mut account).await?;
+                purchase_with_recovery(
+                    client,
+                    resolved_app_id,
+                    platform,
+                    &mut account,
+                    accept_terms,
+                )
+                .await?;
                 purchase_attempted = true;
                 eprintln!("Purchase successful");
             }
@@ -259,26 +268,6 @@ fn staging_path(output: Option<&Path>, filename: &str, version_id: &str) -> Path
     match output {
         Some(dest) => PathBuf::from(format!("{}.{version_id}.partial", dest.display())),
         None => PathBuf::from(format!("{filename}.partial")),
-    }
-}
-
-async fn purchase_for_download(
-    client: &AppleClient,
-    app_id: i64,
-    platform: Platform,
-    account: &mut Account,
-) -> Result<()> {
-    match api::purchase::purchase_with_platform(client, app_id, account, platform).await {
-        Ok(()) => Ok(()),
-        Err(e) if e.is_token_expired() => {
-            eprintln!("Token expired during purchase, re-authenticating...");
-            *account = reauth_or_fail(client, account).await?;
-            api::purchase::purchase_with_platform(client, app_id, account, platform)
-                .await
-                .context("purchase failed after re-auth")
-        }
-        Err(e) if e.is_license_already_exists() => Ok(()),
-        Err(e) => Err(e).context("purchase failed"),
     }
 }
 

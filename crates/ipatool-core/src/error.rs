@@ -10,6 +10,8 @@ pub enum StoreError {
     PasswordTokenRejected(String),
     #[error("sign-in required")]
     SignInRequired,
+    #[error("Apple requires accepting the updated App Store terms")]
+    TermsAcceptanceRequired,
     #[error("license not found")]
     LicenseNotFound,
     #[error("temporarily unavailable")]
@@ -41,6 +43,7 @@ impl StoreError {
                     .to_string(),
             ),
             "2034" => Self::PasswordTokenExpired,
+            "3038" => Self::TermsAcceptanceRequired,
             "2042" => Self::SignInRequired,
             "9610" => Self::LicenseNotFound,
             // TODO: substring matching on customerMessage is locale-dependent; find a more stable signal
@@ -150,6 +153,10 @@ impl ClientError {
 
     pub fn is_license_already_exists(&self) -> bool {
         matches!(self, Self::Store(StoreError::LicenseAlreadyExists))
+    }
+
+    pub fn is_terms_acceptance_required(&self) -> bool {
+        matches!(self, Self::Store(StoreError::TermsAcceptanceRequired))
     }
 }
 
