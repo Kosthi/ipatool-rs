@@ -15,12 +15,14 @@
   <a href="https://github.com/Kosthi/ipatool-rs/releases"><img src="https://img.shields.io/github/downloads/Kosthi/ipatool-rs/total?label=Downloads" alt="GitHub Downloads"></a>
   <a href="https://github.com/Kosthi/ipatool-rs/actions/workflows/ci.yml"><img src="https://github.com/Kosthi/ipatool-rs/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://opensource.org/licenses/MIT"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
+  <a href="https://altdirect.app/?url=https://github.com/Kosthi/ipatool-rs/releases/latest/download/altstore-source.json&amp;r=sidestore"><img src="https://img.shields.io/badge/iOS-Add%20to%20SideStore-8E5FF5" alt="Add to SideStore"></a>
   <a href="https://t.me/ipatool_rs"><img src="https://img.shields.io/badge/Telegram-Join%20Chat-26A5E4?logo=telegram&logoColor=white" alt="Telegram Group"></a>
   <a href="https://star-history.com/#Kosthi/ipatool-rs&Date"><img src="https://img.shields.io/github/stars/Kosthi/ipatool-rs?style=flat&label=Stars" alt="GitHub Stars"></a>
 </p>
 
 <p align="center">
   <a href="#quickstart">Quickstart</a> ·
+  <a href="#ios-app-no-jit">iOS App</a> ·
   <a href="#installation">Installation</a> ·
   <a href="#usage">Usage</a> ·
   <a href="#migrating-from-majdipatool">Migrating from ipatool</a> ·
@@ -89,7 +91,8 @@ While upstream Go [ipatool](https://github.com/majd/ipatool) has also been updat
 | **Apple ID auth, 2FA & `X-Apple-AMD`** | ✅ Supported | ✅ Supported (with auto re-auth on expired token) |
 | **Historical versions & Range resume** | ✅ Supported | ✅ Supported (`version list`, `--version-id`, Range resume) |
 | **Wireless LAN QR OTA install** | ❌ Not available | ✅ Built-in single-port HTTP/HTTPS `itms-services://` server + terminal QR code (`ipatool install` / TUI `i`) |
-| **Credential storage** | Native OS keychain | ✅ Native OS keychain (macOS / Linux / Windows) |
+| **Native iOS app (No-JIT)** | ❌ Desktop CLI only | ✅ Standalone SwiftUI `ipatool-ios.ipa` (Unicorn-TCI, no jailbreak / no JIT, loopback OTA & TrollStore) |
+| **Credential storage** | Native OS keychain | ✅ Native OS keychain (macOS / Linux / Windows / iOS) |
 | **Reusable core library** | Go internal/pkg modules | ✅ Standalone async `ipatool-core` crate (`tokio` + `rustls`) |
 | **Scope** | Multi-platform packages (incl. macOS `.pkg`) + MCP | Lightweight TUI & CLI for iPhone, iPad, tvOS, and visionOS `.ipa` plus macOS `.pkg` |
 
@@ -102,6 +105,7 @@ While upstream Go [ipatool](https://github.com/majd/ipatool) has also been updat
 - **Zero-recompression IPA patching**: Injects purchase metadata (`iTunesMetadata.plist`) and SINF authorization data by copying compressed ZIP streams directly without re-deflating the app payload.
 - **Resilient downloads & sessions**: Packages stream into a `.partial` file. Network drops are retried automatically with HTTP `Range` resume, exponential backoff, and a fresh signed CDN URL when the old one expires. An interrupted download continues from the saved bytes when you run the same `ipatool download` again or press `r` in the TUI. Expired sessions are renewed automatically from stored credentials.
 - **Wireless LAN QR OTA install**: Spin up a local single-port HTTP/HTTPS `itms-services://` server and render a scannable QR code directly in `ratatui` (press `i` on a search result or a finished download) or via `ipatool install <app.ipa>` to install IPAs onto an iPhone/iPad over Wi-Fi without cables.
+- **Native No-JIT iOS app**: Self-contained SwiftUI client (`ipatool-ios.ipa`) powered by an embedded Unicorn-TCI interpreter — runs directly on iPhone and iPad with no jailbreak, no JIT, and no computer pairing, supporting 5-platform search/download, historical downgrade, resumable downloads, and on-device loopback `127.0.0.1` OTA or TrollStore install.
 - **Script-friendly CLI**: Structured `--format json` output and `--non-interactive` mode for headless environments.
 
 ## Installation
@@ -155,8 +159,32 @@ Download archives directly from [GitHub Releases](https://github.com/Kosthi/ipat
 | macOS Intel | `ipatool-rs-x86_64-apple-darwin.tar.xz` | Extract and place `ipatool` on your `PATH`. |
 | Linux x64 | `ipatool-rs-x86_64-unknown-linux-gnu.tar.xz` | Extract and place `ipatool` on your `PATH`. |
 | Linux ARM64 | `ipatool-rs-aarch64-unknown-linux-gnu.tar.xz` | Extract and place `ipatool` on your `PATH`. |
+| iOS 15+ (arm64) | `ipatool-ios.ipa` | Install with LiveContainer, SideStore, AltStore, Sideloadly, TrollStore, or PlayCover (see below). |
 
 Each release includes per-asset `.sha256` checksums and a unified `sha256.sum`.
+
+### iOS App (No-JIT)
+
+Install `ipatool` directly on iPhone or iPad (~4.5 MB, English & Simplified Chinese) — **no jailbreak, no JIT, and no computer pairing required**:
+
+<p>
+  <a href="https://altdirect.app/?url=https://github.com/Kosthi/ipatool-rs/releases/latest/download/altstore-source.json&amp;r=sidestore"><img src="https://img.shields.io/badge/Add%20to-SideStore-8E5FF5?style=for-the-badge" alt="Add to SideStore"></a>
+  <a href="https://altdirect.app/?url=https://github.com/Kosthi/ipatool-rs/releases/latest/download/altstore-source.json"><img src="https://img.shields.io/badge/Add%20to-AltStore%20%2F%20LiveContainer%20%2F%20Feather-1A73ED?style=for-the-badge" alt="Add to AltStore / LiveContainer / Feather"></a>
+  <a href="https://github.com/Kosthi/ipatool-rs/releases/latest/download/ipatool-ios.ipa"><img src="https://img.shields.io/badge/Download-ipatool--ios.ipa-2EA44F?style=for-the-badge" alt="Download ipatool-ios.ipa"></a>
+</p>
+
+Or paste the official source URL manually into **SideStore**, **AltStore Classic**, **LiveContainer**, **Feather**, **StikStore**, or **TrollApps** to receive automatic updates:
+
+```text
+https://github.com/Kosthi/ipatool-rs/releases/latest/download/altstore-source.json
+```
+
+- **SideStore / AltStore / Feather / Sideloadly**: Tap **Add to SideStore** above (or paste the source URL) for one-tap install and updates, or sideload `ipatool-ios.ipa` directly.
+- **LiveContainer** *(recommended, uses 0 free App ID slots)*: Add the source URL or import `ipatool-ios.ipa` directly without enabling JIT.
+- **TrollStore** *(iOS 14.0–17.0)*: Install `ipatool-ios.ipa` directly for zero-CA one-tap installation.
+- **Apple Silicon Mac**: Drag `ipatool-ios.ipa` into **PlayCover** (disable Keymapping/PlayTools in settings).
+
+On first login, the iOS app downloads ~35 MB of Apple signing assets once and caches them locally (Unicorn-TCI is statically linked inside the app). To build the `.ipa` from source on macOS with Xcode, Rust (`aarch64-apple-ios`), CMake, and XcodeGen installed, run `./scripts/build-ios-ipa.sh`.
 
 ### Build From Source
 
@@ -332,6 +360,9 @@ To remove the CA from the iPhone later: **Settings → General → VPN & Device 
 ipatool-rs/
 |-- Cargo.toml                  # Workspace root
 |-- media/                      # README logo and TUI demo assets
+|-- ios/                        # SwiftUI iOS 15+ client (XcodeGen, EN/zh-Hans)
+|-- patches/                    # Unicorn 2.1.4 zero-JIT TCI patch for iOS
+|-- scripts/                    # iOS Unicorn-TCI & ad-hoc IPA build scripts
 `-- crates/
     |-- ipatool-core/           # Reusable library crate
     |   `-- src/
@@ -345,12 +376,13 @@ ipatool-rs/
     |       |-- error.rs        # Structured error hierarchy
     |       |-- credential.rs   # Native OS keychain storage
     |       `-- guid.rs         # Device GUID generation
-    `-- ipatool-cli/            # Binary crate (`ipatool`)
-        `-- src/
-            |-- main.rs         # CLI entry point & clap definitions
-            |-- output.rs       # Text / JSON formatters
-            |-- tui/            # Interactive ratatui terminal UI
-            `-- commands/       # Subcommand handlers
+    |-- ipatool-cli/            # Binary crate (`ipatool`)
+    |   `-- src/
+    |       |-- main.rs         # CLI entry point & clap definitions
+    |       |-- output.rs       # Text / JSON formatters
+    |       |-- tui/            # Interactive ratatui terminal UI
+    |       `-- commands/       # Subcommand handlers
+    `-- ipatool-ffi/            # UniFFI bindings crate for the SwiftUI iOS client
 ```
 
 ## FAQ

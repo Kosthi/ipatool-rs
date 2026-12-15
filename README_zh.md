@@ -15,12 +15,14 @@
   <a href="https://github.com/Kosthi/ipatool-rs/releases"><img src="https://img.shields.io/github/downloads/Kosthi/ipatool-rs/total?label=Downloads" alt="GitHub Downloads"></a>
   <a href="https://github.com/Kosthi/ipatool-rs/actions/workflows/ci.yml"><img src="https://github.com/Kosthi/ipatool-rs/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://opensource.org/licenses/MIT"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
+  <a href="https://altdirect.app/?url=https://github.com/Kosthi/ipatool-rs/releases/latest/download/altstore-source.json&amp;r=sidestore"><img src="https://img.shields.io/badge/iOS-%E4%B8%80%E9%94%AE%E6%B7%BB%E5%8A%A0%20SideStore-8E5FF5" alt="一键添加到 SideStore"></a>
   <a href="https://t.me/ipatool_rs"><img src="https://img.shields.io/badge/Telegram-Join%20Chat-26A5E4?logo=telegram&logoColor=white" alt="Telegram Group"></a>
   <a href="https://star-history.com/#Kosthi/ipatool-rs&Date"><img src="https://img.shields.io/github/stars/Kosthi/ipatool-rs?style=flat&label=Stars" alt="GitHub Stars"></a>
 </p>
 
 <p align="center">
   <a href="#快速开始">快速开始</a> ·
+  <a href="#ios-客户端免-jit">iOS 客户端</a> ·
   <a href="#安装">安装</a> ·
   <a href="#使用说明">使用说明</a> ·
   <a href="#从-majdipatool-迁移">从 ipatool 迁移</a> ·
@@ -89,7 +91,8 @@ ipatool download -b com.tencent.xin --version-id 865432100
 | **Apple ID 认证、2FA 与 `X-Apple-AMD`** | ✅ 支持 | ✅ 支持（内置过期 Token 自动重认证） |
 | **历史旧版本查询与断点续传** | ✅ 支持 | ✅ 支持（`version list`、`--version-id`、Range 续传） |
 | **局域网扫码无线安装（OTA）** | ❌ 不支持 | ✅ 内置单端口 HTTP/HTTPS `itms-services://` 服务与终端二维码（`ipatool install` / TUI 按 `i`） |
-| **凭证安全存储** | 原生系统钥匙串 | ✅ 原生系统钥匙串（macOS / Linux / Windows） |
+| **免 JIT 原生 iOS 客户端** | ❌ 仅桌面端 CLI | ✅ 独立 SwiftUI `ipatool-ios.ipa`（Unicorn-TCI 免越狱免 JIT，支持回环 OTA 与 TrollStore） |
+| **凭证安全存储** | 原生系统钥匙串 | ✅ 原生系统钥匙串（macOS / Linux / Windows / iOS） |
 | **可复用核心库** | Go 仓库内部包 | ✅ 独立的异步 `ipatool-core` Crate（`tokio` + `rustls`） |
 | **功能定位** | 多平台包（含 macOS `.pkg`）+ MCP | 极致轻量、高性能的 TUI & CLI，支持 iPhone、iPad、tvOS、visionOS `.ipa` 与 macOS `.pkg` |
 
@@ -102,6 +105,7 @@ ipatool download -b com.tencent.xin --version-id 865432100
 - **零重压缩 IPA 修补**：注入购买元数据（`iTunesMetadata.plist`）与 `SC_Info/*.sinf` 授权信息时直接透传原始 ZIP 压缩流，不对数 GB 应用主体做二次解压重编码。
 - **稳健的下载与会话恢复**：应用包先流式写入 `.partial` 文件；网络中断时自动通过 HTTP `Range` 断点续传，配合指数退避重试，并在签名 CDN 链接过期时自动换取新链接。下载中断后，再次运行相同的 `ipatool download` 命令或在 TUI 中按 `r`，即可从已保存的进度继续；过期会话会使用已存凭证自动续期。
 - **局域网二维码无线安装（OTA）**：内置单端口 HTTP+HTTPS 自签名 `itms-services://` 服务，在 TUI 搜索结果或下载完成项上按 `i` 或运行 `ipatool install <app.ipa>` 即可直接在终端渲染二维码，iPhone / iPad 相机一扫即可隔空无线安装（引导页支持中英双语自动识别与切换）。
+- **免 JIT 原生 iOS 客户端**：基于内嵌 Unicorn-TCI 解释器的自包含 SwiftUI 客户端（`ipatool-ios.ipa`），无需越狱、无需开启 JIT、无需电脑配对即可直接在 iPhone / iPad 上运行，支持 5 平台搜索与下载、历史旧版降级、断点续传，以及本机 `127.0.0.1` 回环 OTA 或 TrollStore 一键安装。
 - **自动化友好**：内置 `--format json` 结构化输出与 `--non-interactive` 无交互模式。
 
 ## 安装
@@ -155,8 +159,32 @@ mise use -g "ubi:Kosthi/ipatool-rs[exe=ipatool]"
 | macOS Intel | `ipatool-rs-x86_64-apple-darwin.tar.xz` | 解压并将 `ipatool` 放入 `PATH`。 |
 | Linux x64 | `ipatool-rs-x86_64-unknown-linux-gnu.tar.xz` | 解压并将 `ipatool` 放入 `PATH`。 |
 | Linux ARM64 | `ipatool-rs-aarch64-unknown-linux-gnu.tar.xz` | 解压并将 `ipatool` 放入 `PATH`。 |
+| iOS 15+ (arm64) | `ipatool-ios.ipa` | 通过 LiveContainer、SideStore、AltStore、Sideloadly、TrollStore 或 PlayCover 安装（见下方说明）。 |
 
 每次发布均附带单文件 `.sha256` 校验值与汇总的 `sha256.sum`。
+
+### iOS 客户端（免 JIT）
+
+直接在 iPhone / iPad 上安装 `ipatool`（约 4.5 MB，内置中英双语），**无需越狱、无需 JIT、无需电脑配对**：
+
+<p>
+  <a href="https://altdirect.app/?url=https://github.com/Kosthi/ipatool-rs/releases/latest/download/altstore-source.json&amp;r=sidestore"><img src="https://img.shields.io/badge/%E4%B8%80%E9%94%AE%E6%B7%BB%E5%8A%A0-SideStore-8E5FF5?style=for-the-badge" alt="一键添加到 SideStore"></a>
+  <a href="https://altdirect.app/?url=https://github.com/Kosthi/ipatool-rs/releases/latest/download/altstore-source.json"><img src="https://img.shields.io/badge/%E4%B8%80%E9%94%AE%E6%B7%BB%E5%8A%A0-AltStore%20%2F%20LiveContainer%20%2F%20Feather-1A73ED?style=for-the-badge" alt="一键添加到 AltStore / LiveContainer / Feather"></a>
+  <a href="https://github.com/Kosthi/ipatool-rs/releases/latest/download/ipatool-ios.ipa"><img src="https://img.shields.io/badge/%E7%9B%B4%E6%8E%A5%E4%B8%8B%E8%BD%BD-ipatool--ios.ipa-2EA44F?style=for-the-badge" alt="直接下载 ipatool-ios.ipa"></a>
+</p>
+
+也可手动复制官方软件源地址，在 **SideStore**、**AltStore Classic**、**LiveContainer**、**Feather**、**StikStore** 或 **TrollApps** 中订阅，后续新版本可直接检测更新：
+
+```text
+https://github.com/Kosthi/ipatool-rs/releases/latest/download/altstore-source.json
+```
+
+- **SideStore / AltStore / Feather / Sideloadly**：手机上直接点击上方「一键添加 SideStore」（或手动粘贴软件源 URL）即可导入并追踪更新，也可直接侧载 `ipatool-ios.ipa`。
+- **LiveContainer** *（推荐，不占免费 Apple ID 的 3 个 App 额度）*：添加软件源或直接导入 `ipatool-ios.ipa`，无需开启 JIT。
+- **TrollStore** *（iOS 14.0–17.0）*：直接安装 `ipatool-ios.ipa`，下载官方 IPA 后可免装根证书一键直装。
+- **Apple Silicon Mac**：直接拖入 **PlayCover** 运行（建议在设置中关闭键位映射 / PlayTools）。
+
+首次登录会一次性拉取约 35 MB Apple 签名组件并缓存在本机（Unicorn-TCI 已静态链接在应用内）。如需在 macOS 上从源码自行构建 `.ipa`，安装 Xcode、Rust（`aarch64-apple-ios`）、CMake 与 XcodeGen 后执行 `./scripts/build-ios-ipa.sh` 即可。
 
 ### 从源码编译
 
@@ -332,6 +360,9 @@ ipatool install ./app.ipa --host 192.168.1.50 --port 8443
 ipatool-rs/
 |-- Cargo.toml                  # Workspace 根配置
 |-- media/                      # README Logo 与 TUI 演示资源
+|-- ios/                        # SwiftUI iOS 15+ 客户端（XcodeGen，中英双语）
+|-- patches/                    # 面向 iOS 的 Unicorn 2.1.4 免 JIT TCI 补丁
+|-- scripts/                    # iOS Unicorn-TCI 与自签名 IPA 构建脚本
 `-- crates/
     |-- ipatool-core/           # 核心库 Crate
     |   `-- src/
@@ -345,12 +376,13 @@ ipatool-rs/
     |       |-- error.rs        # 结构化错误定义
     |       |-- credential.rs   # 原生系统钥匙串存储
     |       `-- guid.rs         # 设备 GUID 生成
-    `-- ipatool-cli/            # 命令行与 TUI 二进制 Crate (`ipatool`)
-        `-- src/
-            |-- main.rs         # 程序入口与 clap 参数解析
-            |-- output.rs       # 文本 / JSON 格式化输出
-            |-- tui/            # 交互式 ratatui 终端界面
-            `-- commands/       # 各子命令实现
+    |-- ipatool-cli/            # 命令行与 TUI 二进制 Crate (`ipatool`)
+    |   `-- src/
+    |       |-- main.rs         # 程序入口与 clap 参数解析
+    |       |-- output.rs       # 文本 / JSON 格式化输出
+    |       |-- tui/            # 交互式 ratatui 终端界面
+    |       `-- commands/       # 各子命令实现
+    `-- ipatool-ffi/            # 面向 SwiftUI iOS 客户端的 UniFFI 绑定 Crate
 ```
 
 ## 常见问题
