@@ -61,6 +61,7 @@ protect_breaking_commits = false
 filter_commits = false
 topo_order = false
 sort_commits = "newest"
+tag_pattern = "v[0-9].*"
 
 commit_preprocessors = [
     { pattern = '\((\w+\s)?#([0-9]+)\)', replace = "([#${2}](https://github.com/Kosthi/ipatool-rs/issues/${2}))" },
