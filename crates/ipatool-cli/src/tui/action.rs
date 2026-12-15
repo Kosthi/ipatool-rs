@@ -139,11 +139,14 @@ pub enum Action {
     AccountRefreshed(Account),
 
     Purchase {
-        app_id: i64,
-        app_name: String,
+        app: App,
         platform: Platform,
     },
-    PurchaseSuccess(String),
+    LicenseAcquired {
+        app: App,
+        platform: Platform,
+        announce_purchase: bool,
+    },
     PurchaseError(String),
 
     ShowPopup(String),

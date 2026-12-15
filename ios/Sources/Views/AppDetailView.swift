@@ -422,9 +422,11 @@ struct AppDetailView: View {
         isClaimingLicense = true
         Task {
             do {
-                try await core.purchaseLicense(appId: app.id, platform: app.platform)
+                let currentApp = app
+                try await core.purchaseLicense(appId: currentApp.id, platform: currentApp.platform)
                 isClaimingLicense = false
-                store.alertMessage = L10n.fmt("detail.license_claimed_message", app.name)
+                store.recordNewlyPurchasedApp(app: currentApp)
+                store.alertMessage = L10n.fmt("detail.license_claimed_message", currentApp.name)
             } catch {
                 isClaimingLicense = false
                 store.alertMessage = Formatters.friendlyError(error)
@@ -444,13 +446,18 @@ struct AppDetailView: View {
 
         Task {
             do {
+                let currentApp = app
+                let shouldAutoPurchase = !isPurchasedLibraryItem && currentApp.price <= 0
                 let out = try await core.listVersions(
-                    appId: app.id,
-                    platform: app.platform,
-                    autoPurchase: app.price <= 0
+                    appId: currentApp.id,
+                    platform: currentApp.platform,
+                    autoPurchase: shouldAutoPurchase
                 )
                 versionList = out
                 isLoadingVersions = false
+                if shouldAutoPurchase {
+                    store.recordOwnedIfMissing(app: currentApp)
+                }
             } catch {
                 versionError = Formatters.friendlyError(error)
                 isLoadingVersions = false

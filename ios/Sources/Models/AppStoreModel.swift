@@ -29,6 +29,7 @@ struct ActiveDownloadTask: Identifiable {
     /// The staging file and build reported by `FfiDownloadStage.resolved`.
     var resolvedPartialPath: String?
     var resolvedExternalVersionId: String?
+    var didPurchaseLicense: Bool = false
 
     /// Stopped (paused or failed) with its partial data kept for Resume.
     var isResumable: Bool {
@@ -70,6 +71,7 @@ final class AppStoreModel: ObservableObject {
     @Published var purchasedApps: [FfiPurchasedApp] = []
     @Published var isLoadingPurchases: Bool = false
     @Published var hasLoadedPurchases: Bool = false
+    @Published var purchasesNeedsRefresh: Bool = false
     @Published var purchasesError: String?
     @Published var cacheBytes: UInt64 = 0
     @Published var otaCaFingerprint: String = ""
@@ -80,6 +82,7 @@ final class AppStoreModel: ObservableObject {
     private var downloadTaskSeq: UInt64 = 0
     private var purchasesTask: Task<Void, Never>?
     private var purchasesSeq: UInt64 = 0
+    private var sessionPurchasedApps: [FfiPurchasedApp] = []
 
     static let popularCountryCodes: [String] = [
         "US", "CN", "HK", "TW", "JP", "KR", "SG", "GB", "DE", "FR", "CA", "AU",
@@ -170,9 +173,78 @@ final class AppStoreModel: ObservableObject {
         purchasesTask = nil
         purchasesSeq &+= 1
         purchasedApps = []
+        sessionPurchasedApps = []
         isLoadingPurchases = false
         hasLoadedPurchases = false
+        purchasesNeedsRefresh = false
         purchasesError = nil
+    }
+
+    func recordNewlyPurchasedApp(app: FfiApp) {
+        recordNewlyPurchasedApp(
+            id: app.id,
+            bundleId: app.bundleId,
+            name: app.name,
+            version: app.version,
+            platform: app.platform
+        )
+    }
+
+    /// Records an app as newly purchased only if it is not already in the loaded library
+    /// (used when `listVersions(autoPurchase: true)` may have auto-claimed an unowned free app).
+    func recordOwnedIfMissing(app: FfiApp) {
+        if let idx = purchasedApps.firstIndex(where: { $0.id == app.id }) {
+            if !purchasedApps[idx].platforms.contains(app.platform) {
+                purchasedApps[idx].platforms.append(app.platform)
+                purchasesNeedsRefresh = true
+            }
+            return
+        }
+        recordNewlyPurchasedApp(app: app)
+    }
+
+    private func recordNewlyPurchasedApp(
+        id: Int64,
+        bundleId: String,
+        name: String,
+        version: String?,
+        platform: FfiPlatform
+    ) {
+        let now = Date()
+        let unix = Int64(now.timeIntervalSince1970)
+        let iso = ISO8601DateFormatter().string(from: now)
+        let entry = FfiPurchasedApp(
+            id: id,
+            bundleId: bundleId,
+            name: name,
+            version: version,
+            purchaseDate: iso,
+            purchaseDateUnix: unix,
+            platforms: [platform],
+            defaultPlatform: platform
+        )
+
+        Self.upsertPurchasedEntry(&sessionPurchasedApps, entry: entry)
+        if hasLoadedPurchases {
+            Self.upsertPurchasedEntry(&purchasedApps, entry: entry)
+        }
+        purchasesNeedsRefresh = true
+        if selectedTab == .library && !isLoadingPurchases {
+            loadPurchasedApps(forceRefresh: true)
+        }
+    }
+
+    private static func upsertPurchasedEntry(_ list: inout [FfiPurchasedApp], entry: FfiPurchasedApp) {
+        if let idx = list.firstIndex(where: { $0.id == entry.id }) {
+            for plat in entry.platforms where !list[idx].platforms.contains(plat) {
+                list[idx].platforms.append(plat)
+            }
+            if list[idx].version == nil, let ver = entry.version {
+                list[idx].version = ver
+            }
+        } else {
+            list.insert(entry, at: 0)
+        }
     }
 
     func loadPurchasedApps(forceRefresh: Bool = false) {
@@ -184,7 +256,10 @@ final class AppStoreModel: ObservableObject {
             purchasesError = L10n.tr("error.not_authenticated")
             return
         }
-        if !forceRefresh && (isLoadingPurchases || hasLoadedPurchases) {
+        if !forceRefresh && !purchasesNeedsRefresh && (isLoadingPurchases || hasLoadedPurchases) {
+            return
+        }
+        if isLoadingPurchases && !forceRefresh {
             return
         }
         purchasesTask?.cancel()
@@ -206,11 +281,21 @@ final class AppStoreModel: ObservableObject {
         purchasesSeq &+= 1
         let seq = purchasesSeq
         isLoadingPurchases = true
+        purchasesNeedsRefresh = false
         purchasesError = nil
 
         do {
-            let items = try await core.listPurchasedApps()
+            var items = try await core.listPurchasedApps()
             guard seq == purchasesSeq, !Task.isCancelled else { return }
+            for local in sessionPurchasedApps.reversed() {
+                if let idx = items.firstIndex(where: { $0.id == local.id }) {
+                    for plat in local.platforms where !items[idx].platforms.contains(plat) {
+                        items[idx].platforms.append(plat)
+                    }
+                } else {
+                    items.insert(local, at: 0)
+                }
+            }
             purchasedApps = items
             hasLoadedPurchases = true
             isLoadingPurchases = false
@@ -421,6 +506,17 @@ final class AppStoreModel: ObservableObject {
         if case let .resolved(externalVersionId, partialPath) = stage {
             activeDownloads[idx].resolvedExternalVersionId = externalVersionId
             activeDownloads[idx].resolvedPartialPath = partialPath
+            if activeDownloads[idx].didPurchaseLicense {
+                activeDownloads[idx].didPurchaseLicense = false
+                let snap = activeDownloads[idx]
+                recordNewlyPurchasedApp(
+                    id: snap.appId,
+                    bundleId: snap.bundleId,
+                    name: snap.appName,
+                    version: nil,
+                    platform: snap.platform
+                )
+            }
             return
         }
         // Progress delivered after a pause or failure must not overwrite it.
@@ -432,6 +528,7 @@ final class AppStoreModel: ObservableObject {
             activeDownloads[idx].isRetrying = false
             activeDownloads[idx].stageText = L10n.tr("download.stage.preparing")
         case .purchasingLicense:
+            activeDownloads[idx].didPurchaseLicense = true
             activeDownloads[idx].isRetrying = false
             activeDownloads[idx].stageText = L10n.tr("download.stage.purchasing_license")
         case let .downloading(receivedBytes, totalBytes, bytesPerSec):

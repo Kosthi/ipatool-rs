@@ -72,6 +72,21 @@ impl PurchasedApp {
         self.platforms.first().copied().unwrap_or(Platform::IPhone)
     }
 
+    /// Constructs a local [`PurchasedApp`] snapshot stamped with the current UTC time
+    /// when a license is newly claimed in a client session.
+    pub fn from_newly_purchased(app: &App, platform: Platform) -> Self {
+        let now = OffsetDateTime::now_utc();
+        Self {
+            id: app.id,
+            bundle_id: app.bundle_id.clone(),
+            name: app.name.clone(),
+            version: app.version.clone(),
+            purchase_date: Some(format_iso8601_utc(now)),
+            purchase_date_unix: Some(now.unix_timestamp()),
+            platforms: vec![platform],
+        }
+    }
+
     /// Converts this purchased record into a core [`App`] suitable for download
     /// and version-history flows without requiring a public storefront lookup.
     pub fn to_app(&self) -> App {

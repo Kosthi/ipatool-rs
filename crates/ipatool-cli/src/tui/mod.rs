@@ -147,9 +147,9 @@ async fn process_action(app: &mut App_, action: Action) {
             app.active_tab = tab;
             if tab == ActiveTab::Library
                 && app.account.is_some()
-                && !app.library_has_loaded
+                && (!app.library_has_loaded || app.library_needs_refresh)
                 && !app.library_is_loading
-                && app.library_error.is_none()
+                && (app.library_needs_refresh || app.library_error.is_none())
             {
                 app.action_tx.send(Action::RefreshLibrary).ok();
             }
@@ -250,6 +250,7 @@ async fn process_action(app: &mut App_, action: Action) {
             app.library_seq = app.library_seq.wrapping_add(1);
             let seq = app.library_seq;
             app.library_is_loading = true;
+            app.library_needs_refresh = false;
             app.library_error = None;
             app.status_message = "Loading purchased apps from App Store...".to_string();
 
@@ -263,9 +264,8 @@ async fn process_action(app: &mut App_, action: Action) {
             app.library_is_loading = false;
             app.library_has_loaded = true;
             app.library_error = None;
-            let count = apps.len();
-            app.library_apps = apps;
-            app.clamp_library_selection();
+            app.apply_loaded_library_apps(apps);
+            let count = app.library_apps.len();
             app.status_message = format!("Loaded {count} purchased apps in Library");
         }
         Action::LibraryError { seq, error } => {
@@ -925,19 +925,23 @@ async fn process_action(app: &mut App_, action: Action) {
             }
         }
         Action::Purchase {
-            app_id,
-            app_name: name,
+            app: target_app,
             platform,
         } => {
             if app.account.is_none() {
                 app.status_message = "Login required to purchase".to_string();
                 return;
             }
-            app.status_message = format!("Purchasing {name} ({})...", platform.display_name());
+            app.status_message = format!(
+                "Purchasing {} ({})...",
+                target_app.name,
+                platform.display_name()
+            );
 
             let client = Arc::clone(&app.client);
             let tx = app.action_tx.clone();
             let account = app.account.clone().unwrap();
+            let app_id = target_app.id;
 
             tokio::spawn(async move {
                 let result = {
@@ -949,7 +953,12 @@ async fn process_action(app: &mut App_, action: Action) {
                 };
                 match result {
                     Ok(()) => {
-                        tx.send(Action::PurchaseSuccess(name)).ok();
+                        tx.send(Action::LicenseAcquired {
+                            app: target_app,
+                            platform,
+                            announce_purchase: true,
+                        })
+                        .ok();
                     }
                     Err(e) if e.is_token_expired() => {
                         let reauth_result = {
@@ -967,7 +976,12 @@ async fn process_action(app: &mut App_, action: Action) {
                                 .await
                                 {
                                     Ok(()) => {
-                                        tx.send(Action::PurchaseSuccess(name)).ok();
+                                        tx.send(Action::LicenseAcquired {
+                                            app: target_app,
+                                            platform,
+                                            announce_purchase: true,
+                                        })
+                                        .ok();
                                     }
                                     Err(e) => {
                                         tx.send(Action::PurchaseError(purchase_error_text(
@@ -990,8 +1004,19 @@ async fn process_action(app: &mut App_, action: Action) {
                 }
             });
         }
-        Action::PurchaseSuccess(name) => {
-            app.status_message = format!("Purchased: {name}");
+        Action::LicenseAcquired {
+            app: purchased_app,
+            platform,
+            announce_purchase,
+        } => {
+            let name = purchased_app.name.clone();
+            app.record_newly_purchased_app(&purchased_app, platform);
+            if announce_purchase {
+                app.status_message = format!("Purchased: {name}");
+            }
+            if app.active_tab == ActiveTab::Library && !app.library_is_loading {
+                app.action_tx.send(Action::RefreshLibrary).ok();
+            }
         }
         Action::PurchaseError(err) => {
             app.status_message = format!("Purchase failed: {err}");
@@ -1371,6 +1396,8 @@ async fn run_download_task(
         .run_until_cancelled(acquire_download_item(
             &client,
             app_id,
+            &bundle_id,
+            &app_name,
             platform,
             external_version_id.as_deref(),
             &mut account,
@@ -2045,6 +2072,12 @@ fn spawn_version_list_worker(
                         return;
                     }
                     purchase_attempted = true;
+                    tx.send(Action::LicenseAcquired {
+                        app: target_app.clone(),
+                        platform,
+                        announce_purchase: false,
+                    })
+                    .ok();
                     tx.send(Action::VersionPickerLoadingNote {
                         seq,
                         note: "Loading available versions from the App Store...".into(),
@@ -2221,9 +2254,12 @@ fn spawn_ota_install(app: &mut App_, ipa_path: PathBuf) {
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn acquire_download_item(
     client: &Arc<Mutex<AppleClient>>,
     app_id: i64,
+    bundle_id: &str,
+    app_name: &str,
     platform: Platform,
     external_version_id: Option<&str>,
     account: &mut ipatool_core::model::Account,
@@ -2260,6 +2296,19 @@ async fn acquire_download_item(
                 .ok();
                 purchase_for_download(client, app_id, platform, account, tx).await?;
                 purchase_attempted = true;
+                tx.send(Action::LicenseAcquired {
+                    app: ipatool_core::model::App {
+                        id: app_id,
+                        bundle_id: bundle_id.to_string(),
+                        name: app_name.to_string(),
+                        version: None,
+                        price: 0.0,
+                        extra: std::collections::HashMap::new(),
+                    },
+                    platform,
+                    announce_purchase: false,
+                })
+                .ok();
                 tx.send(Action::StatusMessage(
                     "Purchase successful, fetching download info...".into(),
                 ))

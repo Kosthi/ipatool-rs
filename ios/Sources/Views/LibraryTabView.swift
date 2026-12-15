@@ -80,12 +80,24 @@ struct LibraryTabView: View {
                 }
             }
             .onAppear {
-                if store.account != nil && !store.hasLoadedPurchases && !store.isLoadingPurchases && store.purchasesError == nil {
-                    store.loadPurchasedApps(forceRefresh: false)
+                maybeAutoLoadPurchases()
+            }
+            .onChange(of: store.selectedTab) { newTab in
+                if newTab == .library {
+                    maybeAutoLoadPurchases()
                 }
             }
         }
         .navigationViewStyle(.stack)
+    }
+
+    private func maybeAutoLoadPurchases() {
+        guard store.account != nil, !store.isLoadingPurchases else { return }
+        if !store.hasLoadedPurchases && store.purchasesError == nil {
+            store.loadPurchasedApps(forceRefresh: false)
+        } else if store.purchasesNeedsRefresh {
+            store.loadPurchasedApps(forceRefresh: false)
+        }
     }
 
     private var platformFilterBar: some View {
