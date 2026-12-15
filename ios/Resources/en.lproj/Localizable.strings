@@ -25,6 +25,7 @@
 
 /* Root Tabs */
 "tab.search" = "Search";
+"tab.library" = "Library";
 "tab.downloads" = "Downloads";
 "tab.account" = "Account";
 
@@ -94,6 +95,26 @@
 "storefront.popular_section" = "Popular Regions";
 "storefront.all_section" = "All App Store Regions (%@)";
 "storefront.search_prompt" = "Filter by country/region or code (e.g. US, CN, JP)";
+
+/* Purchased Library Tab */
+"library.nav_title" = "Purchased Library";
+"library.search_prompt" = "Filter owned apps by name, Bundle ID, or App ID";
+"library.filter.all" = "All";
+"library.loading_title" = "Loading Purchased Apps…";
+"library.loading_subtitle" = "Querying App Store purchase history across iOS and Mac storefronts (includes delisted apps)…";
+"library.failed_title" = "Failed to Load Purchased Apps";
+"library.empty_title" = "No Purchased Apps Found";
+"library.empty_subtitle" = "Apps owned by your signed-in Apple ID (including delisted apps) will appear here.";
+"library.no_filter_matches_title" = "No Matching Purchased Apps";
+"library.no_filter_matches_subtitle" = "Try clearing the search filter or switching the platform filter above.";
+"library.count_header" = "Showing %@ of %@ Owned Apps";
+"library.signed_out_title" = "Sign In to View Purchased Apps";
+"library.signed_out_subtitle" = "Browse and download every app owned by your Apple ID — including delisted apps that no longer appear in App Store search.";
+"library.go_to_account_button" = "Go to Account Tab";
+"library.detail.owned_badge" = "Owned in Apple ID Library";
+"library.detail.owned_on_date" = "Purchased %@";
+"library.detail.target_platform_title" = "Download Target Platform";
+"library.detail.target_platform_hint" = "Checkmarks indicate platforms reported in your purchase history. Switch platforms to download or inspect version history for universal or tvOS builds.";
 
 /* App Detail View */
 "detail.release_notes" = "What's New";

@@ -134,6 +134,9 @@ async fn process_action(app: &mut App_, action: Action) {
             if let Some(prev) = app.search_task.take() {
                 prev.abort();
             }
+            if let Some(prev) = app.library_task.take() {
+                prev.abort();
+            }
             if let Some(mut picker) = app.version_picker.take() {
                 picker.abort_tasks();
             }
@@ -142,6 +145,14 @@ async fn process_action(app: &mut App_, action: Action) {
         Action::Tick | Action::Render => {}
         Action::SwitchTab(tab) => {
             app.active_tab = tab;
+            if tab == ActiveTab::Library
+                && app.account.is_some()
+                && !app.library_has_loaded
+                && !app.library_is_loading
+                && app.library_error.is_none()
+            {
+                app.action_tx.send(Action::RefreshLibrary).ok();
+            }
         }
         Action::CycleSearchPlatform => {
             app.search_seq = app.search_seq.wrapping_add(1);
@@ -227,6 +238,84 @@ async fn process_action(app: &mut App_, action: Action) {
             app.search_task = None;
             app.is_loading = false;
             app.status_message = format!("Search error: {error}");
+        }
+        Action::RefreshLibrary => {
+            if app.account.is_none() {
+                app.status_message = "Login required to load purchased apps".to_string();
+                return;
+            }
+            if let Some(prev) = app.library_task.take() {
+                prev.abort();
+            }
+            app.library_seq = app.library_seq.wrapping_add(1);
+            let seq = app.library_seq;
+            app.library_is_loading = true;
+            app.library_error = None;
+            app.status_message = "Loading purchased apps from App Store...".to_string();
+
+            app.library_task = Some(spawn_library_worker(app, seq));
+        }
+        Action::LibraryLoaded { seq, apps } => {
+            if seq != app.library_seq {
+                return;
+            }
+            app.library_task = None;
+            app.library_is_loading = false;
+            app.library_has_loaded = true;
+            app.library_error = None;
+            let count = apps.len();
+            app.library_apps = apps;
+            app.clamp_library_selection();
+            app.status_message = format!("Loaded {count} purchased apps in Library");
+        }
+        Action::LibraryError { seq, error } => {
+            if seq != app.library_seq {
+                return;
+            }
+            app.library_task = None;
+            app.library_is_loading = false;
+            app.library_error = Some(error.clone());
+            app.status_message = format!("Failed to load purchased apps: {error}");
+        }
+        Action::CycleLibraryPlatformFilter => {
+            app.library_platform_filter = match app.library_platform_filter {
+                None => Some(Platform::IPhone),
+                Some(Platform::IPhone) => Some(Platform::IPad),
+                Some(Platform::IPad) => Some(Platform::MacOS),
+                Some(Platform::MacOS) => Some(Platform::VisionOS),
+                Some(Platform::VisionOS | Platform::AppleTV) => None,
+            };
+            app.clamp_library_selection();
+            let label = app
+                .library_platform_filter
+                .map_or("All", Platform::display_name);
+            app.status_message = format!(
+                "Library filter: {label} ({} matching)",
+                app.filtered_library_indices().len()
+            );
+        }
+        Action::CycleLibraryTargetPlatform => {
+            app.library_target_platform = match app.library_target_platform {
+                None => Some(Platform::IPhone),
+                Some(Platform::IPhone) => Some(Platform::IPad),
+                Some(Platform::IPad) => Some(Platform::AppleTV),
+                Some(Platform::AppleTV) => Some(Platform::MacOS),
+                Some(Platform::MacOS) => Some(Platform::VisionOS),
+                Some(Platform::VisionOS) => None,
+            };
+            let label = match app.library_target_platform {
+                Some(p) => format!("{} (.{})", p.display_name(), p.package_extension()),
+                None => "Auto (from app)".to_string(),
+            };
+            app.status_message = format!("Library target platform: {label}");
+        }
+        Action::InstallSelectedFromLibrary => {
+            let Some(purchased) = app.selected_library_app().cloned() else {
+                return;
+            };
+            let platform = app.effective_library_platform(&purchased);
+            let core_app = purchased.to_app();
+            install_app_version(app, &core_app, platform, None, true, None);
         }
         Action::StartDownload {
             bundle_id,
@@ -363,7 +452,18 @@ async fn process_action(app: &mut App_, action: Action) {
             app.status_message = "Cleared completed downloads".to_string();
         }
         Action::OpenVersionPicker => {
-            let Some(selected) = app.selected_app().cloned() else {
+            let target = match app.active_tab {
+                ActiveTab::Search => app
+                    .selected_app()
+                    .cloned()
+                    .map(|a| (a, app.search_platform)),
+                ActiveTab::Library => app.selected_library_app().map(|p| {
+                    let plat = app.effective_library_platform(p);
+                    (p.to_app(), plat)
+                }),
+                _ => None,
+            };
+            let Some((selected, platform)) = target else {
                 return;
             };
             if app.account.is_none() {
@@ -375,7 +475,6 @@ async fn process_action(app: &mut App_, action: Action) {
             }
             app.version_picker_seq = app.version_picker_seq.wrapping_add(1);
             let seq = app.version_picker_seq;
-            let platform = app.search_platform;
             app.status_message = format!(
                 "Loading {} version history for {}...",
                 platform.display_name(),
@@ -789,6 +888,7 @@ async fn process_action(app: &mut App_, action: Action) {
             {
                 app.search_country = country.to_string();
             }
+            app.reset_library();
             app.account = Some(account);
             app.login_password.clear();
             app.login_auth_code = tui_input::Input::default();
@@ -818,6 +918,7 @@ async fn process_action(app: &mut App_, action: Action) {
                 if let Some(mut picker) = app.version_picker.take() {
                     picker.abort_tasks();
                 }
+                app.reset_library();
                 app.account = None;
                 app.login_auth_code = tui_input::Input::default();
                 app.status_message = "Logged out".to_string();
@@ -1083,7 +1184,18 @@ fn render_status_bar(f: &mut ratatui::Frame, app: &App_, area: Rect) {
                 ("b", "purchase"),
                 ("Tab", "next"),
             ],
-            ActiveTab::Library => &[("q", "quit"), ("Tab", "next")],
+            ActiveTab::Library => &[
+                ("q", "quit"),
+                ("/", "filter"),
+                ("f", "plat filter"),
+                ("p", "target"),
+                ("j/k", "nav"),
+                ("d", "download"),
+                ("v", "versions"),
+                ("i", "install"),
+                ("r", "refresh"),
+                ("Tab", "next"),
+            ],
             ActiveTab::Downloads => &[
                 ("q", "quit"),
                 ("j/k", "nav"),
@@ -1099,6 +1211,7 @@ fn render_status_bar(f: &mut ratatui::Frame, app: &App_, area: Rect) {
             ActiveTab::Account => &[("q", "quit"), ("l", "login"), ("Tab", "next")],
         },
         InputMode::SearchInput => &[("Enter", "search"), ("Esc", "cancel")],
+        InputMode::LibraryFilterInput => &[("Enter", "apply"), ("Esc", "clear")],
         InputMode::LoginEmail => &[("Tab/Down", "next"), ("Esc", "cancel")],
         InputMode::LoginPassword => &[("Enter", "submit"), ("Up/Down", "field"), ("Esc", "cancel")],
         InputMode::LoginAuthCode => &[("Enter", "submit"), ("Up/Down", "field"), ("Esc", "cancel")],
@@ -1818,6 +1931,69 @@ fn spawn_download_worker(
         )
         .await;
     });
+}
+
+fn spawn_library_worker(app: &App_, seq: u64) -> tokio::task::JoinHandle<()> {
+    let client = Arc::clone(&app.client);
+    let tx = app.action_tx.clone();
+    let mut account = app.account.clone().unwrap();
+
+    tokio::spawn(async move {
+        let max_attempts = 3;
+        let mut last_error = None;
+
+        for attempt in 0..max_attempts {
+            let res = {
+                let c = client.lock().await;
+                ipatool_core::api::purchases::list_all_purchases(&c, &account).await
+            };
+
+            match res {
+                Ok(apps) => {
+                    tx.send(Action::LibraryLoaded { seq, apps }).ok();
+                    return;
+                }
+                Err(e) if e.is_token_expired() && attempt + 1 < max_attempts => {
+                    last_error = Some(e.to_string());
+                    tx.send(Action::StatusMessage(
+                        "Token expired, re-authenticating...".into(),
+                    ))
+                    .ok();
+                    let new_acc = {
+                        let c = client.lock().await;
+                        match tui_reauth(&c, &account).await {
+                            Ok(acc) => acc,
+                            Err(err) => {
+                                tx.send(Action::LibraryError {
+                                    seq,
+                                    error: format!("re-auth failed: {err}"),
+                                })
+                                .ok();
+                                return;
+                            }
+                        }
+                    };
+                    account = new_acc.clone();
+                    tx.send(Action::AccountRefreshed(new_acc.clone())).ok();
+                    client.lock().await.set_account(new_acc);
+                }
+                Err(e) => {
+                    tx.send(Action::LibraryError {
+                        seq,
+                        error: e.to_string(),
+                    })
+                    .ok();
+                    return;
+                }
+            }
+        }
+
+        let err = last_error.map_or_else(
+            || "failed to load purchased apps after retries".into(),
+            |e| format!("failed to load purchased apps after retries: {e}"),
+        );
+        tx.send(Action::LibraryError { seq, error: err }).ok();
+    })
 }
 
 fn spawn_version_list_worker(

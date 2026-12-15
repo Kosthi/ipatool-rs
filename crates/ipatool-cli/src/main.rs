@@ -59,6 +59,30 @@ enum Commands {
         #[arg(long)]
         accept_terms: bool,
     },
+    /// List apps owned by the authenticated Apple Account (including delisted apps)
+    #[command(visible_alias = "list-purchases")]
+    Purchases {
+        /// Maximum number of apps per page
+        #[arg(
+            short = 'l',
+            long,
+            alias = "max-results",
+            default_value_t = ipatool_core::api::purchases::DEFAULT_PURCHASES_LIMIT
+        )]
+        limit: usize,
+        /// Page number (1-based)
+        #[arg(long, default_value_t = 1)]
+        page: usize,
+        /// Return all matching purchased apps without pagination
+        #[arg(long)]
+        all: bool,
+        /// Filter by platform: iphone, ipad, tvos, macos, or visionos
+        #[arg(short = 'p', long)]
+        platform: Option<Platform>,
+        /// Filter by app name, bundle identifier, or numeric App ID
+        #[arg(short = 's', long)]
+        search: Option<String>,
+    },
     Download {
         #[arg(short = 'b', long)]
         bundle_identifier: Option<String>,
@@ -218,6 +242,27 @@ async fn main() -> Result<()> {
             )
             .await?
         }
+        Commands::Purchases {
+            limit,
+            page,
+            all,
+            platform,
+            search,
+        } => {
+            let account = load_account()?;
+            client.set_account(account.clone());
+            commands::purchases::list(
+                &client,
+                platform,
+                search.as_deref(),
+                page,
+                limit,
+                all,
+                &account,
+                cli.format,
+            )
+            .await?
+        }
         Commands::Download {
             bundle_identifier,
             app_id,
@@ -349,6 +394,31 @@ mod tests {
                     action: VersionAction::List { platform, .. },
                 }) => assert_eq!(platform, expected),
                 _ => panic!("expected Version List"),
+            }
+
+            let purchases = Cli::try_parse_from([
+                "ipatool",
+                "list-purchases",
+                "--platform",
+                arg,
+                "--max-results",
+                "20",
+                "--search",
+                "demo",
+            ])
+            .expect("parse purchases alias");
+            match purchases.command {
+                Some(Commands::Purchases {
+                    platform,
+                    limit,
+                    search,
+                    ..
+                }) => {
+                    assert_eq!(platform, Some(expected));
+                    assert_eq!(limit, 20);
+                    assert_eq!(search.as_deref(), Some("demo"));
+                }
+                _ => panic!("expected Purchases"),
             }
         }
     }

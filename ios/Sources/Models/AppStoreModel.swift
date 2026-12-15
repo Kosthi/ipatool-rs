@@ -3,6 +3,7 @@ import SwiftUI
 
 enum RootTab: Hashable {
     case search
+    case library
     case downloads
     case account
 }
@@ -66,6 +67,10 @@ final class AppStoreModel: ObservableObject {
 
     @Published var activeDownloads: [ActiveDownloadTask] = []
     @Published var completedDownloads: [FfiDownloadedIpa] = []
+    @Published var purchasedApps: [FfiPurchasedApp] = []
+    @Published var isLoadingPurchases: Bool = false
+    @Published var hasLoadedPurchases: Bool = false
+    @Published var purchasesError: String?
     @Published var cacheBytes: UInt64 = 0
     @Published var otaCaFingerprint: String = ""
 
@@ -73,6 +78,8 @@ final class AppStoreModel: ObservableObject {
 
     private var runningTasks: [String: (seq: UInt64, task: Task<Void, Never>)] = [:]
     private var downloadTaskSeq: UInt64 = 0
+    private var purchasesTask: Task<Void, Never>?
+    private var purchasesSeq: UInt64 = 0
 
     static let popularCountryCodes: [String] = [
         "US", "CN", "HK", "TW", "JP", "KR", "SG", "GB", "DE", "FR", "CA", "AU",
@@ -138,6 +145,7 @@ final class AppStoreModel: ObservableObject {
             cacheBytes = core.cacheSizeBytes()
         }
         let info = try await core.login(email: email, password: password, authCode: authCode)
+        resetPurchasedApps()
         account = info
         selectedCountry = info.countryCode
     }
@@ -146,6 +154,7 @@ final class AppStoreModel: ObservableObject {
         guard let core else { return }
         do {
             try core.logout()
+            resetPurchasedApps()
             account = nil
             // Running downloads use the ended session: stop them, keeping their data for Resume.
             for task in activeDownloads where !task.isResumable {
@@ -153,6 +162,64 @@ final class AppStoreModel: ObservableObject {
             }
         } catch {
             alertMessage = Formatters.friendlyError(error)
+        }
+    }
+
+    private func resetPurchasedApps() {
+        purchasesTask?.cancel()
+        purchasesTask = nil
+        purchasesSeq &+= 1
+        purchasedApps = []
+        isLoadingPurchases = false
+        hasLoadedPurchases = false
+        purchasesError = nil
+    }
+
+    func loadPurchasedApps(forceRefresh: Bool = false) {
+        guard core != nil else {
+            purchasesError = startupError ?? L10n.tr("error.core_not_ready")
+            return
+        }
+        guard account != nil else {
+            purchasesError = L10n.tr("error.not_authenticated")
+            return
+        }
+        if !forceRefresh && (isLoadingPurchases || hasLoadedPurchases) {
+            return
+        }
+        purchasesTask?.cancel()
+        purchasesTask = Task { [weak self] in
+            await self?.reloadPurchasedAppsAsync()
+        }
+    }
+
+    func reloadPurchasedAppsAsync() async {
+        guard let core else {
+            purchasesError = startupError ?? L10n.tr("error.core_not_ready")
+            return
+        }
+        guard account != nil else {
+            purchasesError = L10n.tr("error.not_authenticated")
+            return
+        }
+
+        purchasesSeq &+= 1
+        let seq = purchasesSeq
+        isLoadingPurchases = true
+        purchasesError = nil
+
+        do {
+            let items = try await core.listPurchasedApps()
+            guard seq == purchasesSeq, !Task.isCancelled else { return }
+            purchasedApps = items
+            hasLoadedPurchases = true
+            isLoadingPurchases = false
+            cacheBytes = core.cacheSizeBytes()
+            account = core.currentAccount()
+        } catch {
+            guard seq == purchasesSeq, !Task.isCancelled else { return }
+            isLoadingPurchases = false
+            purchasesError = Formatters.friendlyError(error)
         }
     }
 

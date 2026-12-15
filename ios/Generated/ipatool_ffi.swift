@@ -1407,6 +1407,13 @@ public protocol IpatoolCoreProtocol: AnyObject, Sendable {
     func listDownloads() throws  -> [FfiDownloadedIpa]
     
     /**
+     * Lists all applications owned by the signed-in Apple Account across mobile and Mac
+     * storefronts (including delisted applications no longer searchable on the App Store),
+     * ordered newest purchase first.
+     */
+    func listPurchasedApps() async throws  -> [FfiPurchasedApp]
+    
+    /**
      * Lists available historical external version identifiers for `app_id` on `platform`
      * (ordered newest-first). When `auto_purchase` is `true`, automatically claims a free
      * license first if needed.
@@ -1666,6 +1673,27 @@ open func listDownloads()throws  -> [FfiDownloadedIpa]  {
             self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
+}
+    
+    /**
+     * Lists all applications owned by the signed-in Apple Account across mobile and Mac
+     * storefronts (including delisted applications no longer searchable on the App Store),
+     * ordered newest purchase first.
+     */
+open func listPurchasedApps()async throws  -> [FfiPurchasedApp]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_ipatool_ffi_fn_method_ipatoolcore_list_purchased_apps(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_ipatool_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_ipatool_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_ipatool_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeFfiPurchasedApp.lift,
+            errorHandler: FfiConverterTypeFfiError_lift
+        )
 }
     
     /**
@@ -2297,6 +2325,88 @@ public func FfiConverterTypeFfiOtaSessionInfo_lift(_ buf: RustBuffer) throws -> 
 #endif
 @Sendable public func FfiConverterTypeFfiOtaSessionInfo_lower(_ value: FfiOtaSessionInfo) -> RustBuffer {
     return FfiConverterTypeFfiOtaSessionInfo.lower(value)
+}
+
+
+/**
+ * Application owned by the signed-in Apple Account (including delisted apps),
+ * returned by Apple's purchase-history DAAP database.
+ */
+public struct FfiPurchasedApp: Equatable, Hashable {
+    public var id: Int64
+    public var bundleId: String
+    public var name: String
+    public var version: String?
+    public var purchaseDate: String?
+    public var purchaseDateUnix: Int64?
+    public var platforms: [FfiPlatform]
+    public var defaultPlatform: FfiPlatform
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: Int64, bundleId: String, name: String, version: String?, purchaseDate: String?, purchaseDateUnix: Int64?, platforms: [FfiPlatform], defaultPlatform: FfiPlatform) {
+        self.id = id
+        self.bundleId = bundleId
+        self.name = name
+        self.version = version
+        self.purchaseDate = purchaseDate
+        self.purchaseDateUnix = purchaseDateUnix
+        self.platforms = platforms
+        self.defaultPlatform = defaultPlatform
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiPurchasedApp: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiPurchasedApp: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPurchasedApp {
+        return
+            try FfiPurchasedApp(
+                id: FfiConverterInt64.read(from: &buf), 
+                bundleId: FfiConverterString.read(from: &buf), 
+                name: FfiConverterString.read(from: &buf), 
+                version: FfiConverterOptionString.read(from: &buf), 
+                purchaseDate: FfiConverterOptionString.read(from: &buf), 
+                purchaseDateUnix: FfiConverterOptionInt64.read(from: &buf), 
+                platforms: FfiConverterSequenceTypeFfiPlatform.read(from: &buf), 
+                defaultPlatform: FfiConverterTypeFfiPlatform.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiPurchasedApp, into buf: inout [UInt8]) {
+        FfiConverterInt64.write(value.id, into: &buf)
+        FfiConverterString.write(value.bundleId, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterOptionString.write(value.version, into: &buf)
+        FfiConverterOptionString.write(value.purchaseDate, into: &buf)
+        FfiConverterOptionInt64.write(value.purchaseDateUnix, into: &buf)
+        FfiConverterSequenceTypeFfiPlatform.write(value.platforms, into: &buf)
+        FfiConverterTypeFfiPlatform.write(value.defaultPlatform, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPurchasedApp_lift(_ buf: RustBuffer) throws -> FfiPurchasedApp {
+    return try FfiConverterTypeFfiPurchasedApp.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeFfiPurchasedApp_lower(_ value: FfiPurchasedApp) -> RustBuffer {
+    return FfiConverterTypeFfiPurchasedApp.lower(value)
 }
 
 
@@ -3143,6 +3253,30 @@ fileprivate struct FfiConverterOptionUInt64: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionInt64: FfiConverterRustBuffer {
+    typealias SwiftType = Int64?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterInt64.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterInt64.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionDouble: FfiConverterRustBuffer {
     typealias SwiftType = Double?
 
@@ -3361,6 +3495,31 @@ fileprivate struct FfiConverterSequenceTypeFfiDownloadedIpa: FfiConverterRustBuf
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeFfiPurchasedApp: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiPurchasedApp]
+
+    public static func write(_ value: [FfiPurchasedApp], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiPurchasedApp.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiPurchasedApp] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiPurchasedApp]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiPurchasedApp.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeFfiStorefront: FfiConverterRustBuffer {
     typealias SwiftType = [FfiStorefront]
 
@@ -3403,6 +3562,31 @@ fileprivate struct FfiConverterSequenceTypeFfiVersionEntry: FfiConverterRustBuff
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeFfiVersionEntry.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiPlatform: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiPlatform]
+
+    public static func write(_ value: [FfiPlatform], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiPlatform.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiPlatform] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiPlatform]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiPlatform.read(from: &buf))
         }
         return seq
     }
@@ -3496,6 +3680,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_list_downloads() != 15845) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_list_purchased_apps() != 22911) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_list_versions() != 44297) {

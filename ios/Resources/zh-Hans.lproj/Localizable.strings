@@ -25,6 +25,7 @@
 
 /* Root Tabs */
 "tab.search" = "搜索";
+"tab.library" = "已购";
 "tab.downloads" = "下载";
 "tab.account" = "账号";
 
@@ -94,6 +95,26 @@
 "storefront.popular_section" = "常用国家 / 地区";
 "storefront.all_section" = "全部 App Store 地区 (%@)";
 "storefront.search_prompt" = "搜索国家/地区代码 (如 US, CN, JP)";
+
+/* Purchased Library Tab */
+"library.nav_title" = "已购项目";
+"library.search_prompt" = "按名称、Bundle ID 或数字 App ID 筛选已购应用";
+"library.filter.all" = "全部";
+"library.loading_title" = "正在加载已购应用…";
+"library.loading_subtitle" = "正在同步 iOS 与 Mac 商店已购历史（包含商店已下架应用）…";
+"library.failed_title" = "加载已购列表失败";
+"library.empty_title" = "暂无已购应用记录";
+"library.empty_subtitle" = "当前登录 Apple ID 名下拥有的应用（包括已下架应用）会显示在此处。";
+"library.no_filter_matches_title" = "没有匹配的已购应用";
+"library.no_filter_matches_subtitle" = "请尝试清空搜索关键字或切换上方的平台筛选。";
+"library.count_header" = "显示 %@ / 共 %@ 个已购应用";
+"library.signed_out_title" = "登录后查看已购应用";
+"library.signed_out_subtitle" = "浏览并直接下载 Apple ID 名下已购买或领取的全部应用 —— 包括已从 App Store 搜索下架的绝版应用。";
+"library.go_to_account_button" = "前往「账号」页登录";
+"library.detail.owned_badge" = "已在当前 Apple ID 已购列表中";
+"library.detail.owned_on_date" = "入库日期 %@";
+"library.detail.target_platform_title" = "目标下载平台";
+"library.detail.target_platform_hint" = "带勾选项为已购记录标注的平台；切换平台可下载通用应用对应系统包或查询 tvOS / 旧版本列表。";
 
 /* App Detail View */
 "detail.release_notes" = "版本更新说明";

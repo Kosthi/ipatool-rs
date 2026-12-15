@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use ipatool_core::api::purchases::PurchasedApp;
 use ipatool_core::credential::StoreLocation;
 use ipatool_core::model::{Account, App, Platform};
 use ipatool_core::ota::OtaEvent;
@@ -27,6 +28,19 @@ pub enum Action {
         seq: u64,
         error: String,
     },
+
+    RefreshLibrary,
+    LibraryLoaded {
+        seq: u64,
+        apps: Vec<PurchasedApp>,
+    },
+    LibraryError {
+        seq: u64,
+        error: String,
+    },
+    CycleLibraryPlatformFilter,
+    CycleLibraryTargetPlatform,
+    InstallSelectedFromLibrary,
 
     StartDownload {
         bundle_id: String,

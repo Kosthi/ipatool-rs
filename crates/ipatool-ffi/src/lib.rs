@@ -30,7 +30,7 @@ use records::{DownloadRegistry, now_unix};
 pub use types::{
     FfiAccountInfo, FfiApp, FfiCancelToken, FfiDownloadProgressCallback, FfiDownloadStage,
     FfiDownloadedIpa, FfiOtaEvent, FfiOtaEventCallback, FfiOtaServerHandle, FfiOtaSessionInfo,
-    FfiPackageFormat, FfiPlatform, FfiStorefront, FfiVersionEntry, FfiVersionList,
+    FfiPackageFormat, FfiPlatform, FfiPurchasedApp, FfiStorefront, FfiVersionEntry, FfiVersionList,
     FfiVersionMetadata,
 };
 
@@ -404,6 +404,38 @@ impl IpatoolCore {
                 .await?;
             let _ = client.save_cookies(&self.cookie_path);
             Ok(())
+        })
+        .await
+    }
+
+    /// Lists all applications owned by the signed-in Apple Account across mobile and Mac
+    /// storefronts (including delisted applications no longer searchable on the App Store),
+    /// ordered newest purchase first.
+    pub async fn list_purchased_apps(self: Arc<Self>) -> Result<Vec<FfiPurchasedApp>, FfiError> {
+        run_on_tokio(async move {
+            let client = self.client_arc();
+            let mut account = self.require_account()?;
+            let mut listed = None;
+
+            for attempt in 0..MAX_COMMERCE_RETRIES {
+                match api::purchases::list_all_purchases(&client, &account).await {
+                    Ok(apps) => {
+                        listed = Some(apps);
+                        break;
+                    }
+                    Err(e) if e.is_token_expired() && attempt + 1 < MAX_COMMERCE_RETRIES => {
+                        account = self.refresh_session(&client, &account).await?;
+                    }
+                    Err(e) => return Err(FfiError::from(e)),
+                }
+            }
+
+            let apps = listed.ok_or_else(|| FfiError::Store {
+                message: "Failed to list purchased apps after retries".into(),
+            })?;
+            let _ = client.save_cookies(&self.cookie_path);
+
+            Ok(apps.into_iter().map(FfiPurchasedApp::from).collect())
         })
         .await
     }

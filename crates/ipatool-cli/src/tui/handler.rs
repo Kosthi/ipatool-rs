@@ -44,6 +44,7 @@ pub fn handle_key(app: &mut App_, key: KeyEvent) {
 
     match &app.input_mode {
         InputMode::SearchInput => handle_search_input(app, key),
+        InputMode::LibraryFilterInput => handle_library_filter_input(app, key),
         InputMode::LoginEmail => handle_login_email(app, key),
         InputMode::LoginPassword => handle_login_password(app, key),
         InputMode::LoginAuthCode => handle_login_auth_code(app, key),
@@ -97,9 +98,9 @@ fn handle_normal(app: &mut App_, key: KeyEvent) {
         }
         _ => match app.active_tab {
             ActiveTab::Search => handle_search_normal(app, key),
+            ActiveTab::Library => handle_library_normal(app, key),
             ActiveTab::Downloads => handle_downloads_normal(app, key),
             ActiveTab::Account => handle_account_normal(app, key),
-            ActiveTab::Library => {}
         },
     }
 }
@@ -176,6 +177,100 @@ fn handle_search_normal(app: &mut App_, key: KeyEvent) {
             }
         }
         _ => {}
+    }
+}
+
+fn handle_library_normal(app: &mut App_, key: KeyEvent) {
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        match key.code {
+            KeyCode::Char('d') => app.move_library_selection(10, false),
+            KeyCode::Char('u') => app.move_library_selection(-10, false),
+            _ => {}
+        }
+        return;
+    }
+
+    match key.code {
+        KeyCode::Char('/') | KeyCode::Char('s') => {
+            if app.account.is_some() {
+                app.input_mode = InputMode::LibraryFilterInput;
+            }
+        }
+        KeyCode::Char('r') => {
+            app.action_tx.send(Action::RefreshLibrary).ok();
+        }
+        KeyCode::Char('f') => {
+            app.action_tx.send(Action::CycleLibraryPlatformFilter).ok();
+        }
+        KeyCode::Char('p') => {
+            app.action_tx.send(Action::CycleLibraryTargetPlatform).ok();
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            app.move_library_selection(1, true);
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            app.move_library_selection(-1, true);
+        }
+        KeyCode::PageDown => {
+            app.move_library_selection(10, false);
+        }
+        KeyCode::PageUp => {
+            app.move_library_selection(-10, false);
+        }
+        KeyCode::Home | KeyCode::Char('g') => {
+            if !app.filtered_library_indices().is_empty() {
+                app.library_table_state.select(Some(0));
+            }
+        }
+        KeyCode::End | KeyCode::Char('G') => {
+            let len = app.filtered_library_indices().len();
+            if len > 0 {
+                app.library_table_state.select(Some(len - 1));
+            }
+        }
+        KeyCode::Char('d') => {
+            if let Some(selected) = app.selected_library_app() {
+                let platform = app.effective_library_platform(selected);
+                app.action_tx
+                    .send(Action::StartDownload {
+                        bundle_id: selected.bundle_id.clone(),
+                        app_name: selected.name.clone(),
+                        app_id: selected.id,
+                        platform,
+                        external_version_id: None,
+                        is_latest: true,
+                        version_label: None,
+                        auto_install: false,
+                    })
+                    .ok();
+            }
+        }
+        KeyCode::Char('v') if app.selected_library_app().is_some() => {
+            app.action_tx.send(Action::OpenVersionPicker).ok();
+        }
+        KeyCode::Char('i') if app.selected_library_app().is_some() => {
+            app.action_tx.send(Action::InstallSelectedFromLibrary).ok();
+        }
+        _ => {}
+    }
+}
+
+fn handle_library_filter_input(app: &mut App_, key: KeyEvent) {
+    match key.code {
+        KeyCode::Enter => {
+            app.input_mode = InputMode::Normal;
+            app.clamp_library_selection();
+        }
+        KeyCode::Esc => {
+            app.library_filter_input.reset();
+            app.input_mode = InputMode::Normal;
+            app.clamp_library_selection();
+        }
+        _ => {
+            app.library_filter_input
+                .handle_event(&crossterm::event::Event::Key(key));
+            app.clamp_library_selection();
+        }
     }
 }
 
@@ -459,6 +554,16 @@ mod tests {
             selected_detail: None,
             search_seq: 0,
             search_task: None,
+            library_apps: Vec::new(),
+            library_table_state: TableState::default(),
+            library_filter_input: Input::default(),
+            library_platform_filter: None,
+            library_target_platform: None,
+            library_is_loading: false,
+            library_has_loaded: false,
+            library_error: None,
+            library_seq: 0,
+            library_task: None,
             downloads: Vec::new(),
             download_list_state: ListState::default(),
             download_semaphore: Arc::new(Semaphore::new(3)),
@@ -1240,5 +1345,122 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn library_tab_auto_loads_filters_switches_platforms_and_downloads_delisted_apps() {
+        use ipatool_core::api::purchases::PurchasedApp;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let (mut app, mut rx) = test_app_with_rx();
+        app.account = Some(dummy_account());
+
+        // Switching to Library tab when logged in auto-requests RefreshLibrary once.
+        crate::tui::process_action(&mut app, Action::SwitchTab(ActiveTab::Library)).await;
+        assert_eq!(app.active_tab, ActiveTab::Library);
+        assert!(matches!(rx.try_recv(), Ok(Action::RefreshLibrary)));
+
+        app.library_seq = 1;
+        app.library_is_loading = true;
+
+        // Stale seq is ignored.
+        crate::tui::process_action(
+            &mut app,
+            Action::LibraryLoaded {
+                seq: 99,
+                apps: Vec::new(),
+            },
+        )
+        .await;
+        assert!(app.library_is_loading);
+
+        // Populate Library with a delisted iPhone app and a standalone Mac app.
+        let owned = vec![
+            PurchasedApp {
+                id: 777001,
+                bundle_id: "com.dotgears.flap".into(),
+                name: "Flappy Bird".into(),
+                version: Some("1.2".into()),
+                purchase_date: Some("2014-01-25T00:00:00Z".into()),
+                purchase_date_unix: Some(1_390_608_000),
+                platforms: vec![Platform::IPhone, Platform::IPad],
+            },
+            PurchasedApp {
+                id: 497799835,
+                bundle_id: "com.apple.dt.Xcode".into(),
+                name: "Xcode".into(),
+                version: Some("16.2".into()),
+                purchase_date: Some("2024-12-10T00:00:00Z".into()),
+                purchase_date_unix: Some(1_733_788_800),
+                platforms: vec![Platform::MacOS],
+            },
+        ];
+        crate::tui::process_action(
+            &mut app,
+            Action::LibraryLoaded {
+                seq: 1,
+                apps: owned,
+            },
+        )
+        .await;
+        assert!(!app.library_is_loading);
+        assert!(app.library_has_loaded);
+        assert_eq!(app.library_apps.len(), 2);
+
+        // Move selection to Xcode (Mac-only) and press `d`: Auto target picks Platform::MacOS!
+        handle_key(&mut app, key(KeyCode::Char('j'), KeyEventKind::Press));
+        handle_key(&mut app, key(KeyCode::Char('d'), KeyEventKind::Press));
+        match rx.try_recv() {
+            Ok(Action::StartDownload {
+                app_id,
+                bundle_id,
+                platform,
+                is_latest,
+                ..
+            }) => {
+                assert_eq!(app_id, 497799835);
+                assert_eq!(bundle_id, "com.apple.dt.Xcode");
+                assert_eq!(platform, Platform::MacOS);
+                assert!(is_latest);
+            }
+            other => panic!("expected StartDownload for Mac app, got {other:?}"),
+        }
+
+        // Filter by numeric App ID ("777001") via `/` and open VersionPicker (`v`) for delisted app.
+        handle_key(&mut app, key(KeyCode::Char('/'), KeyEventKind::Press));
+        assert_eq!(app.input_mode, InputMode::LibraryFilterInput);
+        for ch in "777001".chars() {
+            handle_key(&mut app, key(KeyCode::Char(ch), KeyEventKind::Press));
+        }
+        handle_key(&mut app, key(KeyCode::Enter, KeyEventKind::Press));
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert_eq!(
+            app.selected_library_app().map(|a| a.bundle_id.as_str()),
+            Some("com.dotgears.flap")
+        );
+
+        // Cycle target platform to iPad (`Auto` -> `iPhone` -> `iPad`) and press `v`.
+        crate::tui::process_action(&mut app, Action::CycleLibraryTargetPlatform).await;
+        crate::tui::process_action(&mut app, Action::CycleLibraryTargetPlatform).await;
+        assert_eq!(app.library_target_platform, Some(Platform::IPad));
+
+        handle_key(&mut app, key(KeyCode::Char('v'), KeyEventKind::Press));
+        assert!(matches!(rx.try_recv(), Ok(Action::OpenVersionPicker)));
+
+        // Render Library tab via TestBackend to verify layout & detail pane.
+        let mut term = Terminal::new(TestBackend::new(110, 30)).unwrap();
+        term.draw(|f| crate::tui::tabs::library::render(f, &mut app, f.area()))
+            .unwrap();
+        let screen: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(screen.contains("Flappy Bird"));
+        assert!(screen.contains("777001"));
+        assert!(screen.contains("iPad (.ipa) [Manual]"));
     }
 }

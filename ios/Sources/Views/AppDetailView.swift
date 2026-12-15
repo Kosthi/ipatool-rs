@@ -3,8 +3,12 @@ import UIKit
 
 struct AppDetailView: View {
     @EnvironmentObject private var store: AppStoreModel
-    let app: FfiApp
+    private let baseApp: FfiApp
+    private let isPurchasedLibraryItem: Bool
+    private let ownedPlatforms: [FfiPlatform]
+    private let purchasedDateText: String?
 
+    @State private var targetPlatform: FfiPlatform
     @State private var versionList: FfiVersionList?
     @State private var resolvedMetadata: [String: FfiVersionMetadata] = [:]
     @State private var inspectingIds: Set<String> = []
@@ -13,10 +17,35 @@ struct AppDetailView: View {
     @State private var versionError: String?
     @State private var showFullDescription: Bool = false
 
+    init(app: FfiApp) {
+        self.baseApp = app
+        self.isPurchasedLibraryItem = false
+        self.ownedPlatforms = []
+        self.purchasedDateText = nil
+        self._targetPlatform = State(initialValue: app.platform)
+    }
+
+    init(purchasedApp: FfiPurchasedApp, initialPlatform: FfiPlatform) {
+        self.baseApp = purchasedApp.toFfiApp(platform: initialPlatform)
+        self.isPurchasedLibraryItem = true
+        self.ownedPlatforms = purchasedApp.platforms
+        self.purchasedDateText = purchasedApp.purchaseDate.map { String($0.prefix(10)) }
+        self._targetPlatform = State(initialValue: initialPlatform)
+    }
+
+    private var app: FfiApp {
+        var current = baseApp
+        current.platform = targetPlatform
+        return current
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 headerCard
+                if isPurchasedLibraryItem {
+                    purchasedPlatformPickerCard
+                }
                 actionButtons
                 versionHistorySection
                 if let notes = app.releaseNotes, !notes.isEmpty {
@@ -52,6 +81,21 @@ struct AppDetailView: View {
                         platform: app.platform,
                         packageFormat: app.platform == .macos ? .pkg : .ipa
                     )
+
+                    if isPurchasedLibraryItem {
+                        HStack(spacing: 6) {
+                            Image(systemName: "checkmark.seal.fill")
+                                .font(.caption2)
+                            if let dateStr = purchasedDateText {
+                                Text(L10n.fmt("library.detail.owned_on_date", dateStr))
+                                    .font(.caption)
+                            } else {
+                                Text(L10n.tr("library.detail.owned_badge"))
+                                    .font(.caption)
+                            }
+                        }
+                        .foregroundColor(.green)
+                    }
 
                     if let seller = app.sellerName {
                         Text(seller)
@@ -106,6 +150,58 @@ struct AppDetailView: View {
         }
     }
 
+    private var purchasedPlatformPickerCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(L10n.tr("library.detail.target_platform_title"))
+                .font(.subheadline.weight(.semibold))
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(FfiPlatform.allPlatforms, id: \.self) { plat in
+                        let isSelected = targetPlatform == plat
+                        let isOwned = ownedPlatforms.contains(plat)
+                        Button {
+                            guard targetPlatform != plat else { return }
+                            targetPlatform = plat
+                            versionList = nil
+                            versionError = nil
+                            resolvedMetadata = [:]
+                            inspectingIds = []
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: plat.systemImageName)
+                                    .font(.caption.weight(.semibold))
+                                Text(plat.localizedTitle)
+                                    .font(.caption.weight(.semibold))
+                                if isOwned {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.caption2)
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(
+                                isSelected
+                                    ? Color.accentColor
+                                    : Color.secondary.opacity(0.14)
+                            )
+                            .foregroundColor(isSelected ? .white : .primary)
+                            .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            Text(L10n.tr("library.detail.target_platform_hint"))
+                .font(.caption2)
+                .foregroundColor(.secondary)
+        }
+        .padding(14)
+        .background(Color(UIColor.secondarySystemBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
     private var downloadLatestButtonTitle: String {
         if app.platform == .macos {
             if let ver = app.version {
@@ -156,7 +252,8 @@ struct AppDetailView: View {
 
             // Free or unknown price (negative): purchase always sends price "0", so Apple safely
             // rejects paid apps without charging while still letting free apps be claimed.
-            if app.price <= 0 {
+            // Purchased library items already have an account license.
+            if !isPurchasedLibraryItem && app.price <= 0 {
                 Button {
                     claimFreeLicense()
                 } label: {
