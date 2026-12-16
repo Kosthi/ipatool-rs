@@ -5,9 +5,14 @@ struct CaTrustGuideSheet: View {
     @ObservedObject var sessionState: OtaSessionState
     @EnvironmentObject private var otaManager: OtaInstallManager
     @Environment(\.dismiss) private var dismiss
+    @ScaledMetric(relativeTo: .subheadline) private var stepBadgeDiameter: CGFloat = 26
+
+    private var caDownloadDisplayUrl: String {
+        sessionState.activeSession?.caUrl ?? "http://127.0.0.1/ca.cer"
+    }
 
     var body: some View {
-        NavigationView {
+        AdaptiveNavigationContainer {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     VStack(alignment: .leading, spacing: 8) {
@@ -37,7 +42,7 @@ struct CaTrustGuideSheet: View {
                     stepCard(
                         number: "1",
                         title: L10n.tr("ca_guide.step1.title"),
-                        detail: L10n.tr("ca_guide.step1.detail")
+                        detail: L10n.fmt("ca_guide.step1.detail", caDownloadDisplayUrl)
                     ) {
                         Button {
                             otaManager.downloadCaProfileInSafari()
@@ -96,6 +101,7 @@ struct CaTrustGuideSheet: View {
                     .padding(.top, 4)
                 }
                 .padding(18)
+                .readableContentWidth(maxWidth: 680)
             }
             .navigationTitle(L10n.tr("ca_guide.nav_title"))
             .navigationBarTitleDisplayMode(.inline)
@@ -107,7 +113,6 @@ struct CaTrustGuideSheet: View {
                 }
             }
         }
-        .navigationViewStyle(.stack)
     }
 
     private func stepCard<ActionContent: View>(
@@ -116,12 +121,13 @@ struct CaTrustGuideSheet: View {
         detail: String,
         @ViewBuilder action: () -> ActionContent
     ) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let badgeSize = min(stepBadgeDiameter, 40)
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
                 Text(number)
                     .font(.subheadline.weight(.bold))
                     .foregroundColor(.white)
-                    .frame(width: 26, height: 26)
+                    .frame(width: badgeSize, height: badgeSize)
                     .background(Circle().fill(Color.accentColor))
 
                 Text(title)

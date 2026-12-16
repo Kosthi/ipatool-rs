@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SwiftUI
 import UIKit
@@ -36,10 +37,16 @@ final class OtaSessionState: ObservableObject {
 @MainActor
 final class OtaInstallManager: ObservableObject {
     private static let progressPublishInterval: TimeInterval = 0.2
+    private static let manualTrollStoreSchemeDefaultsKey = "ipatool.trollstore.url_scheme_enabled"
 
     let sessionState = OtaSessionState()
 
     @Published private(set) var isTrollStoreAvailable: Bool = false
+    @Published private(set) var isTrollStoreAutoDetected: Bool = false
+    @Published private(set) var canEnableTrollStoreSchemeManually: Bool = false
+    @Published private(set) var manualTrollStoreSchemeEnabled: Bool = UserDefaults.standard.bool(
+        forKey: OtaInstallManager.manualTrollStoreSchemeDefaultsKey
+    )
     @Published private(set) var hasActiveSession: Bool = false
     @Published var showCaGuideSheet: Bool = false
     @Published private(set) var isCheckingTrust: Bool = false
@@ -67,12 +74,68 @@ final class OtaInstallManager: ObservableObject {
         sessionState.phase
     }
 
+    /// CoreTrust TrollStore (`opa334/TrollStore`) only exists up to iOS 17.0.
+    /// Checking `canOpenURL("apple-magnifier://")` alone false-positives on every stock iPhone
+    /// because Apple's built-in Magnifier app registers `apple-magnifier://`.
+    static var isOsEligibleForTrollStore: Bool {
+        #if targetEnvironment(macCatalyst)
+        return false
+        #else
+        if ProcessInfo.processInfo.isiOSAppOnMac {
+            return false
+        }
+        let v = ProcessInfo.processInfo.operatingSystemVersion
+        return v.majorVersion < 17
+            || (v.majorVersion == 17 && v.minorVersion == 0 && v.patchVersion == 0)
+        #endif
+    }
+
+    private static func detectUnsandboxedTrollStoreEnvironment() -> Bool {
+        let fm = FileManager.default
+        let markers = [
+            "/var/mobile/Library/Preferences/com.opa334.TrollStore.plist",
+            "/private/preboot/active",
+        ]
+        if markers.contains(where: { access($0, F_OK) == 0 }) {
+            return true
+        }
+        if fm.isReadableFile(atPath: "/var/containers/Bundle/Application"),
+           let entries = try? fm.contentsOfDirectory(atPath: "/var/containers/Bundle/Application")
+        {
+            for uuid in entries {
+                let candidate = "/var/containers/Bundle/Application/\(uuid)/TrollStore.app"
+                if fm.fileExists(atPath: candidate) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    func setManualTrollStoreSchemeEnabled(_ enabled: Bool) {
+        guard manualTrollStoreSchemeEnabled != enabled else { return }
+        manualTrollStoreSchemeEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.manualTrollStoreSchemeDefaultsKey)
+        refreshCapabilities()
+    }
+
     func refreshCapabilities() {
-        let available: Bool
-        if let url = URL(string: "apple-magnifier://") {
-            available = UIApplication.shared.canOpenURL(url)
+        let canOpenMagnifier: Bool
+        if Self.isOsEligibleForTrollStore, let url = URL(string: "apple-magnifier://") {
+            canOpenMagnifier = UIApplication.shared.canOpenURL(url)
         } else {
-            available = false
+            canOpenMagnifier = false
+        }
+
+        let autoDetected = canOpenMagnifier && Self.detectUnsandboxedTrollStoreEnvironment()
+        let canManual = canOpenMagnifier && !autoDetected
+        let available = autoDetected || (canManual && manualTrollStoreSchemeEnabled)
+
+        if isTrollStoreAutoDetected != autoDetected {
+            isTrollStoreAutoDetected = autoDetected
+        }
+        if canEnableTrollStoreSchemeManually != canManual {
+            canEnableTrollStoreSchemeManually = canManual
         }
         if isTrollStoreAvailable != available {
             isTrollStoreAvailable = available
@@ -301,11 +364,12 @@ final class OtaInstallManager: ObservableObject {
         }
     }
 
-    /// Probes `https://localhost:{port}/{token}/ping` using an ephemeral `URLSession` backed by
-    /// iOS's system `SecTrust` store — matching `installd`'s exact Root CA trust check.
+    /// Probes `https://127.0.0.1:{port}/{token}/ping` using an ephemeral `URLSession` backed by
+    /// iOS's system `SecTrust` store — matching `itunesstored` / `installd`'s Root CA trust check.
     private func checkHttpsCaTrusted(pingUrl: String) async -> Bool {
         guard let url = URL(string: pingUrl) else { return false }
         let config = URLSessionConfiguration.ephemeral
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.timeoutIntervalForRequest = 4
         config.timeoutIntervalForResource = 4
         let session = URLSession(configuration: config)

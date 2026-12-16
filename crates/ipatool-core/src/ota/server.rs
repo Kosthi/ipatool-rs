@@ -152,7 +152,7 @@ impl OtaServer {
         } else {
             config.bind_ip
         };
-        let listener = bind_listener(bind_ip, config.port).await?;
+        let (listener, v6_loopback_listener) = bind_listeners(bind_ip, config.port).await?;
         let local_port = listener.local_addr()?.port();
 
         let token = generate_session_token()?;
@@ -201,6 +201,7 @@ impl OtaServer {
         let stopped = CancellationToken::new();
         tokio::spawn(run_accept_loop(
             listener,
+            v6_loopback_listener,
             tls_acceptor,
             shared,
             stop.clone(),
@@ -293,20 +294,78 @@ impl TransferTracker {
     }
 }
 
-async fn bind_listener(bind_ip: IpAddr, port: Option<u16>) -> Result<TcpListener, IpaError> {
-    match port {
-        Some(explicit_port) => {
-            Ok(TcpListener::bind(SocketAddr::new(bind_ip, explicit_port)).await?)
+async fn bind_listeners(
+    bind_ip: IpAddr,
+    port: Option<u16>,
+) -> Result<(TcpListener, Option<TcpListener>), IpaError> {
+    if bind_ip == IpAddr::V4(Ipv4Addr::LOCALHOST) {
+        // For local loopback OTA, also listen on `[::1]:port` so clients resolving `localhost`
+        // over IPv6 reach the exact same session instead of hitting ECONNREFUSED.
+        let fixed_port = port.filter(|&p| p != 0);
+        if let Some(explicit_port) = fixed_port {
+            let v4 = TcpListener::bind(SocketAddr::new(bind_ip, explicit_port)).await?;
+            let v6 = TcpListener::bind(SocketAddr::new(
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+                explicit_port,
+            ))
+            .await
+            .ok();
+            return Ok((v4, v6));
         }
+
+        if port.is_none()
+            && let Ok(v4) =
+                TcpListener::bind(SocketAddr::new(bind_ip, DEFAULT_PREFERRED_PORT)).await
+        {
+            let p = v4.local_addr()?.port();
+            if let Ok(v6) =
+                TcpListener::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), p)).await
+            {
+                return Ok((v4, Some(v6)));
+            }
+            drop(v4);
+        }
+
+        let mut last_v4 = None;
+        for _ in 0..4 {
+            let v4 = TcpListener::bind(SocketAddr::new(bind_ip, 0)).await?;
+            let p = v4.local_addr()?.port();
+            match TcpListener::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), p)).await {
+                Ok(v6) => return Ok((v4, Some(v6))),
+                Err(_) => last_v4 = Some(v4),
+            }
+        }
+        return Ok((last_v4.expect("at least one v4 bind succeeded"), None));
+    }
+
+    let primary = match port {
+        Some(explicit_port) => TcpListener::bind(SocketAddr::new(bind_ip, explicit_port)).await?,
         None => match TcpListener::bind(SocketAddr::new(bind_ip, DEFAULT_PREFERRED_PORT)).await {
-            Ok(listener) => Ok(listener),
-            Err(_) => Ok(TcpListener::bind(SocketAddr::new(bind_ip, 0)).await?),
+            Ok(listener) => listener,
+            Err(_) => TcpListener::bind(SocketAddr::new(bind_ip, 0)).await?,
         },
+    };
+    Ok((primary, None))
+}
+
+async fn accept_next(
+    primary: &TcpListener,
+    secondary: Option<&TcpListener>,
+) -> std::io::Result<(TcpStream, SocketAddr)> {
+    match secondary {
+        Some(sec) => {
+            tokio::select! {
+                res = primary.accept() => res,
+                res = sec.accept() => res,
+            }
+        }
+        None => primary.accept().await,
     }
 }
 
 async fn run_accept_loop(
     listener: TcpListener,
+    secondary_listener: Option<TcpListener>,
     tls_acceptor: TlsAcceptor,
     state: Arc<ServerState>,
     stop: CancellationToken,
@@ -316,7 +375,7 @@ async fn run_accept_loop(
     loop {
         tokio::select! {
             _ = stop.cancelled() => break,
-            accepted = listener.accept() => {
+            accepted = accept_next(&listener, secondary_listener.as_ref()) => {
                 let Ok((stream, _peer)) = accepted else {
                     continue;
                 };
@@ -336,6 +395,7 @@ async fn run_accept_loop(
         }
     }
 
+    drop(secondary_listener);
     drop(listener);
     let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, graceful.shutdown()).await;
     stopped.cancel();
@@ -409,9 +469,13 @@ async fn handle_http_request(
         return Ok(not_found_response());
     };
 
-    match (method, subpath) {
-        (Method::GET, "" | "/") => {
-            let _ = state.event_tx.send(OtaEvent::LandingVisited);
+    let is_head = method == Method::HEAD;
+
+    match (&method, subpath) {
+        (&Method::GET | &Method::HEAD, "" | "/") => {
+            if !is_head {
+                let _ = state.event_tx.send(OtaEvent::LandingVisited);
+            }
 
             let accept_lang = req
                 .headers()
@@ -432,17 +496,25 @@ async fn handle_http_request(
                 ca_fingerprint: &state.ca_fingerprint,
                 lang,
             });
+            let html_bytes = Bytes::from(html);
 
             Ok(Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "text/html; charset=utf-8")
+                .header(CONTENT_LENGTH, html_bytes.len())
                 .header(CACHE_CONTROL, "no-store")
                 .header(VARY, "Accept-Language")
-                .body(full_body(Bytes::from(html)))
+                .body(if is_head {
+                    empty_body()
+                } else {
+                    full_body(html_bytes)
+                })
                 .unwrap())
         }
-        (Method::GET, "/ca.cer") => {
-            let _ = state.event_tx.send(OtaEvent::CaDownloaded);
+        (&Method::GET | &Method::HEAD, "/ca.cer") => {
+            if !is_head {
+                let _ = state.event_tx.send(OtaEvent::CaDownloaded);
+            }
             Ok(Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "application/x-x509-ca-cert")
@@ -452,29 +524,38 @@ async fn handle_http_request(
                 )
                 .header(CONTENT_LENGTH, state.ca_der.len())
                 .header(CACHE_CONTROL, "no-store")
-                .body(full_body(state.ca_der.clone()))
+                .body(if is_head {
+                    empty_body()
+                } else {
+                    full_body(state.ca_der.clone())
+                })
                 .unwrap())
         }
-        (Method::OPTIONS, "/ping") => Ok(Response::builder()
+        (&Method::OPTIONS, "/ping") => Ok(Response::builder()
             .status(StatusCode::NO_CONTENT)
             .header(ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-            .header(ACCESS_CONTROL_ALLOW_METHODS, "GET, OPTIONS")
+            .header(ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
             .header(CACHE_CONTROL, "no-store")
             .body(empty_body())
             .unwrap()),
-        (Method::GET, "/ping") => {
-            if is_tls {
+        (&Method::GET | &Method::HEAD, "/ping") => {
+            if is_tls && !is_head {
                 let _ = state.event_tx.send(OtaEvent::HttpsVerified);
             }
             Ok(Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+                .header(CONTENT_LENGTH, 2)
                 .header(ACCESS_CONTROL_ALLOW_ORIGIN, "*")
                 .header(CACHE_CONTROL, "no-store")
-                .body(full_body(Bytes::from_static(b"ok")))
+                .body(if is_head {
+                    empty_body()
+                } else {
+                    full_body(Bytes::from_static(b"ok"))
+                })
                 .unwrap())
         }
-        (Method::GET, "/manifest.plist") => {
+        (&Method::GET | &Method::HEAD, "/manifest.plist") => {
             let _ = state.event_tx.send(OtaEvent::ManifestRequested);
             let authority = resolve_request_authority(&req, &state);
             let ipa_url = format!("https://{authority}/{}/app.ipa", state.token);
@@ -486,20 +567,24 @@ async fn handle_http_request(
             };
             Ok(Response::builder()
                 .status(StatusCode::OK)
-                .header(CONTENT_TYPE, "text/xml; charset=utf-8")
+                .header(CONTENT_TYPE, "text/xml")
                 .header(CONTENT_LENGTH, xml.len())
                 .header(CACHE_CONTROL, "no-store")
-                .body(full_body(Bytes::from(xml)))
+                .body(if is_head {
+                    empty_body()
+                } else {
+                    full_body(Bytes::from(xml))
+                })
                 .unwrap())
         }
-        (Method::HEAD, "/app.ipa") => Ok(Response::builder()
+        (&Method::HEAD, "/app.ipa") => Ok(Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "application/octet-stream")
             .header(ACCEPT_RANGES, "bytes")
             .header(CONTENT_LENGTH, state.file_size)
             .body(empty_body())
             .unwrap()),
-        (Method::GET, "/app.ipa") => Ok(serve_ipa_stream(&req, state).await),
+        (&Method::GET, "/app.ipa") => Ok(serve_ipa_stream(&req, state).await),
         _ => Ok(not_found_response()),
     }
 }

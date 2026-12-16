@@ -378,7 +378,7 @@ pub struct FfiOtaSessionInfo {
     /// Plain HTTP loopback IPA URL (`http://127.0.0.1:{port}/{token}/app.ipa`) for
     /// CA-free installation via TrollStore (`apple-magnifier://install?url=...`).
     pub http_ipa_url: String,
-    /// HTTPS probe endpoint (`https://localhost:{port}/{token}/ping`) used by iOS
+    /// HTTPS probe endpoint (`https://127.0.0.1:{port}/{token}/ping`) used by iOS
     /// `URLSession` to verify system Root CA trust before launching `itms-services://`.
     pub ping_url: String,
     pub landing_url: String,
@@ -391,7 +391,12 @@ pub struct FfiOtaSessionInfo {
 
 impl From<&OtaSessionInfo> for FfiOtaSessionInfo {
     fn from(info: &OtaSessionInfo) -> Self {
-        let ping_url = format!("https://{}:{}/{}/ping", info.host, info.port, info.token);
+        let authority = if info.host.contains(':') && !info.host.starts_with('[') {
+            format!("[{}]:{}", info.host, info.port)
+        } else {
+            format!("{}:{}", info.host, info.port)
+        };
+        let ping_url = format!("https://{authority}/{}/ping", info.token);
         let http_ipa_url = format!("http://127.0.0.1:{}/{}/app.ipa", info.port, info.token);
         Self {
             port: info.port,

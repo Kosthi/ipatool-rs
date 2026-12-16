@@ -10,6 +10,7 @@
 "common.delete" = "删除";
 "common.save" = "保存";
 "common.free" = "免费";
+"common.speed_per_sec" = "%@/s";
 
 /* Platforms */
 "platform.iphone" = "iPhone";
@@ -96,6 +97,7 @@
 "account.environment.trollstore_status" = "TrollStore 直装检测";
 "account.environment.trollstore_ready" = "已就绪 (apple-magnifier://)";
 "account.environment.trollstore_not_detected" = "未检测到";
+"account.environment.trollstore_manual_hint" = "若设备已安装 TrollStore (iOS 14.0–17.0) 并开启 URL Scheme，可手动开启";
 "account.environment.purgeable_cache" = "可清理框架/临时缓存";
 "account.environment.clear_cache_button" = "清理缓存 (保留账号与已下载 IPA)";
 "account.environment.clear_cache_busy_hint" = "请等待正在进行的下载完成后再清理缓存（清理缓存会一并清除已暂停的断点文件）。";
@@ -104,6 +106,7 @@
 "account.about.section" = "关于 ipatool iOS";
 "account.about.version" = "版本";
 "account.about.engine" = "执行引擎";
+"account.about.engine_value" = "Unicorn 2.1.4 + QEMU TCI (32 MiB TB)";
 
 "account.2fa.nav_title" = "双重认证 (2FA)";
 "account.2fa.section" = "Apple ID 双重认证";
@@ -153,6 +156,8 @@
 "detail.description" = "应用简介";
 "detail.expand_description" = "展开全部简介";
 "detail.copied_bundle_id" = "已复制 Bundle ID：%@";
+"detail.stat.app_id" = "App ID";
+"detail.copied_app_id" = "已复制 App ID：%@";
 "detail.stat.version" = "当前版本";
 "detail.stat.size" = "大小";
 "detail.stat.min_os" = "最低系统";
@@ -169,6 +174,7 @@
 "detail.versions.count_hint" = "共 %@ 个版本记录（点击「解析版本号」可读取准确版本号与发布日期）：";
 "detail.versions.login_hint" = "需要已登录 Apple ID。点击「查询历史版本」获取该应用在 App Store 归档的全部历史版本 ID，支持任意旧版一键下载降级。";
 "detail.versions.build_id" = "Build ID %@";
+"detail.versions.id_label" = "ID: %@";
 "detail.versions.latest_badge" = "最新";
 "detail.versions.resolve_button" = "解析版本号";
 "detail.versions.download_button" = "下载";
@@ -202,9 +208,11 @@
 "downloads.empty.title" = "暂无下载任务";
 "downloads.empty.subtitle" = "iPhone 与 iPad IPA 可通过本机 127.0.0.1 回环 OTA 直装到桌面；tvOS、macOS (.pkg) 与 visionOS 应用包支持一键 AirDrop 或导出分享。";
 "downloads.row.install_ota" = "本机安装";
+"downloads.row.install_trollstore" = "TrollStore";
 "downloads.row.install_disabled" = "不支持本机安装";
 "downloads.row.export" = "导出";
 "downloads.row.export_share" = "导出 / 分享";
+"downloads.badge.sinf" = "SINF";
 "downloads.row.non_ios_hint_pkg" = "macOS .pkg 安装包 — 请通过 AirDrop 或导出到 Mac 安装。";
 "downloads.row.non_ios_hint_ipa" = "%@ .ipa 应用包 — 请通过 AirDrop 或导出到 %@ 设备安装。";
 
@@ -214,6 +222,7 @@
 "downloads.ota.open_ca_guide_button" = "打开 CA 证书信任向导";
 "downloads.ota.prompting_install" = "已唤起系统安装弹窗（保活任务运行中），请在系统提示中点击「安装」。";
 "downloads.ota.retrigger_button" = "重新唤起安装弹窗";
+"downloads.ota.ca_guide_short_button" = "CA 证书设置向导";
 "downloads.ota.transferring" = "系统 installd 正在拉取 IPA…";
 "downloads.ota.completed" = "IPA 回环传输已完成！iOS 正在主屏幕完成应用安装，服务将自动优雅关闭。";
 "downloads.ota.failed" = "安装出错：%@";
@@ -231,7 +240,7 @@
 "ca_guide.header_subtitle" = "iOS 规定 itms-services:// 本地回环安装必须通过受信任的 HTTPS 连接。ipatool 已在您的设备本地生成专属自签名根证书（私钥仅保存在本机沙盒，永不上传），只需完成以下一次性设置即可永久免电脑直装：";
 "ca_guide.fingerprint_label" = "本机根证书 SHA-256 指纹（用于核对）";
 "ca_guide.step1.title" = "下载本机 CA 描述文件";
-"ca_guide.step1.detail" = "点击下方按钮在 Safari 打开 http://localhost/ca.cer，在系统弹窗中点击「允许」下载描述文件。";
+"ca_guide.step1.detail" = "点击下方按钮在 Safari 打开 %@，在系统弹窗中点击「允许」下载描述文件。";
 "ca_guide.step1.button" = "在 Safari 下载本机 CA 证书";
 "ca_guide.step2.title" = "在「设置」中安装描述文件";
 "ca_guide.step2.detail" = "打开系统「设置」App → 点击顶部的「已下载描述文件」(或 通用 → VPN 与设备管理) → 选择 ipatool Local OTA Root CA 并点击右上角「安装」。";

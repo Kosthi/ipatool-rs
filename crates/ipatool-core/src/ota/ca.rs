@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -103,6 +103,9 @@ impl OtaCa {
         leaf_params.not_after = now + Duration::days(30);
         leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        // Disambiguate when multiple `ipatool Local OTA Root CA` profiles (e.g. desktop + iOS)
+        // are installed on the same device.
+        leaf_params.use_authority_key_identifier_extension = true;
 
         let mut dn = DistinguishedName::new();
         dn.push(DnType::CommonName, format!("ipatool OTA ({primary_host})"));
@@ -131,9 +134,13 @@ impl OtaCa {
             }
         }
 
-        let localhost_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        if !sans.contains(&SanType::IpAddress(localhost_ip)) {
-            sans.push(SanType::IpAddress(localhost_ip));
+        let localhost_ipv4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        if !sans.contains(&SanType::IpAddress(localhost_ipv4)) {
+            sans.push(SanType::IpAddress(localhost_ipv4));
+        }
+        let localhost_ipv6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        if !sans.contains(&SanType::IpAddress(localhost_ipv6)) {
+            sans.push(SanType::IpAddress(localhost_ipv6));
         }
         if let Ok(localhost_dns) = "localhost".try_into()
             && !sans.contains(&SanType::DnsName(localhost_dns))

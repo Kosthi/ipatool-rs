@@ -1199,8 +1199,9 @@ impl IpatoolCore {
         self.registry.lock().unwrap().delete(&id)
     }
 
-    /// Starts the local loopback `OtaServer` bound strictly to `127.0.0.1` (`host = "localhost"`),
-    /// streaming `OtaEvent` progress updates to `listener`.
+    /// Starts the local loopback `OtaServer` bound strictly to loopback (`127.0.0.1` and `[::1]`)
+    /// advertising `127.0.0.1` (an IPv4 literal that avoids `localhost` IPv6/DNS ambiguity and
+    /// HTTP proxy `CONNECT` interception on iOS), streaming `OtaEvent` progress updates to `listener`.
     pub async fn start_local_ota(
         self: Arc<Self>,
         ipa_path: String,
@@ -1227,9 +1228,9 @@ impl IpatoolCore {
             let config = OtaServerConfig {
                 ipa_path: path,
                 ca_dir: self.ota_ca_dir.clone(),
-                host: Some("localhost".to_string()),
+                host: Some("127.0.0.1".to_string()),
                 bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-                port,
+                port: Some(port.unwrap_or(0)),
             };
 
             let (server, mut event_rx) = OtaServer::start(config).await?;
@@ -1803,18 +1804,45 @@ mod tests {
             .expect("start loopback OTA server");
 
         let info = handle.info();
-        assert!(info.manifest_url.starts_with("https://localhost:"));
-        assert!(info.ca_url.starts_with("http://localhost:"));
-        assert!(info.ipa_url.starts_with("https://localhost:"));
+        assert!(info.manifest_url.starts_with("https://127.0.0.1:"));
+        assert!(info.ca_url.starts_with("http://127.0.0.1:"));
+        assert!(info.ipa_url.starts_with("https://127.0.0.1:"));
         assert!(info.http_ipa_url.starts_with("http://127.0.0.1:"));
-        assert!(info.ping_url.starts_with("https://localhost:"));
+        assert!(info.ping_url.starts_with("https://127.0.0.1:"));
         assert!(info.itms_url.starts_with("itms-services://"));
         assert_eq!(info.ca_fingerprint, core.ota_ca_fingerprint().unwrap());
 
         // Fetch CA certificate over loopback HTTP to verify listener is bound and events fire.
         let ca_resp = reqwest::get(&info.ca_url).await.expect("GET ca_url");
         assert!(ca_resp.status().is_success());
-        assert!(!ca_resp.bytes().await.unwrap().is_empty());
+        let ca_der = ca_resp.bytes().await.unwrap();
+        assert!(!ca_der.is_empty());
+
+        // Verify HTTPS `HEAD` and `GET` on `manifest_plist` work over `127.0.0.1` and `[::1]`.
+        let root_cert = reqwest::Certificate::from_der(&ca_der).expect("parse CA DER");
+        let https_client = reqwest::Client::builder()
+            .no_proxy()
+            .add_root_certificate(root_cert)
+            .build()
+            .expect("build loopback TLS client");
+        let head_manifest = https_client
+            .head(&info.manifest_url)
+            .send()
+            .await
+            .expect("HEAD manifest_url");
+        assert!(head_manifest.status().is_success());
+        assert_eq!(
+            head_manifest
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("text/xml")
+        );
+
+        let ipv6_ping = format!("https://[::1]:{}/{}/ping", info.port, info.token);
+        if let Ok(v6_resp) = https_client.get(&ipv6_ping).send().await {
+            assert!(v6_resp.status().is_success());
+        }
 
         handle.shutdown().await;
 

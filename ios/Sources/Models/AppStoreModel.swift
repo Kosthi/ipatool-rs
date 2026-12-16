@@ -556,10 +556,8 @@ final class AppStoreModel: ObservableObject {
             self.storefronts = supportedStorefronts
             if let acctCountry = current?.countryCode, !acctCountry.isEmpty {
                 self.selectedCountry = acctCountry
-            } else if let region = Locale.current.regionCode?.uppercased(),
-                      supportedStorefronts.contains(where: { $0.countryCode == region })
-            {
-                self.selectedCountry = region
+            } else if let detectedRegion = Self.detectPreferredStorefrontCountry(in: supportedStorefronts) {
+                self.selectedCountry = detectedRegion
             }
             self.otaCaFingerprint = (try? initialized.otaCaFingerprint()) ?? ""
             Self.excludeDownloadsFromBackup()
@@ -576,6 +574,30 @@ final class AppStoreModel: ObservableObject {
 
     var hasRunningDownloads: Bool {
         downloads.hasRunningDownloads
+    }
+
+    private static func detectPreferredStorefrontCountry(in storefronts: [FfiStorefront]) -> String? {
+        let validCodes = Set(storefronts.map(\.countryCode))
+        if let region = Locale.current.regionCode?.uppercased(), validCodes.contains(region) {
+            return region
+        }
+        for tag in Locale.preferredLanguages {
+            let parsed = Locale(identifier: tag)
+            if let region = parsed.regionCode?.uppercased(), validCodes.contains(region) {
+                return region
+            }
+            let lower = tag.lowercased()
+            if lower.hasPrefix("zh-hans") && validCodes.contains("CN") {
+                return "CN"
+            }
+            if lower.hasPrefix("zh-hant") && validCodes.contains("TW") {
+                return "TW"
+            }
+            if lower.hasPrefix("ja") && validCodes.contains("JP") {
+                return "JP"
+            }
+        }
+        return nil
     }
 
     /// Keeps downloaded packages (large, and downloadable again) out of iCloud and Finder backups.
