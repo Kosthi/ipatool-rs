@@ -24,6 +24,7 @@ pub mod macho;
 pub mod setup;
 pub mod unicorn;
 
+use std::path::Path;
 use std::sync::Arc;
 
 use url::Url;
@@ -195,6 +196,30 @@ pub async fn new_default_signer(
     let machine = machine::Machine::open(client, &cache_dir, &bundle).await?;
 
     new_signer(client, Arc::new(machine), config, hardware_id).await
+}
+
+/// Opens an emulated `storeagent` + `CoreFP` session to decrypt a FairPlay-protected
+/// macOS App Store `.pkg` download bound to `hardware_id` and `dp_info`.
+///
+/// Accepts a cloned `reqwest::Client` and `cache_dir` so callers holding an
+/// `AppleClient` mutex can release it before any asset download or VM startup.
+pub async fn open_store_agent(
+    http: &reqwest::Client,
+    cache_dir: &Path,
+    hardware_id: &[u8],
+    dp_info: &[u8],
+) -> Result<machine::store_agent::StoreAgent, ClientError> {
+    if dp_info.is_empty() {
+        return Err(ClientError::Sap("StoreAgent dpInfo is empty".into()));
+    }
+    if hardware_id.is_empty() || hardware_id.len() > 20 {
+        return Err(ClientError::Sap(format!(
+            "hardware ID must be 1-20 bytes, got {}",
+            hardware_id.len()
+        )));
+    }
+    let bundle = assets::load_store_agent(http, &cache_dir.join("apple-assets")).await?;
+    machine::store_agent::StoreAgent::open(http, cache_dir, bundle, hardware_id, dp_info).await
 }
 
 #[cfg(test)]

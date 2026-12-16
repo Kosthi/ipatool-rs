@@ -840,6 +840,8 @@ mod tests {
             stage: DownloadStage::Failed,
             progress: 4096,
             total: 8192,
+            decrypt_progress: 0,
+            decrypt_total: 0,
             output_path: None,
             partial_path: None,
             external_version_id: None,
@@ -872,6 +874,8 @@ mod tests {
             stage,
             progress: 0,
             total: 0,
+            decrypt_progress: 0,
+            decrypt_total: 0,
             output_path: None,
             partial_path: None,
             external_version_id: None,
@@ -1536,6 +1540,8 @@ mod tests {
             stage: DownloadStage::Downloading,
             progress: 100,
             total: 1000,
+            decrypt_progress: 0,
+            decrypt_total: 0,
             output_path: None,
             partial_path: None,
             external_version_id: None,
@@ -1660,6 +1666,8 @@ mod tests {
             stage: DownloadStage::Downloading,
             progress: 50,
             total: 100,
+            decrypt_progress: 0,
+            decrypt_total: 0,
             output_path: None,
             partial_path: None,
             external_version_id: None,
@@ -1702,6 +1710,8 @@ mod tests {
             stage: DownloadStage::Complete,
             progress: 100,
             total: 100,
+            decrypt_progress: 0,
+            decrypt_total: 0,
             output_path: Some(wrong_owner_ipa),
             partial_path: None,
             external_version_id: Some("850000".into()),
@@ -1788,6 +1798,8 @@ mod tests {
             stage: DownloadStage::Downloading,
             progress: 512,
             total: 1024,
+            decrypt_progress: 0,
+            decrypt_total: 0,
             output_path: None,
             partial_path: None,
             external_version_id: None,
@@ -1810,6 +1822,8 @@ mod tests {
             stage: DownloadStage::Complete,
             progress: 1024,
             total: 1024,
+            decrypt_progress: 0,
+            decrypt_total: 0,
             output_path: None,
             partial_path: None,
             external_version_id: None,
@@ -1989,6 +2003,8 @@ mod tests {
             stage: DownloadStage::Failed,
             progress: 13,
             total: 100,
+            decrypt_progress: 0,
+            decrypt_total: 0,
             output_path: None,
             partial_path: Some(shared_part.clone()),
             external_version_id: Some("42".into()),
@@ -2035,6 +2051,8 @@ mod tests {
                 stage: DownloadStage::Complete,
                 progress: 100,
                 total: 100,
+                decrypt_progress: 0,
+                decrypt_total: 0,
                 output_path: Some(out_us.clone()),
                 partial_path: None,
                 external_version_id: Some("42".into()),
@@ -2860,6 +2878,8 @@ mod tests {
                 stage: DownloadStage::Complete,
                 progress: 9,
                 total: 9,
+                decrypt_progress: 0,
+                decrypt_total: 0,
                 output_path: Some(existing_ipa.clone()),
                 partial_path: None,
                 external_version_id: Some("100".into()),
@@ -2882,6 +2902,8 @@ mod tests {
                 stage: DownloadStage::Complete,
                 progress: 5,
                 total: 5,
+                decrypt_progress: 0,
+                decrypt_total: 0,
                 output_path: Some(deleted_ipa),
                 partial_path: None,
                 external_version_id: Some("200".into()),
@@ -2904,6 +2926,8 @@ mod tests {
                 stage: DownloadStage::Downloading,
                 progress: 4,
                 total: 100,
+                decrypt_progress: 0,
+                decrypt_total: 0,
                 output_path: None,
                 partial_path: Some(partial_file.clone()),
                 external_version_id: Some("300".into()),
@@ -2972,6 +2996,8 @@ mod tests {
             stage: DownloadStage::Cancelled,
             progress: 0,
             total: 100,
+            decrypt_progress: 0,
+            decrypt_total: 0,
             output_path: None,
             partial_path: None,
             external_version_id: None,
@@ -3166,6 +3192,75 @@ mod tests {
             "cursor x ({}) must stay within frame width 24",
             pos.x
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn decrypting_progress_preserves_saved_download_progress_and_cancel_cleans_decrypted() {
+        let dir = temp_dir("decrypt-progress");
+        let partial = dir.join("com.example.mac_macos_111_10_1.0.pkg.partial");
+        let decrypted = ipatool_core::ipa::patch::decrypted_stage_path(&partial);
+        std::fs::write(&partial, vec![0u8; 1024]).unwrap();
+        std::fs::write(&decrypted, vec![0u8; 256]).unwrap();
+
+        let mut app = test_app();
+        app.downloads.push(DownloadTask {
+            id: 42,
+            account_id: AccountId::new("111").unwrap(),
+            account_email: "alice@example.com".into(),
+            account_label: "alice".into(),
+            app_id: 99,
+            bundle_id: "com.example.mac".into(),
+            app_name: "Mac App".into(),
+            platform: Platform::MacOS,
+            stage: DownloadStage::Downloading,
+            progress: 1024,
+            total: 1024,
+            decrypt_progress: 0,
+            decrypt_total: 0,
+            output_path: None,
+            partial_path: Some(partial.clone()),
+            external_version_id: Some("10".into()),
+            is_latest: true,
+            version_label: None,
+            auto_install: false,
+            retry_status: None,
+            error: None,
+            cancel_token: CancellationToken::new(),
+        });
+
+        crate::tui::process_action(
+            &mut app,
+            Action::DownloadProgress {
+                id: 42,
+                stage: DownloadStage::Decrypting,
+                progress: 256,
+                total: 1024,
+            },
+        )
+        .await;
+
+        assert_eq!(app.downloads[0].stage, DownloadStage::Decrypting);
+        assert_eq!(app.downloads[0].decrypt_progress, 256);
+        assert_eq!(app.downloads[0].decrypt_total, 1024);
+        assert_eq!(
+            app.downloads[0].progress, 1024,
+            "decrypt progress must not overwrite saved .partial progress"
+        );
+        assert_eq!(app.downloads[0].total, 1024);
+
+        // Cancelling during decryption preserves 100% downloaded `.partial` progress.
+        crate::tui::process_action(&mut app, Action::DownloadCancelled(42)).await;
+        assert_eq!(app.downloads[0].stage, DownloadStage::Cancelled);
+        assert_eq!(app.downloads[0].progress, 1024);
+        assert_eq!(app.downloads[0].decrypt_progress, 0);
+
+        // Removing the cancelled task deletes both `.partial` and `.partial.decrypted`.
+        crate::tui::process_action(&mut app, Action::CancelDownload(42)).await;
+        assert!(app.downloads.is_empty());
+        assert!(!partial.exists());
+        assert!(!decrypted.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

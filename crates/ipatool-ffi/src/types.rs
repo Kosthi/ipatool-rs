@@ -281,6 +281,10 @@ pub enum FfiDownloadStage {
         reason: String,
     },
     Patching,
+    Decrypting {
+        processed_bytes: u64,
+        total_bytes: u64,
+    },
     Completed,
 }
 

@@ -2,11 +2,11 @@
   <img src="media/logo.svg" alt="ipatool-rs logo" width="136">
 </p>
 
-<h1 align="center">ipatool-rs — App Store IPA Downloader TUI & CLI</h1>
+<h1 align="center">ipatool-rs — Apple App Store Downloader (TUI, CLI &amp; iOS App)</h1>
 
 <p align="center">
-  Search, purchase, and download <strong>iOS App Store IPA files</strong> — including <strong>older app versions</strong> — straight from your terminal.<br>
-  A fast, low-memory Rust alternative to <a href="https://github.com/majd/ipatool">ipatool</a> featuring an interactive TUI, streaming downloads, and a lightweight <code>auth/v1/native</code> + <code>X-Apple-AMD</code> signing engine.
+  Search, purchase, and download <strong>iOS, iPadOS, tvOS, visionOS (<code>.ipa</code>) and macOS (<code>.pkg</code>)</strong> apps — including <strong>older versions</strong> and <strong>delisted purchases</strong>.<br>
+  A lightweight Rust alternative to <a href="https://github.com/majd/ipatool">ipatool</a> with an interactive TUI, scriptable CLI, wireless OTA install, and a standalone <strong>no-JIT iOS app</strong>.
 </p>
 
 <p align="center">
@@ -95,7 +95,7 @@ While upstream Go [ipatool](https://github.com/majd/ipatool) has also been updat
 | **Native iOS app (No-JIT)** | ❌ Desktop CLI only | ✅ Standalone SwiftUI `ipatool-ios.ipa` (Unicorn-TCI, no jailbreak / no JIT, loopback OTA & TrollStore) |
 | **Credential storage** | Native OS keychain | ✅ Native OS keychain (macOS / Linux / Windows / iOS) |
 | **Reusable core library** | Go internal/pkg modules | ✅ Standalone async `ipatool-core` crate (`tokio` + `rustls`) |
-| **Scope** | Multi-platform packages (incl. macOS `.pkg`) + MCP | Lightweight TUI & CLI for iPhone, iPad, tvOS, and visionOS `.ipa` plus macOS `.pkg` |
+| **Scope** | Multi-platform packages (incl. macOS `.pkg`) + MCP | Lightweight TUI, CLI & no-JIT iOS app for iPhone, iPad, tvOS, and visionOS `.ipa` plus macOS `.pkg` |
 
 ## Features
 

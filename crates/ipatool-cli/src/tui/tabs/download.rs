@@ -90,6 +90,33 @@ pub fn render(f: &mut Frame, app: &mut App_, area: Rect) {
                         ListItem::new(header)
                     }
                 }
+                DownloadStage::Decrypting if dl.decrypt_total > 0 => {
+                    let ratio =
+                        (dl.decrypt_progress as f64 / dl.decrypt_total as f64).clamp(0.0, 1.0);
+                    let pct = (ratio * 100.0) as u64;
+
+                    let bar_width = 20usize.min(available_width / 3);
+                    let filled = (ratio * bar_width as f64) as usize;
+                    let empty = bar_width.saturating_sub(filled);
+                    let bar = format!("{}{}", "█".repeat(filled), "░".repeat(empty));
+
+                    let header = Line::from(vec![
+                        Span::styled(format!("  {} ", dl.app_name), theme::value()),
+                        Span::styled(platform_tag, theme::label()),
+                        Span::styled("  Decrypting ", theme::warning_style()),
+                        Span::styled(bar, theme::progress_gauge()),
+                        Span::styled(
+                            format!(
+                                "  {} / {} ({}%)",
+                                format_bytes(dl.decrypt_progress),
+                                format_bytes(dl.decrypt_total),
+                                pct,
+                            ),
+                            theme::label(),
+                        ),
+                    ]);
+                    ListItem::new(header)
+                }
                 DownloadStage::Failed | DownloadStage::Cancelled => {
                     let is_failed = dl.stage == DownloadStage::Failed;
                     let stage_style = if is_failed {
@@ -137,7 +164,8 @@ pub fn render(f: &mut Frame, app: &mut App_, area: Rect) {
                         DownloadStage::Downloading
                         | DownloadStage::Retrying
                         | DownloadStage::Purchasing
-                        | DownloadStage::Patching => theme::warning_style(),
+                        | DownloadStage::Patching
+                        | DownloadStage::Decrypting => theme::warning_style(),
                         DownloadStage::Queued
                         | DownloadStage::Cancelled
                         | DownloadStage::Failed => theme::label(),
@@ -182,6 +210,7 @@ pub fn render(f: &mut Frame, app: &mut App_, area: Rect) {
                             DownloadStage::Queued
                                 | DownloadStage::Purchasing
                                 | DownloadStage::Patching
+                                | DownloadStage::Decrypting
                         )
                     {
                         spans.push(Span::styled("  [OTA queued]", theme::label()));

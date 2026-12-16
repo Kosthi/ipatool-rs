@@ -189,6 +189,7 @@
 "download.stage.paused" = "Paused — partial data saved";
 "download.stage.paused_failed" = "Download interrupted — partial data saved";
 "download.stage.patching" = "Finalizing package in place…";
+"download.stage.decrypting" = "Decrypting macOS package…";
 "download.stage.completed" = "Completed";
 
 "downloads.nav_title" = "Downloads & Install";

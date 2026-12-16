@@ -1388,7 +1388,12 @@ public protocol IpatoolCoreProtocol: AnyObject, Sendable {
     /**
      * Acquires download info for `platform` under the currently active account (optionally
      * auto-purchasing a free license), streams the `.ipa` or macOS `.pkg` to a resumable
-     * `.partial` file, finalizes in place without a 2x flash copy, and records it.
+     * `.partial` file with automatic HTTP `Range` retries and CDN URL refresh, finalizes it
+     * (`.ipa` in place without a 2x flash copy; FairPlay-protected macOS `.pkg` via a sibling
+     * `.partial.decrypted` stream so `.partial` stays intact if interrupted), and records it.
+     *
+     * On network drop or cancellation, the `.partial` file is preserved on disk so subsequent
+     * calls resume seamlessly from the last flushed byte.
      */
     func downloadIpa(appId: Int64, bundleId: String?, appName: String?, artworkUrl: String?, externalVersionId: String?, platform: FfiPlatform, autoPurchase: Bool, progress: FfiDownloadProgressCallback?, cancelToken: FfiCancelToken?) async throws  -> FfiDownloadedIpa
     
@@ -1444,7 +1449,8 @@ public protocol IpatoolCoreProtocol: AnyObject, Sendable {
     /**
      * Signs out of the currently active Apple ID, clearing its Keychain credentials, session
      * cookies, and any pending 2FA sign-in. If other saved accounts remain, automatically falls
-     * back to the next active account.
+     * back to the next active account; if no active account is selected, returns `Ok(())`
+     * without removing saved accounts.
      */
     func logout() throws 
     
@@ -1654,7 +1660,12 @@ open func discardPartialPath(partialPath: String) -> UInt64  {
     /**
      * Acquires download info for `platform` under the currently active account (optionally
      * auto-purchasing a free license), streams the `.ipa` or macOS `.pkg` to a resumable
-     * `.partial` file, finalizes in place without a 2x flash copy, and records it.
+     * `.partial` file with automatic HTTP `Range` retries and CDN URL refresh, finalizes it
+     * (`.ipa` in place without a 2x flash copy; FairPlay-protected macOS `.pkg` via a sibling
+     * `.partial.decrypted` stream so `.partial` stays intact if interrupted), and records it.
+     *
+     * On network drop or cancellation, the `.partial` file is preserved on disk so subsequent
+     * calls resume seamlessly from the last flushed byte.
      */
 open func downloadIpa(appId: Int64, bundleId: String?, appName: String?, artworkUrl: String?, externalVersionId: String?, platform: FfiPlatform, autoPurchase: Bool, progress: FfiDownloadProgressCallback?, cancelToken: FfiCancelToken?)async throws  -> FfiDownloadedIpa  {
     return
@@ -1808,7 +1819,8 @@ open func login(email: String, password: String, authCode: String?)async throws 
     /**
      * Signs out of the currently active Apple ID, clearing its Keychain credentials, session
      * cookies, and any pending 2FA sign-in. If other saved accounts remain, automatically falls
-     * back to the next active account.
+     * back to the next active account; if no active account is selected, returns `Ok(())`
+     * without removing saved accounts.
      */
 open func logout()throws   {try rustCallWithError(FfiConverterTypeFfiError_lift) {
         uniffiCallStatus in
@@ -2800,6 +2812,8 @@ public enum FfiDownloadStage: Equatable, Hashable {
     case retrying(attempt: UInt32, maxRetries: UInt32, receivedBytes: UInt64, totalBytes: UInt64?, reason: String
     )
     case patching
+    case decrypting(processedBytes: UInt64, totalBytes: UInt64
+    )
     case completed
 
 
@@ -2837,7 +2851,10 @@ public struct FfiConverterTypeFfiDownloadStage: FfiConverterRustBuffer {
         
         case 6: return .patching
         
-        case 7: return .completed
+        case 7: return .decrypting(processedBytes: try FfiConverterUInt64.read(from: &buf), totalBytes: try FfiConverterUInt64.read(from: &buf)
+        )
+        
+        case 8: return .completed
         
         default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -2881,8 +2898,14 @@ public struct FfiConverterTypeFfiDownloadStage: FfiConverterRustBuffer {
             writeInt(&buf, Int32(6))
         
         
-        case .completed:
+        case let .decrypting(processedBytes,totalBytes):
             writeInt(&buf, Int32(7))
+            FfiConverterUInt64.write(processedBytes, into: &buf)
+            FfiConverterUInt64.write(totalBytes, into: &buf)
+            
+        
+        case .completed:
+            writeInt(&buf, Int32(8))
         
         }
     }
@@ -3824,7 +3847,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_discard_partial_path() != 18012) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_download_ipa() != 60635) {
+    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_download_ipa() != 48680) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_download_ipa_for_account() != 13017) {
@@ -3848,7 +3871,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_login() != 13766) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_logout() != 10205) {
+    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_logout() != 14276) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_lookup_app() != 14061) {

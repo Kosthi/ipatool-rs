@@ -29,23 +29,32 @@ pub struct Paths {
 
 /// Returns the cached paths, downloading anything missing.
 pub async fn ensure(client: &AppleClient, cache_dir: &Path) -> Result<Paths, ClientError> {
+    ensure_with_http(client.http(), cache_dir).await
+}
+
+/// Same as [`ensure`], accepting a cloned HTTP client so callers holding an
+/// `AppleClient` lock can release it before any network I/O.
+pub async fn ensure_with_http(
+    http: &reqwest::Client,
+    cache_dir: &Path,
+) -> Result<Paths, ClientError> {
     let artifact = artifact::current()?;
     let directory = cache_dir.join(format!("unicorn-{VERSION}"));
 
     let mut dependencies = Vec::with_capacity(artifact.dependencies.len());
 
     for dependency in artifact.dependencies {
-        dependencies.push(ensure_one(client, &directory, dependency).await?);
+        dependencies.push(ensure_one(http, &directory, dependency).await?);
     }
 
     Ok(Paths {
         dependencies,
-        library: ensure_one(client, &directory, artifact).await?,
+        library: ensure_one(http, &directory, artifact).await?,
     })
 }
 
 async fn ensure_one(
-    client: &AppleClient,
+    http: &reqwest::Client,
     directory: &Path,
     artifact: &Artifact,
 ) -> Result<PathBuf, ClientError> {
@@ -70,7 +79,7 @@ async fn ensure_one(
         Err(e) => {
             tracing::debug!("{} cache unusable: {e}", artifact.filename);
 
-            let library = download(client, artifact).await?;
+            let library = download(http, artifact).await?;
 
             std::fs::create_dir_all(directory)
                 .map_err(|e| ClientError::Sap(format!("create Unicorn cache: {e}")))?;
@@ -93,10 +102,10 @@ async fn ensure_one(
     Ok(load_path)
 }
 
-async fn download(client: &AppleClient, artifact: &Artifact) -> Result<Vec<u8>, ClientError> {
+async fn download(http: &reqwest::Client, artifact: &Artifact) -> Result<Vec<u8>, ClientError> {
     tracing::info!("downloading {} (Unicorn {VERSION})", artifact.filename);
 
-    let response = client.http().get(artifact.url).send().await?;
+    let response = http.get(artifact.url).send().await?;
 
     if !response.status().is_success() {
         return Err(ClientError::Sap(format!(
@@ -397,7 +406,7 @@ mod tests {
 
         for artifact in artifact::ALL {
             for artifact in std::iter::once(*artifact).chain(artifact.dependencies) {
-                let library = download(&client, artifact)
+                let library = download(client.http(), artifact)
                     .await
                     .unwrap_or_else(|e| panic!("{}: {e}", artifact.url));
 
