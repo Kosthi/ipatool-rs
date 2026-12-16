@@ -197,16 +197,19 @@
 "download.stage.patching" = "正在原地完成包封装（零双倍拷贝）…";
 "download.stage.decrypting" = "正在解密 macOS 安装包…";
 "download.stage.completed" = "已完成";
+"download.toast.started" = "已加入下载：%@";
+"download.toast.resumed" = "已继续下载：%@";
+"download.toast.already_downloading" = "正在下载中：%@";
 
 "downloads.nav_title" = "下载与安装";
-"downloads.ota.section" = "本机回环 OTA 安装会话 (127.0.0.1)";
+"downloads.ota.section" = "本机回环 OTA 安装会话 (ipatool.localhost)";
 "downloads.active.section" = "下载队列 (%@)";
 "downloads.active.cancel_accessibility" = "取消下载";
 "downloads.active.pause_accessibility" = "暂停下载";
 "downloads.completed.section_packages" = "已就绪安装包 (%@)";
 "downloads.completed.empty_row" = "暂无已下载的应用包";
 "downloads.empty.title" = "暂无下载任务";
-"downloads.empty.subtitle" = "iPhone 与 iPad IPA 可通过本机 127.0.0.1 回环 OTA 直装到桌面；tvOS、macOS (.pkg) 与 visionOS 应用包支持一键 AirDrop 或导出分享。";
+"downloads.empty.subtitle" = "iPhone 与 iPad IPA 可通过本机回环 OTA 直装到桌面；tvOS、macOS (.pkg) 与 visionOS 应用包支持一键 AirDrop 或导出分享。";
 "downloads.row.install_ota" = "本机安装";
 "downloads.row.install_trollstore" = "TrollStore";
 "downloads.row.install_disabled" = "不支持本机安装";
@@ -217,7 +220,7 @@
 "downloads.row.non_ios_hint_ipa" = "%@ .ipa 应用包 — 请通过 AirDrop 或导出到 %@ 设备安装。";
 
 "downloads.ota.default_title" = "本机 OTA 服务";
-"downloads.ota.starting_server" = "正在启动 127.0.0.1 本机 HTTPS OTA 服务…";
+"downloads.ota.starting_server" = "正在启动本机 HTTPS OTA 服务 (ipatool.localhost)…";
 "downloads.ota.awaiting_ca_trust" = "首次安装需信任本机自签 OTA 根证书。";
 "downloads.ota.open_ca_guide_button" = "打开 CA 证书信任向导";
 "downloads.ota.prompting_install" = "已唤起系统安装弹窗（保活任务运行中），请在系统提示中点击「安装」。";

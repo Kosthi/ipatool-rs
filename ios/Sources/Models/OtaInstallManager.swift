@@ -38,6 +38,14 @@ final class OtaSessionState: ObservableObject {
 final class OtaInstallManager: ObservableObject {
     private static let progressPublishInterval: TimeInterval = 0.2
     private static let manualTrollStoreSchemeDefaultsKey = "ipatool.trollstore.url_scheme_enabled"
+    private static let pendingOtaSessionDefaultsKey = "ipatool.ota.pending_session"
+    private static let pendingOtaSessionTtlSeconds: Int64 = 30 * 60
+
+    private struct PersistedOtaSession: Codable {
+        let ipaFilename: String
+        let port: UInt16
+        let startedAtUnix: Int64
+    }
 
     let sessionState = OtaSessionState()
 
@@ -57,6 +65,7 @@ final class OtaInstallManager: ObservableObject {
     private var sessionGeneration: UInt64 = 0
     private var lastProgressPublishUptime: TimeInterval = 0
     private var pendingModeIsTrollStore: Bool = false
+    private var isRestoringSession: Bool = false
     /// What the loopback session serves, to restart its server after iOS suspended the app
     /// while the user was trusting the CA in Settings.
     private var pendingIpaPath: String?
@@ -142,7 +151,7 @@ final class OtaInstallManager: ObservableObject {
         }
     }
 
-    /// Starts a 127.0.0.1 (`localhost`) loopback OTA session, checks whether iOS trusts our
+    /// Starts an `ipatool.localhost` loopback OTA session, checks whether iOS trusts our
     /// persistent local Root CA via `URLSession` against `ping_url`, guides the user through
     /// one-time CA trust if untrusted, and launches `itms-services://` with background keep-alive.
     func startLoopbackOtaInstall(ipa: FfiDownloadedIpa, core: IpatoolCore?) {
@@ -154,11 +163,39 @@ final class OtaInstallManager: ObservableObject {
             setPhase(.failed(L10n.tr("ota.error.core_uninitialized")))
             return
         }
+        // If we are already serving this exact IPA (e.g. auto-restored after a mid-install
+        // force-kill), keep the running server alive so any in-flight `appstored` retry is not
+        // interrupted, and simply verify trust / re-prompt `itms-services://`.
+        if !pendingModeIsTrollStore,
+           pendingIpaPath == ipa.filePath,
+           serverHandle != nil,
+           let existingInfo = activeSession
+        {
+            pendingCore = core
+            let gen = sessionGeneration
+            Task {
+                let trusted = await checkHttpsCaTrusted(pingUrl: existingInfo.pingUrl)
+                guard gen == sessionGeneration else { return }
+                if trusted {
+                    if showCaGuideSheet {
+                        showCaGuideSheet = false
+                    }
+                    triggerItmsInstall(info: existingInfo)
+                } else {
+                    setPhase(.awaitingCaTrust)
+                    if !showCaGuideSheet {
+                        showCaGuideSheet = true
+                    }
+                }
+            }
+            return
+        }
         pendingModeIsTrollStore = false
         pendingIpaPath = ipa.filePath
         pendingCore = core
+        let preferredPort = persistedPreferredPort(forIpaPath: ipa.filePath)
         Task {
-            guard let gen = await prepareSession(ipaPath: ipa.filePath, core: core),
+            guard let gen = await prepareSession(ipaPath: ipa.filePath, core: core, preferredPort: preferredPort),
                   let info = activeSession
             else { return }
 
@@ -176,6 +213,48 @@ final class OtaInstallManager: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Restores a recently interrupted OTA install session after a force-kill by re-binding the
+    /// exact same loopback port and deterministic token so `appstored`'s pending Home Screen
+    /// install retries reconnect and finish automatically.
+    func restoreInterruptedSessionIfNeeded(core: IpatoolCore?) async {
+        guard !isRestoringSession, serverHandle == nil, activeSession == nil, phase == .idle, let core else {
+            return
+        }
+        isRestoringSession = true
+        defer { isRestoringSession = false }
+
+        guard let persisted = loadPersistedOtaSession() else { return }
+        let now = Int64(Date().timeIntervalSince1970)
+        guard now - persisted.startedAtUnix <= Self.pendingOtaSessionTtlSeconds else {
+            clearPersistedOtaSession()
+            return
+        }
+        guard let downloadsDir = FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("ipatool/downloads", isDirectory: true)
+        else { return }
+        let ipaUrl = downloadsDir.appendingPathComponent(persisted.ipaFilename, isDirectory: false)
+        guard FileManager.default.fileExists(atPath: ipaUrl.path) else {
+            clearPersistedOtaSession()
+            return
+        }
+
+        pendingModeIsTrollStore = false
+        pendingIpaPath = ipaUrl.path
+        pendingCore = core
+        guard await prepareSession(
+            ipaPath: ipaUrl.path,
+            core: core,
+            preferredPort: persisted.port
+        ) != nil,
+              activeSession != nil
+        else {
+            clearPersistedOtaSession()
+            return
+        }
+        setPhase(.promptingSystemInstall)
     }
 
     /// One-tap zero-CA direct installation via TrollStore (`apple-magnifier://install?url=http://127.0.0.1...`).
@@ -197,7 +276,7 @@ final class OtaInstallManager: ObservableObject {
         }
     }
 
-    /// Opens `http://localhost:{port}/{token}/ca.cer` in Safari to trigger iOS Profile Download.
+    /// Opens `http://ipatool.localhost:{port}/{token}/ca.cer` in Safari to trigger iOS Profile Download.
     func downloadCaProfileInSafari() {
         guard let raw = activeSession?.caUrl, let url = URL(string: raw) else { return }
         beginKeepAliveBackgroundTask()
@@ -222,19 +301,24 @@ final class OtaInstallManager: ObservableObject {
         }
     }
 
-    /// Re-checks CA trust when returning to the foreground during CA setup, first restarting
-    /// the server if iOS ended the background keep-alive while the user was in Settings.
-    func handleAppDidBecomeActive() async {
+    /// Re-checks CA trust when returning to the foreground during CA setup, or restores a
+    /// suspended/interrupted OTA install session so `appstored` retries can reconnect.
+    func handleAppDidBecomeActive(core: IpatoolCore? = nil) async {
         refreshCapabilities()
-        guard showCaGuideSheet || phase == .awaitingCaTrust else { return }
-        if serverHandle == nil {
-            guard let ipaPath = pendingIpaPath, let core = pendingCore else { return }
-            guard await prepareSession(ipaPath: ipaPath, core: core) != nil,
-                  activeSession != nil
-            else { return }
-            setPhase(.awaitingCaTrust)
+        if showCaGuideSheet || phase == .awaitingCaTrust {
+            if serverHandle == nil {
+                guard let ipaPath = pendingIpaPath, let effectiveCore = core ?? pendingCore else { return }
+                guard await prepareSession(ipaPath: ipaPath, core: effectiveCore) != nil,
+                      activeSession != nil
+                else { return }
+                setPhase(.awaitingCaTrust)
+            }
+            await verifyCaTrustAndProceed()
+            return
         }
-        await verifyCaTrustAndProceed()
+        if serverHandle == nil {
+            await restoreInterruptedSessionIfNeeded(core: core ?? pendingCore)
+        }
     }
 
     func retriggerSystemPrompt() {
@@ -257,12 +341,43 @@ final class OtaInstallManager: ObservableObject {
             showCaGuideSheet = false
         }
         pendingIpaPath = nil
+        clearPersistedOtaSession()
         shutDownServer()
         setPhase(.idle)
         endKeepAliveBackgroundTask()
     }
 
     // MARK: - Private Helpers
+
+    private func loadPersistedOtaSession() -> PersistedOtaSession? {
+        guard let data = UserDefaults.standard.data(forKey: Self.pendingOtaSessionDefaultsKey) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(PersistedOtaSession.self, from: data)
+    }
+
+    private func persistedPreferredPort(forIpaPath ipaPath: String) -> UInt16? {
+        guard let persisted = loadPersistedOtaSession() else { return nil }
+        let filename = (ipaPath as NSString).lastPathComponent
+        return persisted.ipaFilename == filename ? persisted.port : nil
+    }
+
+    private func savePersistedOtaSession(ipaPath: String, port: UInt16) {
+        let filename = (ipaPath as NSString).lastPathComponent
+        guard !filename.isEmpty else { return }
+        let payload = PersistedOtaSession(
+            ipaFilename: filename,
+            port: port,
+            startedAtUnix: Int64(Date().timeIntervalSince1970)
+        )
+        if let data = try? JSONEncoder().encode(payload) {
+            UserDefaults.standard.set(data, forKey: Self.pendingOtaSessionDefaultsKey)
+        }
+    }
+
+    private func clearPersistedOtaSession() {
+        UserDefaults.standard.removeObject(forKey: Self.pendingOtaSessionDefaultsKey)
+    }
 
     private func setPhase(_ newPhase: OtaInstallPhase) {
         if sessionState.phase != newPhase {
@@ -280,7 +395,11 @@ final class OtaInstallManager: ObservableObject {
         }
     }
 
-    private func prepareSession(ipaPath: String, core: IpatoolCore) async -> UInt64? {
+    private func prepareSession(
+        ipaPath: String,
+        core: IpatoolCore,
+        preferredPort: UInt16? = nil
+    ) async -> UInt64? {
         sessionGeneration &+= 1
         let gen = sessionGeneration
         lastProgressPublishUptime = 0
@@ -303,7 +422,7 @@ final class OtaInstallManager: ObservableObject {
         }
 
         do {
-            let handle = try await core.startLocalOta(ipaPath: ipaPath, port: nil, listener: bridge)
+            let handle = try await core.startLocalOta(ipaPath: ipaPath, port: preferredPort, listener: bridge)
             // Closed or superseded by a newer start while the server was starting.
             guard gen == sessionGeneration && phase == .startingServer else {
                 await handle.shutdown()
@@ -325,6 +444,9 @@ final class OtaInstallManager: ObservableObject {
         guard let itmsUrl = URL(string: info.itmsUrl) else {
             setPhase(.failed(L10n.tr("ota.error.invalid_itms_url")))
             return
+        }
+        if let ipaPath = pendingIpaPath {
+            savePersistedOtaSession(ipaPath: ipaPath, port: info.port)
         }
         beginKeepAliveBackgroundTask()
         setPhase(.promptingSystemInstall)
@@ -364,7 +486,7 @@ final class OtaInstallManager: ObservableObject {
         }
     }
 
-    /// Probes `https://127.0.0.1:{port}/{token}/ping` using an ephemeral `URLSession` backed by
+    /// Probes `https://ipatool.localhost:{port}/{token}/ping` using an ephemeral `URLSession` backed by
     /// iOS's system `SecTrust` store — matching `itunesstored` / `installd`'s Root CA trust check.
     private func checkHttpsCaTrusted(pingUrl: String) async -> Bool {
         guard let url = URL(string: pingUrl) else { return false }
@@ -408,6 +530,7 @@ final class OtaInstallManager: ObservableObject {
                 setPhase(.transferring(sent: sentBytes, total: totalBytes, speed: bytesPerSec))
             }
         case .transferComplete:
+            clearPersistedOtaSession()
             setPhase(.completed)
             scheduleGracefulPostInstallShutdown(generation: generation)
         }
@@ -439,14 +562,21 @@ final class OtaInstallManager: ObservableObject {
         }
     }
 
-    /// iOS is about to suspend the app. A session waiting for CA trust keeps its phase and
-    /// guide, and its server restarts in `handleAppDidBecomeActive()`; any other session ends.
+    /// iOS is about to suspend the app. Shut down the socket cleanly while preserving any
+    /// unfinished persisted OTA session so returning to the app (or reopening after a force-kill)
+    /// rebinds the exact same port & token for `appstored` to finish installing.
     private func keepAliveExpired() {
         endKeepAliveBackgroundTask()
         if showCaGuideSheet || phase == .awaitingCaTrust {
             shutDownServer()
-        } else {
+        } else if phase == .completed {
             stopSession()
+        } else {
+            sessionGeneration &+= 1
+            autoShutdownTask?.cancel()
+            autoShutdownTask = nil
+            shutDownServer()
+            setPhase(.idle)
         }
     }
 

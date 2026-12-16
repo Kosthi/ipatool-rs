@@ -197,16 +197,19 @@
 "download.stage.patching" = "Finalizing package in place…";
 "download.stage.decrypting" = "Decrypting macOS package…";
 "download.stage.completed" = "Completed";
+"download.toast.started" = "Added \"%@\" to Downloads";
+"download.toast.resumed" = "Resumed \"%@\"";
+"download.toast.already_downloading" = "Already downloading \"%@\"";
 
 "downloads.nav_title" = "Downloads & Install";
-"downloads.ota.section" = "Local Loopback OTA Session (127.0.0.1)";
+"downloads.ota.section" = "Local Loopback OTA Session (ipatool.localhost)";
 "downloads.active.section" = "Downloads Queue (%@)";
 "downloads.active.cancel_accessibility" = "Cancel Download";
 "downloads.active.pause_accessibility" = "Pause Download";
 "downloads.completed.section_packages" = "Ready Packages (%@)";
 "downloads.completed.empty_row" = "No downloaded packages yet";
 "downloads.empty.title" = "No Downloads Yet";
-"downloads.empty.subtitle" = "iPhone & iPad IPAs can be installed directly via 127.0.0.1 loopback OTA, while tvOS, macOS (.pkg), and visionOS packages can be exported or AirDropped.";
+"downloads.empty.subtitle" = "iPhone & iPad IPAs can be installed directly via local loopback OTA, while tvOS, macOS (.pkg), and visionOS packages can be exported or AirDropped.";
 "downloads.row.install_ota" = "Install";
 "downloads.row.install_trollstore" = "TrollStore";
 "downloads.row.install_disabled" = "Install Unavailable";
@@ -217,7 +220,7 @@
 "downloads.row.non_ios_hint_ipa" = "%@ .ipa package — AirDrop or export to install on %@.";
 
 "downloads.ota.default_title" = "Local OTA Server";
-"downloads.ota.starting_server" = "Starting 127.0.0.1 local HTTPS OTA server…";
+"downloads.ota.starting_server" = "Starting local HTTPS OTA server (ipatool.localhost)…";
 "downloads.ota.awaiting_ca_trust" = "First-time install requires trusting the local self-signed OTA Root CA.";
 "downloads.ota.open_ca_guide_button" = "Open CA Certificate Setup Guide";
 "downloads.ota.prompting_install" = "System install prompt triggered (background keep-alive active). Tap \"Install\" in the iOS dialog.";

@@ -1200,8 +1200,9 @@ impl IpatoolCore {
     }
 
     /// Starts the local loopback `OtaServer` bound strictly to loopback (`127.0.0.1` and `[::1]`)
-    /// advertising `127.0.0.1` (an IPv4 literal that avoids `localhost` IPv6/DNS ambiguity and
-    /// HTTP proxy `CONNECT` interception on iOS), streaming `OtaEvent` progress updates to `listener`.
+    /// advertising `ipatool.localhost` (RFC 6761: resolves natively to loopback offline and bypasses
+    /// both Fake-IP proxies and iOS `appstored`'s `ASDErrorDomain Code=850` literal-IP rejection),
+    /// streaming `OtaEvent` progress updates to `listener`.
     pub async fn start_local_ota(
         self: Arc<Self>,
         ipa_path: String,
@@ -1225,15 +1226,27 @@ impl IpatoolCore {
                 });
             }
 
+            let (host, bind_ip) = resolve_local_ota_host();
             let config = OtaServerConfig {
                 ipa_path: path,
                 ca_dir: self.ota_ca_dir.clone(),
-                host: Some("127.0.0.1".to_string()),
-                bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-                port: Some(port.unwrap_or(0)),
+                host: Some(host),
+                bind_ip,
+                port,
+                deterministic_token: true,
             };
 
-            let (server, mut event_rx) = OtaServer::start(config).await?;
+            let (server, mut event_rx) = match OtaServer::start(config.clone()).await {
+                Ok(started) => started,
+                // If a persisted explicit port is now held by another process, fall back to the
+                // default preferred port / OS-assigned ephemeral port instead of failing install.
+                Err(_) if port.is_some_and(|p| p != 0) => {
+                    let mut fallback = config;
+                    fallback.port = None;
+                    OtaServer::start(fallback).await?
+                }
+                Err(e) => return Err(e.into()),
+            };
             if let Some(cb) = listener {
                 tokio::spawn(async move {
                     while let Some(ev) = event_rx.recv().await {
@@ -1638,6 +1651,20 @@ fn sanitize_filename_component(raw: &str) -> String {
     }
 }
 
+/// Chooses the advertised host and bind IP for on-device iOS OTA installation.
+///
+/// iOS `appstored` rejects literal local IP hosts (`127.0.0.1`, `::1`, and even the device's
+/// own Wi-Fi LAN IP) and bare `localhost` via `nw_path_evaluator` with `ASDErrorDomain Code=850`
+/// (`"The manifest URL isn't external"`). Using the RFC 6761 subdomain `ipatool.localhost`
+/// resolves natively to `127.0.0.1` / `::1` offline (unaffected by Fake-IP VPNs/proxies) while
+/// passing `appstored`'s external manifest URL validation.
+fn resolve_local_ota_host() -> (String, IpAddr) {
+    (
+        "ipatool.localhost".to_string(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+    )
+}
+
 fn directory_size(path: &Path) -> u64 {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return 0;
@@ -1804,27 +1831,45 @@ mod tests {
             .expect("start loopback OTA server");
 
         let info = handle.info();
-        assert!(info.manifest_url.starts_with("https://127.0.0.1:"));
-        assert!(info.ca_url.starts_with("http://127.0.0.1:"));
-        assert!(info.ipa_url.starts_with("https://127.0.0.1:"));
+        assert!(info.manifest_url.starts_with("https://ipatool.localhost:"));
+        assert!(info.ca_url.starts_with("http://ipatool.localhost:"));
+        assert!(info.ipa_url.starts_with("https://ipatool.localhost:"));
         assert!(info.http_ipa_url.starts_with("http://127.0.0.1:"));
-        assert!(info.ping_url.starts_with("https://127.0.0.1:"));
+        assert!(info.ping_url.starts_with("https://ipatool.localhost:"));
         assert!(info.itms_url.starts_with("itms-services://"));
         assert_eq!(info.ca_fingerprint, core.ota_ca_fingerprint().unwrap());
 
         // Fetch CA certificate over loopback HTTP to verify listener is bound and events fire.
-        let ca_resp = reqwest::get(&info.ca_url).await.expect("GET ca_url");
+        // Pin `ipatool.localhost` explicitly so Linux/Windows CI runners without RFC 6761
+        // subdomain resolution in `/etc/hosts` still connect cleanly to 127.0.0.1.
+        let http_client = reqwest::Client::builder()
+            .no_proxy()
+            .resolve(
+                "ipatool.localhost",
+                std::net::SocketAddr::from(([127, 0, 0, 1], info.port)),
+            )
+            .build()
+            .expect("build HTTP client");
+        let ca_resp = http_client
+            .get(&info.ca_url)
+            .send()
+            .await
+            .expect("GET ca_url");
         assert!(ca_resp.status().is_success());
         let ca_der = ca_resp.bytes().await.unwrap();
         assert!(!ca_der.is_empty());
 
-        // Verify HTTPS `HEAD` and `GET` on `manifest_plist` work over `127.0.0.1` and `[::1]`.
+        // Verify HTTPS `HEAD` on `manifest.plist` works with the issued `ipatool.localhost` SAN.
         let root_cert = reqwest::Certificate::from_der(&ca_der).expect("parse CA DER");
         let https_client = reqwest::Client::builder()
             .no_proxy()
             .add_root_certificate(root_cert)
+            .resolve(
+                "ipatool.localhost",
+                std::net::SocketAddr::from(([127, 0, 0, 1], info.port)),
+            )
             .build()
-            .expect("build loopback TLS client");
+            .expect("build OTA TLS client");
         let head_manifest = https_client
             .head(&info.manifest_url)
             .send()
@@ -1845,6 +1890,15 @@ mod tests {
         }
 
         handle.shutdown().await;
+
+        // Restarting local OTA for the same IPA must reproduce the exact same token so iOS
+        // `appstored` retries reconnect seamlessly after a mid-install force-kill.
+        let handle2 = Arc::clone(&core)
+            .start_local_ota(ipa_path.to_string_lossy().into_owned(), Some(0), None)
+            .await
+            .expect("restart loopback OTA server");
+        assert_eq!(handle2.info().token, info.token);
+        handle2.shutdown().await;
 
         assert!(
             events

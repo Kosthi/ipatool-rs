@@ -1491,8 +1491,9 @@ public protocol IpatoolCoreProtocol: AnyObject, Sendable {
     
     /**
      * Starts the local loopback `OtaServer` bound strictly to loopback (`127.0.0.1` and `[::1]`)
-     * advertising `127.0.0.1` (an IPv4 literal that avoids `localhost` IPv6/DNS ambiguity and
-     * HTTP proxy `CONNECT` interception on iOS), streaming `OtaEvent` progress updates to `listener`.
+     * advertising `ipatool.localhost` (RFC 6761: resolves natively to loopback offline and bypasses
+     * both Fake-IP proxies and iOS `appstored`'s `ASDErrorDomain Code=850` literal-IP rejection),
+     * streaming `OtaEvent` progress updates to `listener`.
      */
     func startLocalOta(ipaPath: String, port: UInt16?, listener: FfiOtaEventCallback?) async throws  -> FfiOtaServerHandle
     
@@ -1934,8 +1935,9 @@ open func setAccountAlias(accountId: String, alias: String?)throws  -> FfiAccoun
     
     /**
      * Starts the local loopback `OtaServer` bound strictly to loopback (`127.0.0.1` and `[::1]`)
-     * advertising `127.0.0.1` (an IPv4 literal that avoids `localhost` IPv6/DNS ambiguity and
-     * HTTP proxy `CONNECT` interception on iOS), streaming `OtaEvent` progress updates to `listener`.
+     * advertising `ipatool.localhost` (RFC 6761: resolves natively to loopback offline and bypasses
+     * both Fake-IP proxies and iOS `appstored`'s `ASDErrorDomain Code=850` literal-IP rejection),
+     * streaming `OtaEvent` progress updates to `listener`.
      */
 open func startLocalOta(ipaPath: String, port: UInt16?, listener: FfiOtaEventCallback?)async throws  -> FfiOtaServerHandle  {
     return
@@ -2344,7 +2346,7 @@ public func FfiConverterTypeFfiDownloadedIpa_lift(_ buf: RustBuffer) throws -> F
 
 
 /**
- * Session endpoints and metadata for a running loopback `OtaServer` (`127.0.0.1` / `localhost`).
+ * Session endpoints and metadata for a running loopback `OtaServer` (`ipatool.localhost`).
  */
 public struct FfiOtaSessionInfo: Equatable, Hashable {
     public var port: UInt16
@@ -2359,7 +2361,7 @@ public struct FfiOtaSessionInfo: Equatable, Hashable {
      */
     public var httpIpaUrl: String
     /**
-     * HTTPS probe endpoint (`https://127.0.0.1:{port}/{token}/ping`) used by iOS
+     * HTTPS probe endpoint (`https://ipatool.localhost:{port}/{token}/ping`) used by iOS
      * `URLSession` to verify system Root CA trust before launching `itms-services://`.
      */
     public var pingUrl: String
@@ -2378,7 +2380,7 @@ public struct FfiOtaSessionInfo: Equatable, Hashable {
          * CA-free installation via TrollStore (`apple-magnifier://install?url=...`).
          */httpIpaUrl: String, 
         /**
-         * HTTPS probe endpoint (`https://127.0.0.1:{port}/{token}/ping`) used by iOS
+         * HTTPS probe endpoint (`https://ipatool.localhost:{port}/{token}/ping`) used by iOS
          * `URLSession` to verify system Root CA trust before launching `itms-services://`.
          */pingUrl: String, landingUrl: String, caFingerprint: String, displayName: String, bundleId: String, bundleVersion: String, fileSize: UInt64) {
         self.port = port
@@ -3894,7 +3896,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_set_account_alias() != 46342) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_start_local_ota() != 52390) {
+    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_start_local_ota() != 33581) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_supported_storefronts() != 33606) {

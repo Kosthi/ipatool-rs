@@ -237,32 +237,34 @@ struct LibraryTabView: View {
                 }
             } else {
                 List {
-                    Section(
-                        header: Text(
-                            L10n.fmt(
-                                "library.count_header",
-                                matchingApps.count,
-                                store.purchasedApps.count
-                            )
+                    Text(
+                        L10n.fmt(
+                            "library.count_header",
+                            matchingApps.count,
+                            store.purchasedApps.count
                         )
-                    ) {
-                        ForEach(matchingApps, id: \.id) { purchased in
-                            let targetPlatform = selectedPlatformFilter ?? purchased.defaultPlatform
-                            NavigationLink {
-                                LazyView(
-                                    AppDetailView(
-                                        purchasedApp: purchased,
-                                        initialPlatform: targetPlatform
-                                    )
+                    )
+                    .font(.footnote.weight(.medium))
+                    .foregroundColor(.secondary)
+                    .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 4, trailing: 16))
+                    .listRowSeparator(.hidden)
+
+                    ForEach(matchingApps, id: \.id) { purchased in
+                        let targetPlatform = selectedPlatformFilter ?? purchased.defaultPlatform
+                        NavigationLink {
+                            LazyView(
+                                AppDetailView(
+                                    purchasedApp: purchased,
+                                    initialPlatform: targetPlatform
                                 )
-                            } label: {
-                                PurchasedAppRow(
-                                    app: purchased,
-                                    targetPlatform: targetPlatform,
-                                    store: store
-                                )
-                                .equatable()
-                            }
+                            )
+                        } label: {
+                            PurchasedAppRow(
+                                app: purchased,
+                                targetPlatform: targetPlatform,
+                                store: store
+                            )
+                            .equatable()
                         }
                     }
                 }

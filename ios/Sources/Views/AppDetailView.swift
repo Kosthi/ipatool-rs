@@ -147,6 +147,7 @@ struct AppDetailView: View {
             statsGridView
         }
         .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(UIColor.secondarySystemBackground))
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
@@ -251,6 +252,7 @@ struct AppDetailView: View {
                 .foregroundColor(.secondary)
         }
         .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(UIColor.secondarySystemBackground))
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
@@ -328,23 +330,36 @@ struct AppDetailView: View {
     }
 
     private var versionHistorySection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            AdaptivePairStack(spacing: 8, expandBetweenInHorizontal: true) {
-                Label(L10n.tr("detail.versions.title"), systemImage: "clock.arrow.circlepath")
-                    .font(.headline)
-            } second: {
-                Button {
-                    fetchVersions()
-                } label: {
-                    if isLoadingVersions {
-                        ProgressView()
-                    } else {
-                        Text(versionList == nil ? L10n.tr("detail.versions.load_button") : L10n.tr("common.refresh"))
-                            .font(.subheadline)
-                            .lineLimit(1)
-                    }
+        let titleLabel = Label(L10n.tr("detail.versions.title"), systemImage: "clock.arrow.circlepath")
+            .font(.headline)
+            .lineLimit(2)
+            .minimumScaleFactor(0.85)
+        let refreshButton = Button {
+            fetchVersions()
+        } label: {
+            if isLoadingVersions {
+                ProgressView()
+            } else {
+                Text(versionList == nil ? L10n.tr("detail.versions.load_button") : L10n.tr("common.refresh"))
+                    .font(.subheadline)
+                    .lineLimit(1)
+            }
+        }
+        .fixedSize()
+        .disabled(isLoadingVersions)
+
+        return VStack(alignment: .leading, spacing: 12) {
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 8) {
+                    titleLabel
+                    refreshButton
                 }
-                .disabled(isLoadingVersions)
+            } else {
+                HStack(alignment: .center, spacing: 8) {
+                    titleLabel
+                    Spacer(minLength: 8)
+                    refreshButton
+                }
             }
 
             if let err = versionError {
@@ -363,7 +378,7 @@ struct AppDetailView: View {
                         .font(.caption)
                         .foregroundColor(.secondary)
 
-                    VStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 8) {
                         ForEach(list.versions, id: \.externalVersionId) { entry in
                             versionRow(entry)
                         }
@@ -376,6 +391,7 @@ struct AppDetailView: View {
             }
         }
         .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(UIColor.secondarySystemBackground))
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
@@ -411,17 +427,19 @@ struct AppDetailView: View {
                 }
             }
 
-            HStack(spacing: 8) {
-                Text(L10n.fmt("detail.versions.id_label", entry.externalVersionId))
-                    .font(.system(.caption2, design: .monospaced))
-                    .lineLimit(1)
-                if let date = meta?.releaseDate {
-                    Text(String(date.prefix(10)))
-                        .font(.caption2)
+            if resolvedVerString != nil || meta?.releaseDate != nil {
+                HStack(spacing: 8) {
+                    Text(L10n.fmt("detail.versions.id_label", entry.externalVersionId))
+                        .font(.system(.caption2, design: .monospaced))
                         .lineLimit(1)
+                    if let date = meta?.releaseDate {
+                        Text(String(date.prefix(10)))
+                            .font(.caption2)
+                            .lineLimit(1)
+                    }
                 }
+                .foregroundColor(.secondary)
             }
-            .foregroundColor(.secondary)
         }
 
         let actionsGroup = HStack(spacing: 8) {
@@ -470,6 +488,7 @@ struct AppDetailView: View {
         } second: {
             actionsGroup
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(10)
         .background(Color(UIColor.systemBackground))
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))

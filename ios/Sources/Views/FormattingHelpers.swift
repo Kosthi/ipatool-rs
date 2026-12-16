@@ -406,6 +406,10 @@ struct AdaptivePairStack<First: View, Second: View>: View {
             first()
             second()
         }
+        .frame(
+            maxWidth: expandBetweenInHorizontal ? .infinity : nil,
+            alignment: Alignment(horizontal: verticalAlignment, vertical: .center)
+        )
     }
 }
 
