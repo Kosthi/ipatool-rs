@@ -27,12 +27,13 @@ use tokio::sync::Mutex;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use ipatool_core::account_store::AccountStore;
 use ipatool_core::api::download::{
     DownloadRetryPolicy, DownloadStreamEvent, download_file_resumable,
 };
 use ipatool_core::client::AppleClient;
 use ipatool_core::credential::StoreLocation;
-use ipatool_core::model::{PackageFormat, Platform};
+use ipatool_core::model::{AccountId, PackageFormat, Platform};
 
 use crate::data_dir;
 
@@ -41,19 +42,49 @@ use self::app::{ActiveTab, App_, DownloadStage, InputMode};
 use self::event::{Event, EventHandler};
 use self::versions::{ResolvedVersionMeta, VersionPickerState};
 
-pub async fn run() -> Result<()> {
-    let machine =
-        ipatool_core::guid::generate_machine_identity().context("failed to generate GUID")?;
+pub async fn run(account_selector: Option<&str>) -> Result<()> {
     let data_dir = data_dir();
     std::fs::create_dir_all(&data_dir).ok();
-    let cookie_path = data_dir.join("cookies.json");
+    let machine = ipatool_core::guid::generate_machine_identity_in(&data_dir)
+        .context("failed to generate GUID")?;
+    let store = Arc::new(AccountStore::open_in(&data_dir).context("failed to open account store")?);
 
-    let client = AppleClient::new(machine, Some(&cookie_path), crate::cache_dir())
-        .context("failed to create client")?;
+    let (account_id, account) = match account_selector.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sel) => {
+            let meta = store.resolve(Some(sel))?;
+            let acc = store
+                .load_account(&meta.id)
+                .context("failed to load credentials")?
+                .with_context(|| {
+                    format!(
+                        "credentials missing for account {} ({}); run `ipatool auth login --email {}`",
+                        meta.email, meta.id, meta.email
+                    )
+                })?;
+            (Some(meta.id), Some(acc))
+        }
+        None => match store.resolve(None) {
+            Ok(meta) => {
+                let acc = store.load_account(&meta.id).ok().flatten();
+                let id = acc.as_ref().map(|_| meta.id.clone());
+                (id, acc)
+            }
+            Err(_) => (None, None),
+        },
+    };
 
     let (action_tx, action_rx) = mpsc::unbounded_channel::<Action>();
     let downloads_path = data_dir.join("tui_downloads.json");
-    let mut app = App_::new(client, action_tx.clone(), Some(downloads_path));
+    let mut app = App_::new(
+        store,
+        machine,
+        data_dir,
+        crate::cache_dir(),
+        account_id,
+        account,
+        action_tx.clone(),
+        Some(downloads_path),
+    )?;
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -61,7 +92,7 @@ pub async fn run() -> Result<()> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let result = run_loop(&mut terminal, &mut app, action_rx, &cookie_path).await;
+    let result = run_loop(&mut terminal, &mut app, action_rx).await;
 
     disable_raw_mode()?;
     execute!(
@@ -86,7 +117,6 @@ async fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App_,
     mut action_rx: mpsc::UnboundedReceiver<Action>,
-    cookie_path: &std::path::Path,
 ) -> Result<()> {
     let mut events = EventHandler::new();
     let mut needs_redraw = true;
@@ -94,8 +124,7 @@ async fn run_loop(
     loop {
         if app.should_quit {
             app.save_downloads();
-            let client = app.client.lock().await;
-            client.save_cookies(cookie_path).ok();
+            app.persist_all_session_cookies();
             break;
         }
 
@@ -146,6 +175,7 @@ async fn process_action(app: &mut App_, action: Action) {
         }
         Action::Tick | Action::Render => {}
         Action::SwitchTab(tab) => {
+            app.pending_revoke_account = None;
             app.active_tab = tab;
             if tab == ActiveTab::Library
                 && app.account.is_some()
@@ -187,12 +217,14 @@ async fn process_action(app: &mut App_, action: Action) {
             app.search_results.clear();
             app.search_table_state.select(None);
             app.selected_detail = None;
-            app.status_message = format!(
-                "Searching {} App Store for \"{query}\"...",
-                app.search_platform.display_name()
-            );
+            if app.active_tab == ActiveTab::Search {
+                app.status_message = format!(
+                    "Searching {} App Store for \"{query}\"...",
+                    app.search_platform.display_name()
+                );
+            }
 
-            let client = Arc::clone(&app.client);
+            let client = Arc::clone(&app.anonymous_client);
             let tx = app.action_tx.clone();
             let country = app.search_country.clone();
             let platform = app.search_platform;
@@ -228,10 +260,12 @@ async fn process_action(app: &mut App_, action: Action) {
                 app.search_table_state.select(Some(0));
                 app.update_selected_detail();
             }
-            app.status_message = format!(
-                "Found {count} {} results",
-                app.search_platform.display_name()
-            );
+            if app.active_tab == ActiveTab::Search {
+                app.status_message = format!(
+                    "Found {count} {} results",
+                    app.search_platform.display_name()
+                );
+            }
         }
         Action::SearchError { seq, error } => {
             if seq != app.search_seq {
@@ -242,7 +276,7 @@ async fn process_action(app: &mut App_, action: Action) {
             app.status_message = format!("Search error: {error}");
         }
         Action::RefreshLibrary => {
-            if app.account.is_none() {
+            if app.account.is_none() || app.effective_account_id().is_none() {
                 app.status_message = "Login required to load purchased apps".to_string();
                 return;
             }
@@ -251,11 +285,13 @@ async fn process_action(app: &mut App_, action: Action) {
             }
             app.library_seq = app.library_seq.wrapping_add(1);
             let seq = app.library_seq;
+            let Some(handle) = spawn_library_worker(app, seq) else {
+                return;
+            };
             app.library_is_loading = true;
             app.library_error = None;
             app.status_message = "Loading purchased apps from App Store...".to_string();
-
-            app.library_task = Some(spawn_library_worker(app, seq));
+            app.library_task = Some(handle);
         }
         Action::LibraryLoaded { seq, apps } => {
             if seq != app.library_seq {
@@ -408,8 +444,32 @@ async fn process_action(app: &mut App_, action: Action) {
                 dl.retry_status = None;
                 dl.error = None;
                 dl.output_path = Some(path.clone());
+                dl.partial_path = None;
                 can_ota = dl.platform.supports_ios_ota_install() && !path_is_pkg(&path);
                 should_install = dl.auto_install && can_ota;
+            }
+            // Evict any older `Complete` entries referencing the same overwritten `output_path`.
+            let selected_id = app
+                .download_list_state
+                .selected()
+                .and_then(|idx| app.downloads.get(idx))
+                .map(|d| d.id);
+            let before_len = app.downloads.len();
+            app.downloads.retain(|d| {
+                d.id == id
+                    || !(d.stage == DownloadStage::Complete
+                        && d.output_path.as_ref() == Some(&path))
+            });
+            if app.downloads.len() != before_len {
+                if let Some(sel_id) = selected_id {
+                    let new_idx = app
+                        .downloads
+                        .iter()
+                        .position(|d| d.id == sel_id)
+                        .or_else(|| app.downloads.iter().position(|d| d.id == id));
+                    app.download_list_state.select(new_idx);
+                }
+                app.fix_download_selection();
             }
             if should_install && app.ota_session.is_none() && app.input_mode == InputMode::Normal {
                 spawn_ota_install(app, path);
@@ -442,13 +502,26 @@ async fn process_action(app: &mut App_, action: Action) {
                 match app.downloads[idx].stage {
                     DownloadStage::Failed | DownloadStage::Cancelled => {
                         let removed = app.downloads.remove(idx);
-                        if let Some(part) = removed.partial_path
-                            && !app.inflight_partials.lock().unwrap().contains(&part)
-                        {
-                            let _ = std::fs::remove_file(
-                                ipatool_core::ipa::patch::decrypted_stage_path(&part),
-                            );
-                            let _ = std::fs::remove_file(part);
+                        if let Some(ref part) = removed.partial_path {
+                            let is_inflight = app.inflight_partials.lock().unwrap().contains(part);
+                            let shared_with_other = app.downloads.iter().any(|d| {
+                                d.partial_path.as_ref() == Some(part)
+                                    || (d.stage.is_active()
+                                        && d.partial_path.is_none()
+                                        && d.account_id == removed.account_id
+                                        && d.matches_target(
+                                            removed.app_id,
+                                            removed.platform,
+                                            removed.external_version_id.as_deref(),
+                                            removed.is_latest,
+                                        ))
+                            });
+                            if !is_inflight && !shared_with_other {
+                                let _ = std::fs::remove_file(
+                                    ipatool_core::ipa::patch::decrypted_stage_path(part),
+                                );
+                                let _ = std::fs::remove_file(part);
+                            }
                         }
                         app.fix_download_selection();
                         app.save_downloads();
@@ -497,7 +570,7 @@ async fn process_action(app: &mut App_, action: Action) {
             let Some((selected, platform, from_library)) = target else {
                 return;
             };
-            if app.account.is_none() {
+            if app.account.is_none() || app.effective_account_id().is_none() {
                 app.status_message = "Login required to list versions".to_string();
                 return;
             }
@@ -507,26 +580,24 @@ async fn process_action(app: &mut App_, action: Action) {
             app.version_picker_seq = app.version_picker_seq.wrapping_add(1);
             let seq = app.version_picker_seq;
             let auto_purchase = !from_library && selected.price <= 0.0;
+            let Some(handle) =
+                spawn_version_list_worker(app, seq, selected.clone(), platform, auto_purchase)
+            else {
+                return;
+            };
             app.status_message = format!(
                 "Loading {} version history for {}...",
                 platform.display_name(),
                 selected.name
             );
 
-            let mut picker =
-                VersionPickerState::new(seq, selected.clone(), platform, auto_purchase);
-            picker.list_task = Some(spawn_version_list_worker(
-                app,
-                seq,
-                selected,
-                platform,
-                auto_purchase,
-            ));
+            let mut picker = VersionPickerState::new(seq, selected, platform, auto_purchase);
+            picker.list_task = Some(handle);
             app.version_picker = Some(picker);
             app.input_mode = InputMode::VersionPicker;
         }
         Action::ReloadVersionPicker => {
-            if app.account.is_none() {
+            if app.account.is_none() || app.effective_account_id().is_none() {
                 app.status_message = "Login required to list versions".to_string();
                 return;
             }
@@ -539,8 +610,11 @@ async fn process_action(app: &mut App_, action: Action) {
             };
             app.version_picker_seq = app.version_picker_seq.wrapping_add(1);
             let seq = app.version_picker_seq;
-            let handle =
-                spawn_version_list_worker(app, seq, target_app.clone(), platform, auto_purchase);
+            let Some(handle) =
+                spawn_version_list_worker(app, seq, target_app.clone(), platform, auto_purchase)
+            else {
+                return;
+            };
             if let Some(ref mut picker) = app.version_picker {
                 picker.abort_tasks();
                 picker.seq = seq;
@@ -556,12 +630,7 @@ async fn process_action(app: &mut App_, action: Action) {
             );
         }
         Action::CloseVersionPicker => {
-            if let Some(mut picker) = app.version_picker.take() {
-                picker.abort_tasks();
-            }
-            if app.input_mode == InputMode::VersionPicker {
-                app.input_mode = InputMode::Normal;
-            }
+            close_version_picker(app);
         }
         Action::VersionPickerLoadingNote { seq, note } => {
             if let Some(ref mut picker) = app.version_picker
@@ -602,7 +671,7 @@ async fn process_action(app: &mut App_, action: Action) {
             app.status_message = format!("Failed to list versions: {error}");
         }
         Action::ResolveSelectedVersionMetadata => {
-            if app.account.is_none() {
+            if app.account.is_none() || app.effective_account_id().is_none() {
                 app.status_message = "Login required to resolve version metadata".to_string();
                 return;
             }
@@ -629,7 +698,11 @@ async fn process_action(app: &mut App_, action: Action) {
                 return;
             };
 
-            let handle = spawn_version_meta_worker(app, seq, app_id, platform, ext_id.clone());
+            let Some(handle) =
+                spawn_version_meta_worker(app, seq, app_id, platform, ext_id.clone())
+            else {
+                return;
+            };
             if let Some(ref mut picker) = app.version_picker {
                 picker.resolve_errors.remove(&ext_id);
                 picker.meta_tasks.insert(ext_id.clone(), handle);
@@ -709,12 +782,7 @@ async fn process_action(app: &mut App_, action: Action) {
                 return;
             }
 
-            if let Some(mut picker) = app.version_picker.take() {
-                picker.abort_tasks();
-            }
-            if app.input_mode == InputMode::VersionPicker {
-                app.input_mode = InputMode::Normal;
-            }
+            close_version_picker(app);
 
             if auto_install {
                 install_app_version(
@@ -829,7 +897,7 @@ async fn process_action(app: &mut App_, action: Action) {
             app.status_message = "Closed wireless OTA server".to_string();
         }
         Action::SubmitLogin => {
-            let email = app.login_email.value().to_string();
+            let email = app.login_email.value().trim().to_string();
             let password = app.login_password.clone();
             if email.is_empty() || password.is_empty() {
                 app.login_error = Some("Email and password required".to_string());
@@ -848,10 +916,43 @@ async fn process_action(app: &mut App_, action: Action) {
             }
             .to_string();
 
+            // Reuse existing account cookies only when signing back into an already-registered email;
+            // otherwise create a brand-new isolated client (`cookie_path = None`) sharing machine/adi/shared_amd
+            // so signing in never pollutes another account's cookie jar.
+            let existing_meta = app
+                .account_store
+                .list()
+                .into_iter()
+                .find(|m| m.email.eq_ignore_ascii_case(&email));
+            let client = match existing_meta {
+                Some(ref meta) => match app.clients.get(&meta.id) {
+                    Some(existing) => Arc::clone(existing),
+                    None => {
+                        let cp = app.account_store.cookie_path_for(&meta.id);
+                        match app.build_isolated_client(Some(&cp)) {
+                            Ok(c) => Arc::new(Mutex::new(c)),
+                            Err(e) => {
+                                app.login_error = Some(e.to_string());
+                                app.status_message = format!("Login failed: {e}");
+                                return;
+                            }
+                        }
+                    }
+                },
+                None => match app.build_isolated_client(None) {
+                    Ok(c) => Arc::new(Mutex::new(c)),
+                    Err(e) => {
+                        app.login_error = Some(e.to_string());
+                        app.status_message = format!("Login failed: {e}");
+                        return;
+                    }
+                },
+            };
+
             app.status_message = "Logging in...".to_string();
             app.login_error = None;
 
-            let client = Arc::clone(&app.client);
+            let store = Arc::clone(&app.account_store);
             let tx = app.action_tx.clone();
 
             tokio::spawn(async move {
@@ -860,6 +961,7 @@ async fn process_action(app: &mut App_, action: Action) {
 
                     match ipatool_core::api::bag::fetch_bag(&c).await {
                         Ok(bag) => {
+                            c.set_amd_finish_url(bag.amd_finish_url.clone()).await;
                             match ipatool_core::sap::new_default_signer(
                                 &c,
                                 &bag.sap,
@@ -888,19 +990,27 @@ async fn process_action(app: &mut App_, action: Action) {
                 match account {
                     Ok(mut account) => {
                         account.password = Some(password);
-                        let location = match ipatool_core::credential::store_account(&account) {
-                            Ok(location) => location,
+                        let outcome = match store.upsert_login(&account, None, true) {
+                            Ok(outcome) => outcome,
                             Err(e) => {
                                 tx.send(Action::LoginError(format!("save failed: {e}")))
                                     .ok();
                                 return;
                             }
                         };
+                        let cookie_path = store.cookie_path_for(&outcome.metadata.id);
                         {
                             let mut c = client.lock().await;
+                            c.save_cookies(&cookie_path).ok();
                             c.set_account(account.clone());
                         }
-                        tx.send(Action::LoginSuccess { account, location }).ok();
+                        tx.send(Action::LoginSuccess {
+                            account_id: outcome.metadata.id,
+                            account,
+                            location: outcome.location,
+                            client,
+                        })
+                        .ok();
                     }
                     Err(e)
                         if matches!(
@@ -918,16 +1028,38 @@ async fn process_action(app: &mut App_, action: Action) {
                 }
             });
         }
-        Action::LoginSuccess { account, location } => {
-            if let Some(country) =
-                ipatool_core::model::storefront::country_code_from_store_front(&account.store_front)
-            {
-                app.search_country = country.to_string();
-            }
+        Action::LoginSuccess {
+            account_id,
+            account,
+            location,
+            client,
+        } => {
+            app.cancel_inflight_search();
             app.reset_library();
+            close_version_picker(app);
+            reset_account_edit_mode(app);
+            let new_country = ipatool_core::model::storefront::country_code_from_store_front(
+                &account.store_front,
+            )
+            .unwrap_or("US")
+            .to_string();
+            apply_search_country_update(app, new_country);
+            app.account_snapshots
+                .insert(account_id.clone(), account.clone());
+            app.clients.insert(account_id.clone(), client);
+            app.account_id = Some(account_id.clone());
             app.account = Some(account);
+            app.showing_login_form = false;
+            if matches!(
+                app.input_mode,
+                InputMode::LoginEmail | InputMode::LoginPassword | InputMode::LoginAuthCode
+            ) {
+                app.input_mode = InputMode::Normal;
+            }
             app.login_password.clear();
             app.login_auth_code = tui_input::Input::default();
+            app.login_error = None;
+            app.refresh_accounts(Some(&account_id));
             app.status_message = match location {
                 StoreLocation::Native => "Logged in successfully".to_string(),
                 StoreLocation::File(path) => {
@@ -936,60 +1068,247 @@ async fn process_action(app: &mut App_, action: Action) {
             };
         }
         Action::LoginError(err) => {
-            if app.login_auth_code.value().trim().is_empty() {
-                app.input_mode = InputMode::LoginPassword;
-            } else {
-                app.input_mode = InputMode::LoginAuthCode;
+            if app.active_tab == ActiveTab::Account
+                && (app.showing_login_form || app.accounts.is_empty())
+            {
+                if app.login_auth_code.value().trim().is_empty() {
+                    app.input_mode = InputMode::LoginPassword;
+                } else {
+                    app.input_mode = InputMode::LoginAuthCode;
+                }
             }
             app.login_error = Some(err.clone());
             app.status_message = format!("Login failed: {err}");
         }
-        Action::AccountRefreshed(account) => {
-            app.account = Some(account);
-        }
-        Action::Logout => {
-            if let Err(e) = ipatool_core::credential::delete_account() {
-                app.status_message = format!("Logout failed: {e}");
-            } else {
-                if let Some(mut picker) = app.version_picker.take() {
-                    picker.abort_tasks();
+        Action::SwitchAccount(account_id) => {
+            let active_account = match app.session_for(&account_id) {
+                Ok(session) => session.account,
+                Err(reason) => {
+                    app.status_message = format!("Failed to switch account: {reason}");
+                    return;
                 }
-                app.reset_library();
-                app.account = None;
-                app.login_auth_code = tui_input::Input::default();
-                app.status_message = "Logged out".to_string();
+            };
+            let meta = match app.account_store.switch_active(&account_id) {
+                Ok(meta) => meta,
+                Err(e) => {
+                    app.evict_cached_session(&account_id);
+                    app.refresh_accounts(None);
+                    app.status_message = format!("Failed to switch account: {e}");
+                    return;
+                }
+            };
+            app.cancel_inflight_search();
+            app.reset_library();
+            close_version_picker(app);
+            let new_country = ipatool_core::model::storefront::country_code_from_store_front(
+                &active_account.store_front,
+            )
+            .or_else(|| meta.country_code())
+            .unwrap_or("US")
+            .to_string();
+            apply_search_country_update(app, new_country);
+            app.account_id = Some(account_id.clone());
+            app.account = Some(active_account.clone());
+            app.showing_login_form = false;
+            app.refresh_accounts(Some(&account_id));
+            app.status_message = match meta.alias.as_deref() {
+                Some(alias) => format!(
+                    "Switched to account {alias} ({}) [{}]",
+                    active_account.email, app.search_country
+                ),
+                None => format!(
+                    "Switched to account {} [{}]",
+                    active_account.email, app.search_country
+                ),
+            };
+        }
+        Action::RevokeAccount(account_id) => {
+            let active_downloads = app
+                .downloads
+                .iter()
+                .filter(|d| d.account_id == account_id && d.stage.is_active())
+                .count();
+            if active_downloads > 0 {
+                let display = app
+                    .accounts
+                    .iter()
+                    .find(|a| a.id == account_id)
+                    .map(|a| a.alias.as_deref().unwrap_or(&a.email).to_string())
+                    .unwrap_or_else(|| account_id.to_string());
+                app.status_message = format!(
+                    "Cannot revoke {display}: {active_downloads} active download(s) running — cancel them first"
+                );
+                return;
             }
+
+            let was_tui_active = app.account_id.as_ref() == Some(&account_id);
+            let outcome = match app.account_store.revoke(&account_id) {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    app.status_message = format!("Revoke failed: {e}");
+                    return;
+                }
+            };
+            app.evict_cached_session(&account_id);
+
+            if was_tui_active {
+                app.cancel_inflight_search();
+                app.reset_library();
+                close_version_picker(app);
+                let fallback_meta = outcome
+                    .new_active
+                    .or_else(|| app.account_store.resolve(None).ok());
+                match fallback_meta {
+                    Some(next_meta) => match app.session_for(&next_meta.id) {
+                        Ok(session) => {
+                            let next_acc = session.account;
+                            let new_country =
+                                ipatool_core::model::storefront::country_code_from_store_front(
+                                    &next_acc.store_front,
+                                )
+                                .or_else(|| next_meta.country_code())
+                                .unwrap_or("US")
+                                .to_string();
+                            apply_search_country_update(app, new_country);
+                            app.account_id = Some(next_meta.id.clone());
+                            app.account = Some(next_acc);
+                            app.showing_login_form = false;
+                            app.refresh_accounts(Some(&next_meta.id));
+                            app.status_message = format!(
+                                "Revoked {}; switched to {} [{}]",
+                                outcome.revoked.email, next_meta.email, app.search_country
+                            );
+                        }
+                        Err(_) => {
+                            app.account = None;
+                            app.account_id = None;
+                            apply_search_country_update(app, "US".to_string());
+                            app.refresh_accounts(None);
+                            app.showing_login_form = app.accounts.is_empty();
+                            app.status_message = format!("Revoked {}", outcome.revoked.email);
+                        }
+                    },
+                    None => {
+                        app.account = None;
+                        app.account_id = None;
+                        apply_search_country_update(app, "US".to_string());
+                        app.login_email = tui_input::Input::default();
+                        app.login_password.clear();
+                        app.login_auth_code = tui_input::Input::default();
+                        app.login_error = None;
+                        app.showing_login_form = true;
+                        app.refresh_accounts(None);
+                        app.status_message =
+                            format!("Revoked {}; no accounts remaining", outcome.revoked.email);
+                    }
+                }
+            } else {
+                app.refresh_accounts(None);
+                app.status_message = format!("Revoked account {}", outcome.revoked.email);
+            }
+        }
+        Action::SaveAccountAlias { account_id, alias } => {
+            let trimmed = alias.trim();
+            let parsed = if trimmed.is_empty() {
+                None
+            } else {
+                match ipatool_core::model::ProfileAlias::new(trimmed) {
+                    Ok(a) => Some(a),
+                    Err(e) => {
+                        app.status_message = format!("Invalid alias: {e}");
+                        return;
+                    }
+                }
+            };
+            match app.account_store.set_alias(&account_id, parsed) {
+                Ok(updated) => {
+                    app.refresh_accounts(Some(&account_id));
+                    let new_label = app.account_label_for(&account_id, &updated.email);
+                    let mut downloads_updated = false;
+                    for dl in &mut app.downloads {
+                        if dl.account_id == account_id && dl.account_label != new_label {
+                            dl.account_label = new_label.clone();
+                            downloads_updated = true;
+                        }
+                    }
+                    if downloads_updated {
+                        app.save_downloads();
+                    }
+                    app.status_message = match updated.alias.as_deref() {
+                        Some(al) => format!("Set alias '{al}' for {}", updated.email),
+                        None => format!("Cleared alias for {}", updated.email),
+                    };
+                }
+                Err(e) => {
+                    app.refresh_accounts(None);
+                    app.status_message = format!("Failed to update alias: {e}");
+                }
+            }
+        }
+        Action::AccountRefreshed {
+            account_id,
+            account,
+        } => {
+            app.account_snapshots
+                .insert(account_id.clone(), account.clone());
+            if app.account_id.as_ref() == Some(&account_id) {
+                if let Some(country) =
+                    ipatool_core::model::storefront::country_code_from_store_front(
+                        &account.store_front,
+                    )
+                {
+                    app.search_country = country.to_string();
+                }
+                app.account = Some(account);
+            }
+            app.refresh_accounts(None);
         }
         Action::Purchase {
             app: target_app,
             platform,
         } => {
-            if app.account.is_none() {
+            let Some(mut account) = app.account.clone() else {
                 app.status_message = "Login required to purchase".to_string();
                 return;
-            }
+            };
+            let Some(account_id) = app.effective_account_id() else {
+                app.status_message = "Login required to purchase".to_string();
+                return;
+            };
+            let client = match app.session_client_for(&account_id, &account) {
+                Ok(c) => c,
+                Err(e) => {
+                    app.status_message = format!("Failed to prepare account session: {e}");
+                    return;
+                }
+            };
+            let cookie_path = app.account_store.cookie_path_for(&account_id);
             app.status_message = format!(
                 "Purchasing {} ({})...",
                 target_app.name,
                 platform.display_name()
             );
 
-            let client = Arc::clone(&app.client);
+            let store = Arc::clone(&app.account_store);
             let tx = app.action_tx.clone();
-            let mut account = app.account.clone().unwrap();
             let app_id = target_app.id;
 
             tokio::spawn(async move {
                 let result = {
                     let c = client.lock().await;
-                    ipatool_core::api::purchase::purchase_with_platform(
+                    let res = ipatool_core::api::purchase::purchase_with_platform(
                         &c, app_id, &account, platform,
                     )
-                    .await
+                    .await;
+                    if res.is_ok() {
+                        c.save_cookies(&cookie_path).ok();
+                    }
+                    res
                 };
                 match result {
                     Ok(()) => {
                         tx.send(Action::LicenseAcquired {
+                            account_id,
                             app: target_app,
                             platform,
                             announce_purchase: true,
@@ -997,20 +1316,34 @@ async fn process_action(app: &mut App_, action: Action) {
                         .ok();
                     }
                     Err(e) if e.is_token_expired() => {
-                        if let Err(err) = tui_reauth_and_update(&client, &mut account, &tx).await {
+                        if let Err(err) = tui_reauth_and_update(
+                            &client,
+                            &store,
+                            &account_id,
+                            &cookie_path,
+                            &mut account,
+                            &tx,
+                        )
+                        .await
+                        {
                             tx.send(Action::PurchaseError(err)).ok();
                             return;
                         }
                         let retry = {
                             let c = client.lock().await;
-                            ipatool_core::api::purchase::purchase_with_platform(
+                            let res = ipatool_core::api::purchase::purchase_with_platform(
                                 &c, app_id, &account, platform,
                             )
-                            .await
+                            .await;
+                            if res.is_ok() {
+                                c.save_cookies(&cookie_path).ok();
+                            }
+                            res
                         };
                         match retry {
                             Ok(()) => {
                                 tx.send(Action::LicenseAcquired {
+                                    account_id,
                                     app: target_app,
                                     platform,
                                     announce_purchase: true,
@@ -1031,12 +1364,15 @@ async fn process_action(app: &mut App_, action: Action) {
             });
         }
         Action::LicenseAcquired {
+            account_id,
             app: purchased_app,
             platform,
             announce_purchase,
         } => {
             let name = purchased_app.name.clone();
-            app.insert_purchased_app_if_loaded(&purchased_app, platform);
+            if app.account_id.as_ref() == Some(&account_id) {
+                app.insert_purchased_app_if_loaded(&purchased_app, platform);
+            }
             if announce_purchase {
                 app.status_message = format!("Purchased: {name}");
             }
@@ -1052,6 +1388,36 @@ async fn process_action(app: &mut App_, action: Action) {
         }
         Action::StatusMessage(msg) => {
             app.status_message = msg;
+        }
+    }
+}
+
+fn close_version_picker(app: &mut App_) {
+    if let Some(mut picker) = app.version_picker.take() {
+        picker.abort_tasks();
+    }
+    if app.input_mode == InputMode::VersionPicker {
+        app.input_mode = InputMode::Normal;
+    }
+}
+
+fn reset_account_edit_mode(app: &mut App_) {
+    app.alias_edit_target = None;
+    app.alias_edit_input.reset();
+    if app.input_mode == InputMode::EditAccountAlias {
+        app.input_mode = InputMode::Normal;
+    }
+}
+
+fn apply_search_country_update(app: &mut App_, new_country: String) {
+    let changed = app.search_country != new_country;
+    app.search_country = new_country;
+    if changed {
+        app.search_results.clear();
+        app.search_table_state.select(None);
+        app.selected_detail = None;
+        if !app.search_input.value().trim().is_empty() {
+            app.action_tx.send(Action::SubmitSearch).ok();
         }
     }
 }
@@ -1083,30 +1449,22 @@ fn non_ios_ota_hint(platform: Platform, saved_path: Option<&std::path::Path>) ->
     }
 }
 
-/// Names a package like `ipatool download` does: bundle id, platform, version id, version.
-fn default_download_dest(
-    bundle_id: &str,
-    version_id: &str,
-    version: &str,
-    platform: Platform,
-    format: PackageFormat,
-) -> PathBuf {
-    let ext = format.extension();
-    if platform == Platform::IPhone {
-        PathBuf::from(format!("{bundle_id}_{version_id}_{version}.{ext}"))
-    } else {
-        PathBuf::from(format!(
-            "{bundle_id}_{platform}_{version_id}_{version}.{ext}"
-        ))
-    }
+fn is_canonical_account_id(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Finds an `.ipa` in `dir` named by [`default_download_dest`] for `bundle_id` at `version`.
-fn find_saved_ipa(
+/// Finds an `.ipa` in `dir` matching either the account-isolated format (`{account_id}_{version_id}`)
+/// or the legacy / CLI default format (`{version_id}`) for `bundle_id` at `version`.
+///
+/// When `expected_apple_id` is `Some(email)`, verifies `iTunesMetadata.plist`'s `apple-id`
+/// matches `email` case-insensitively so an IPA FairPlay-licensed to Account A is never
+/// mistakenly reused when signed into Account B.
+pub(crate) fn find_saved_ipa(
     dir: &Path,
     bundle_id: &str,
     version: &str,
     platform: Platform,
+    expected_apple_id: Option<&str>,
 ) -> Option<PathBuf> {
     let prefix = if platform == Platform::IPhone {
         format!("{bundle_id}_")
@@ -1114,44 +1472,86 @@ fn find_saved_ipa(
         format!("{bundle_id}_{platform}_")
     };
     let suffix = format!("_{version}.ipa");
+    let expected = expected_apple_id.map(str::trim).filter(|s| !s.is_empty());
     let is_version_id =
         |id: &str| id == "latest" || (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()));
-    std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .map(|entry| entry.path())
-        .find(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str()?.strip_prefix(&prefix)?.strip_suffix(&suffix))
-                .is_some_and(is_version_id)
-                && path.is_file()
-        })
-}
-
-/// Finds an `.ipa` in `dir` named by [`default_download_dest`] for `bundle_id` at `external_version_id`.
-fn find_saved_ipa_by_version_id(
-    dir: &Path,
-    bundle_id: &str,
-    external_version_id: &str,
-    platform: Platform,
-) -> Option<PathBuf> {
-    if external_version_id.is_empty() {
-        return None;
-    }
-    let prefix = if platform == Platform::IPhone {
-        format!("{bundle_id}_{external_version_id}_")
-    } else {
-        format!("{bundle_id}_{platform}_{external_version_id}_")
+    let is_valid_middle = |middle: &str| {
+        if is_version_id(middle) {
+            return true;
+        }
+        let Some((acc_part, ver_part)) = middle.rsplit_once('_') else {
+            return false;
+        };
+        is_canonical_account_id(acc_part) && is_version_id(ver_part)
     };
     std::fs::read_dir(dir)
         .ok()?
         .flatten()
         .map(|entry| entry.path())
         .find(|path| {
-            path.file_name()
+            let name_matches = path
+                .file_name()
+                .and_then(|name| name.to_str()?.strip_prefix(&prefix)?.strip_suffix(&suffix))
+                .is_some_and(is_valid_middle)
+                && path.is_file();
+            if !name_matches {
+                return false;
+            }
+            match expected {
+                Some(email) => ipatool_core::ipa::read_ipa_apple_id(path)
+                    .is_some_and(|ipa_email| ipa_email.eq_ignore_ascii_case(email)),
+                None => true,
+            }
+        })
+}
+
+/// Finds an `.ipa` in `dir` matching either the account-isolated format or legacy/CLI format
+/// for `bundle_id` at `external_version_id`, verifying FairPlay `apple-id` when `expected_apple_id`
+/// is supplied.
+fn find_saved_ipa_by_version_id(
+    dir: &Path,
+    bundle_id: &str,
+    external_version_id: &str,
+    platform: Platform,
+    expected_apple_id: Option<&str>,
+) -> Option<PathBuf> {
+    if external_version_id.is_empty() {
+        return None;
+    }
+    let prefix = if platform == Platform::IPhone {
+        format!("{bundle_id}_")
+    } else {
+        format!("{bundle_id}_{platform}_")
+    };
+    let expected = expected_apple_id.map(str::trim).filter(|s| !s.is_empty());
+    let vid_prefix = format!("{external_version_id}_");
+    let vid_mid = format!("_{external_version_id}_");
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            let name_matches = path
+                .file_name()
                 .and_then(|name| name.to_str()?.strip_prefix(&prefix)?.strip_suffix(".ipa"))
-                .is_some_and(|ver| !ver.is_empty())
-                && path.is_file()
+                .is_some_and(|rest| {
+                    if let Some(ver) = rest.strip_prefix(&vid_prefix) {
+                        !ver.is_empty()
+                    } else if let Some((acc_part, ver)) = rest.split_once(&vid_mid) {
+                        is_canonical_account_id(acc_part) && !ver.is_empty()
+                    } else {
+                        false
+                    }
+                })
+                && path.is_file();
+            if !name_matches {
+                return false;
+            }
+            match expected {
+                Some(email) => ipatool_core::ipa::read_ipa_apple_id(path)
+                    .is_some_and(|ipa_email| ipa_email.eq_ignore_ascii_case(email)),
+                None => true,
+            }
         })
 }
 
@@ -1198,21 +1598,23 @@ fn render_tabs(f: &mut ratatui::Frame, app: &App_, area: Rect) {
 
     let country = &app.search_country;
     let plat = app.search_platform.display_name();
-    let right_hint = if app.account.is_some() {
-        format!("[{plat}] [{country}] ")
+    let right_hint = if let Some(label) = app.header_account_label() {
+        format!("[{plat}] [{label} · {country}] ")
     } else {
-        format!("[{plat}] not logged in ")
+        format!("[{plat}] [{country}] [Guest] ")
     };
+    let hint_span = Span::styled(right_hint, theme::label());
+    let hint_width = hint_span.width() as u16;
     let remaining = area
         .width
         .saturating_sub(spans.iter().map(|s| s.width() as u16).sum::<u16>());
-    if remaining > right_hint.len() as u16 {
-        let pad = remaining - right_hint.len() as u16;
+    if remaining > hint_width {
+        let pad = remaining - hint_width;
         spans.push(Span::styled(
             " ".repeat(pad as usize),
             theme::tab_inactive(),
         ));
-        spans.push(Span::styled(right_hint, theme::label()));
+        spans.push(hint_span);
     }
 
     f.render_widget(Paragraph::new(Line::from(spans)), area);
@@ -1253,16 +1655,31 @@ fn render_status_bar(f: &mut ratatui::Frame, app: &App_, area: Rect) {
                 ("c", "clear"),
                 ("Tab", "next"),
             ],
-            ActiveTab::Account if app.account.is_some() => {
-                &[("q", "quit"), ("r", "revoke"), ("Tab", "next")]
+            ActiveTab::Account if app.accounts.is_empty() => {
+                &[("q", "quit"), ("l", "login"), ("Tab", "next")]
             }
-            ActiveTab::Account => &[("q", "quit"), ("l", "login"), ("Tab", "next")],
+            ActiveTab::Account if app.showing_login_form => &[
+                ("q", "quit"),
+                ("l", "edit"),
+                ("Esc", "accounts"),
+                ("Tab", "next"),
+            ],
+            ActiveTab::Account => &[
+                ("q", "quit"),
+                ("j/k", "nav"),
+                ("Enter", "switch"),
+                ("e", "alias"),
+                ("a/l", "add"),
+                ("r", "revoke"),
+                ("Tab", "next"),
+            ],
         },
         InputMode::SearchInput => &[("Enter", "search"), ("Esc", "cancel")],
         InputMode::LibraryFilterInput => &[("Enter", "apply"), ("Esc", "clear")],
         InputMode::LoginEmail => &[("Tab/Down", "next"), ("Esc", "cancel")],
         InputMode::LoginPassword => &[("Enter", "submit"), ("Up/Down", "field"), ("Esc", "cancel")],
         InputMode::LoginAuthCode => &[("Enter", "submit"), ("Up/Down", "field"), ("Esc", "cancel")],
+        InputMode::EditAccountAlias => &[("Enter", "save"), ("Esc", "cancel")],
         InputMode::Popup(_) => &[("Esc", "close")],
         InputMode::OtaInstall => {
             if app
@@ -1363,30 +1780,43 @@ pub(super) fn format_bytes(bytes: u64) -> String {
 
 async fn tui_reauth(
     client: &AppleClient,
+    store: &AccountStore,
+    account_id: &AccountId,
+    cookie_path: &Path,
     account: &ipatool_core::model::Account,
 ) -> Result<ipatool_core::model::Account> {
     let new_account = ipatool_core::api::reauth::reauthenticate(client, account)
         .await
         .context("re-authentication failed")?;
-    ipatool_core::credential::store_account(&new_account)
+    store
+        .update_refreshed_account(account_id, &new_account)
         .context("failed to store refreshed credentials")?;
+    client.save_cookies(cookie_path).ok();
     Ok(new_account)
 }
 
 async fn tui_reauth_and_update(
     client: &Arc<Mutex<AppleClient>>,
+    store: &AccountStore,
+    account_id: &AccountId,
+    cookie_path: &Path,
     account: &mut ipatool_core::model::Account,
     tx: &mpsc::UnboundedSender<Action>,
 ) -> Result<(), String> {
     let new_acc = {
-        let c = client.lock().await;
-        tui_reauth(&c, account)
+        let mut c = client.lock().await;
+        let refreshed = tui_reauth(&c, store, account_id, cookie_path, account)
             .await
-            .map_err(|err| format!("re-auth failed: {err}"))?
+            .map_err(|err| format!("re-auth failed: {err}"))?;
+        c.set_account(refreshed.clone());
+        refreshed
     };
     *account = new_acc.clone();
-    tx.send(Action::AccountRefreshed(new_acc.clone())).ok();
-    client.lock().await.set_account(new_acc);
+    tx.send(Action::AccountRefreshed {
+        account_id: account_id.clone(),
+        account: new_acc,
+    })
+    .ok();
     Ok(())
 }
 
@@ -1419,6 +1849,9 @@ impl Drop for InflightPartialGuard {
 #[allow(clippy::too_many_arguments)]
 async fn run_download_task(
     client: Arc<Mutex<AppleClient>>,
+    store: Arc<AccountStore>,
+    account_id: AccountId,
+    cookie_path: PathBuf,
     inflight_partials: Arc<std::sync::Mutex<HashSet<PathBuf>>>,
     app_id: i64,
     bundle_id: String,
@@ -1436,6 +1869,9 @@ async fn run_download_task(
     let item = match cancel_token
         .run_until_cancelled(acquire_download_item(
             &client,
+            &store,
+            &account_id,
+            &cookie_path,
             app_id,
             &bundle_id,
             &app_name,
@@ -1458,6 +1894,11 @@ async fn run_download_task(
         }
     };
 
+    {
+        let c = client.lock().await;
+        c.save_cookies(&cookie_path).ok();
+    }
+
     let package_format = match item.resolved_package_format(platform) {
         Ok(fmt) => fmt,
         Err(e) => {
@@ -1478,13 +1919,14 @@ async fn run_download_task(
 
     // Pin the build, so URL refreshes and resumes never splice another build into the file.
     let version_id = external_version_id.or_else(|| item.latest_external_version_id());
-    let file_name = default_download_dest(
+    let file_name = PathBuf::from(crate::commands::download::default_output_filename(
         &bundle_id,
+        &account_id,
         version_id.as_deref().unwrap_or("latest"),
         version,
         platform,
-        package_format,
-    );
+        package_format.extension(),
+    ));
     let dest = match dest_dir {
         Some(dir) => dir.join(file_name),
         None => file_name,
@@ -1521,6 +1963,9 @@ async fn run_download_task(
     };
     let shared_account = Arc::new(Mutex::new(account));
     let refresh_client = Arc::clone(&client);
+    let refresh_store = Arc::clone(&store);
+    let refresh_account_id = account_id;
+    let refresh_cookie_path = cookie_path;
     let refresh_account = Arc::clone(&shared_account);
     let refresh_tx = tx.clone();
     let refresh_ver = version_id;
@@ -1534,6 +1979,9 @@ async fn run_download_task(
         &cancel_token,
         || {
             let c_arc = Arc::clone(&refresh_client);
+            let st_arc = Arc::clone(&refresh_store);
+            let acc_id_c = refresh_account_id.clone();
+            let cp_c = refresh_cookie_path.clone();
             let acc_slot = Arc::clone(&refresh_account);
             let tx_inner = refresh_tx.clone();
             let ver = refresh_ver.clone();
@@ -1583,23 +2031,15 @@ async fn run_download_task(
                             {
                                 global.clone()
                             } else {
-                                let new_acc = tui_reauth(&c, &acc).await.map_err(|err| {
-                                    let is_transient = err
-                                        .downcast_ref::<ipatool_core::error::ClientError>()
-                                        .is_some_and(|ce| {
-                                            matches!(ce, ipatool_core::error::ClientError::Http(_))
-                                        });
-                                    if is_transient {
-                                        ipatool_core::error::ClientError::UnexpectedResponse(
-                                            format!("{err:#}"),
-                                        )
-                                    } else {
-                                        e
-                                    }
-                                })?;
+                                let new_acc = tui_reauth(&c, &st_arc, &acc_id_c, &cp_c, &acc)
+                                    .await
+                                    .map_err(crate::commands::map_reauth_error_for_refresh)?;
                                 c.set_account(new_acc.clone());
                                 tx_inner
-                                    .send(Action::AccountRefreshed(new_acc.clone()))
+                                    .send(Action::AccountRefreshed {
+                                        account_id: acc_id_c.clone(),
+                                        account: new_acc.clone(),
+                                    })
                                     .ok();
                                 new_acc
                             }
@@ -1793,6 +2233,29 @@ async fn run_download_task(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn find_conflicting_active_download_idx(
+    downloads: &[app::DownloadTask],
+    app_id: i64,
+    platform: Platform,
+    external_version_id: Option<&str>,
+    is_latest: bool,
+    account_id: &AccountId,
+    partial_path: Option<&Path>,
+    exclude_id: Option<usize>,
+) -> Option<usize> {
+    downloads.iter().position(|d| {
+        if !d.stage.is_active() || exclude_id == Some(d.id) {
+            return false;
+        }
+        if partial_path.is_some_and(|p| d.partial_path.as_deref() == Some(p)) {
+            return true;
+        }
+        d.account_id == *account_id
+            && d.matches_target(app_id, platform, external_version_id, is_latest)
+    })
+}
+
 fn install_app_version(
     app: &mut App_,
     selected: &ipatool_core::model::App,
@@ -1808,7 +2271,9 @@ fn install_app_version(
         return;
     }
 
-    // 1. If an active download is already running for this target build, mark it for auto-install.
+    let current_account_id = app.effective_account_id();
+
+    // 1. If an active download is already running for this target build under the current account, mark it for auto-install.
     if let Some(active_dl) = app.downloads.iter_mut().find(|d| {
         d.matches_target(
             selected.id,
@@ -1816,6 +2281,9 @@ fn install_app_version(
             external_version_id.as_deref(),
             is_latest,
         ) && d.stage.is_active()
+            && current_account_id
+                .as_ref()
+                .is_none_or(|cur| d.account_id == *cur)
     }) {
         active_dl.auto_install = true;
         app.status_message = format!(
@@ -1825,7 +2293,13 @@ fn install_app_version(
         return;
     }
 
-    // 2. Reuse a completed download of this target build in this session if the IPA still exists on disk.
+    let current_email = app
+        .account
+        .as_ref()
+        .map(|a| a.email.trim())
+        .filter(|s| !s.is_empty());
+
+    // 2. Reuse a completed download of this target build in this session belonging to the current account if the IPA still exists on disk.
     if let Some(existing_path) = app
         .downloads
         .iter()
@@ -1837,23 +2311,42 @@ fn install_app_version(
                 external_version_id.as_deref(),
                 is_latest,
             ) && d.stage == DownloadStage::Complete
+                && current_account_id
+                    .as_ref()
+                    .is_none_or(|cur| d.account_id == *cur)
         })
         .and_then(|d| d.output_path.clone())
-        .filter(|p| p.is_file() && !path_is_pkg(p))
+        .filter(|p| {
+            p.is_file()
+                && !path_is_pkg(p)
+                && current_email.is_none_or(|email| {
+                    ipatool_core::ipa::read_ipa_apple_id(p)
+                        .is_some_and(|ipa_email| ipa_email.eq_ignore_ascii_case(email))
+                })
+        })
     {
         spawn_ota_install(app, existing_path);
         return;
     }
 
-    // 3. Reuse a package of this build saved earlier in the current directory.
+    // 3. Reuse a package of this build saved earlier in the current directory only if its FairPlay apple-id matches the current account.
     let saved_on_disk = match external_version_id.as_deref() {
-        Some(vid) => {
-            find_saved_ipa_by_version_id(Path::new("."), &selected.bundle_id, vid, platform)
-        }
-        None => selected
-            .version
-            .as_deref()
-            .and_then(|ver| find_saved_ipa(Path::new("."), &selected.bundle_id, ver, platform)),
+        Some(vid) => find_saved_ipa_by_version_id(
+            Path::new("."),
+            &selected.bundle_id,
+            vid,
+            platform,
+            current_email,
+        ),
+        None => selected.version.as_deref().and_then(|ver| {
+            find_saved_ipa(
+                Path::new("."),
+                &selected.bundle_id,
+                ver,
+                platform,
+                current_email,
+            )
+        }),
     };
     if let Some(saved) = saved_on_disk {
         spawn_ota_install(app, saved);
@@ -1886,20 +2379,31 @@ fn enqueue_download(
     version_label: Option<String>,
     auto_install: bool,
 ) {
-    if app.account.is_none() {
+    let Some(account) = app.account.clone() else {
         app.status_message = if auto_install {
             "Login required to download & install".to_string()
         } else {
             "Login required to download".to_string()
         };
         return;
-    }
+    };
+    let Some(account_id) = app.effective_account_id() else {
+        app.status_message = "Login required to download".to_string();
+        return;
+    };
 
-    // One worker per target build: a second one would write the same `.partial` file.
-    if let Some(active) = app.downloads.iter_mut().find(|d| {
-        d.matches_target(app_id, platform, external_version_id.as_deref(), is_latest)
-            && d.stage.is_active()
-    }) {
+    // One active worker per (account_id, target build).
+    if let Some(idx) = find_conflicting_active_download_idx(
+        &app.downloads,
+        app_id,
+        platform,
+        external_version_id.as_deref(),
+        is_latest,
+        &account_id,
+        None,
+        None,
+    ) {
+        let active = &mut app.downloads[idx];
         active.auto_install |= auto_install;
         if active.version_label.is_none() {
             active.version_label = version_label;
@@ -1908,12 +2412,13 @@ fn enqueue_download(
         return;
     }
 
-    // If a Failed/Cancelled task already exists for the same target build, resume it in place!
+    // If a Failed/Cancelled task already exists for the same target build + account, resume it in place!
     if let Some(existing_id) = app
         .downloads
         .iter()
         .find(|d| {
-            d.matches_target(app_id, platform, external_version_id.as_deref(), is_latest)
+            d.account_id == account_id
+                && d.matches_target(app_id, platform, external_version_id.as_deref(), is_latest)
                 && matches!(d.stage, DownloadStage::Failed | DownloadStage::Cancelled)
         })
         .map(|d| d.id)
@@ -1930,6 +2435,17 @@ fn enqueue_download(
         return;
     }
 
+    let client = match app.session_client_for(&account_id, &account) {
+        Ok(c) => c,
+        Err(e) => {
+            app.status_message = format!("Failed to prepare account session: {e}");
+            return;
+        }
+    };
+    let cookie_path = app.account_store.cookie_path_for(&account_id);
+    let account_label = app.account_label_for(&account_id, &account.email);
+    let account_email = account.email.clone();
+
     let cancel_token = CancellationToken::new();
     let id = app.next_download_id;
     app.next_download_id += 1;
@@ -1941,6 +2457,9 @@ fn enqueue_download(
 
     app.downloads.push(app::DownloadTask {
         id,
+        account_id: account_id.clone(),
+        account_email,
+        account_label: account_label.clone(),
         app_id,
         bundle_id: bundle_id.clone(),
         app_name: app_name.clone(),
@@ -1963,10 +2482,10 @@ fn enqueue_download(
     app.download_list_state
         .select(Some(app.downloads.len() - 1));
     app.status_message = if auto_install {
-        format!("Downloading {status_target} — OTA QR code will open when ready")
+        format!("Downloading {status_target} [{account_label}] — OTA QR code will open when ready")
     } else {
         format!(
-            "Queued {status_target} ({}) — see Downloads tab",
+            "Queued {status_target} ({}) [{account_label}] — see Downloads tab",
             platform.display_name()
         )
     };
@@ -1974,6 +2493,10 @@ fn enqueue_download(
     app.save_downloads();
     spawn_download_worker(
         app,
+        client,
+        account_id,
+        cookie_path,
+        account,
         id,
         app_id,
         bundle_id,
@@ -1986,41 +2509,96 @@ fn enqueue_download(
 }
 
 fn resume_download(app: &mut App_, id: usize) {
-    if app.account.is_none() {
-        app.status_message = "Login required to resume download".to_string();
-        return;
-    }
-
-    let Some(dl) = app.download_by_id_mut(id) else {
+    let Some((
+        dl_account_id,
+        dl_account_email,
+        dl_account_label,
+        app_id,
+        bundle_id,
+        app_name,
+        platform,
+        external_version_id,
+        is_latest,
+        dl_partial_path,
+    )) = app.downloads.iter().find(|d| d.id == id).and_then(|dl| {
+        if !matches!(dl.stage, DownloadStage::Failed | DownloadStage::Cancelled) {
+            return None;
+        }
+        Some((
+            dl.account_id.clone(),
+            dl.account_email.clone(),
+            dl.account_label.clone(),
+            dl.app_id,
+            dl.bundle_id.clone(),
+            dl.app_name.clone(),
+            dl.platform,
+            dl.external_version_id.clone(),
+            dl.is_latest,
+            dl.partial_path.clone(),
+        ))
+    })
+    else {
         return;
     };
-    if !matches!(dl.stage, DownloadStage::Failed | DownloadStage::Cancelled) {
+
+    if let Some(idx) = find_conflicting_active_download_idx(
+        &app.downloads,
+        app_id,
+        platform,
+        external_version_id.as_deref(),
+        is_latest,
+        &dl_account_id,
+        dl_partial_path.as_deref(),
+        Some(id),
+    ) {
+        let active_label = app.downloads[idx].account_label.clone();
+        app.status_message = format!(
+            "{app_name} is already downloading under [{active_label}] — wait or cancel it first"
+        );
         return;
     }
 
-    let cancel_token = CancellationToken::new();
-    dl.stage = DownloadStage::Queued;
-    dl.decrypt_progress = 0;
-    dl.decrypt_total = 0;
-    dl.error = None;
-    dl.retry_status = None;
-    dl.cancel_token = cancel_token.clone();
+    let (account, cookie_path, client) = match app.session_for(&dl_account_id) {
+        Ok(session) => (session.account, session.cookie_path, session.client),
+        Err(reason) => {
+            let msg = format!(
+                "Cannot resume {app_name} ([{dl_account_label}] {dl_account_email}): {reason}"
+            );
+            if let Some(dl) = app.download_by_id_mut(id) {
+                dl.stage = DownloadStage::Failed;
+                dl.error = Some(reason);
+            }
+            app.status_message = msg;
+            return;
+        }
+    };
 
-    let app_id = dl.app_id;
-    let bundle_id = dl.bundle_id.clone();
-    let app_name = dl.app_name.clone();
-    let platform = dl.platform;
-    let external_version_id = dl.external_version_id.clone();
-    let dest_dir = dl
-        .partial_path
+    let cancel_token = CancellationToken::new();
+    if let Some(dl) = app.download_by_id_mut(id) {
+        dl.stage = DownloadStage::Queued;
+        dl.decrypt_progress = 0;
+        dl.decrypt_total = 0;
+        dl.error = None;
+        dl.retry_status = None;
+        dl.cancel_token = cancel_token.clone();
+    }
+
+    let dest_dir = dl_partial_path
         .as_deref()
         .and_then(Path::parent)
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf);
 
-    app.status_message = format!("Resuming {app_name} ({})...", platform.display_name());
+    app.status_message = format!(
+        "Resuming {app_name} ({}) [{dl_account_label}]...",
+        platform.display_name()
+    );
     spawn_download_worker(
         app,
+        client,
+        dl_account_id,
+        cookie_path,
+        account,
         id,
         app_id,
         bundle_id,
@@ -2035,6 +2613,10 @@ fn resume_download(app: &mut App_, id: usize) {
 #[allow(clippy::too_many_arguments)]
 fn spawn_download_worker(
     app: &App_,
+    client: Arc<Mutex<AppleClient>>,
+    account_id: AccountId,
+    cookie_path: PathBuf,
+    account: ipatool_core::model::Account,
     id: usize,
     app_id: i64,
     bundle_id: String,
@@ -2044,10 +2626,9 @@ fn spawn_download_worker(
     dest_dir: Option<PathBuf>,
     cancel_token: CancellationToken,
 ) {
-    let client = Arc::clone(&app.client);
+    let store = Arc::clone(&app.account_store);
     let inflight_partials = Arc::clone(&app.inflight_partials);
     let tx = app.action_tx.clone();
-    let account = app.account.clone().unwrap();
     let semaphore = Arc::clone(&app.download_semaphore);
 
     tokio::spawn(async move {
@@ -2065,6 +2646,9 @@ fn spawn_download_worker(
         }
         run_download_task(
             client,
+            store,
+            account_id,
+            cookie_path,
             inflight_partials,
             app_id,
             bundle_id,
@@ -2081,18 +2665,31 @@ fn spawn_download_worker(
     });
 }
 
-fn spawn_library_worker(app: &App_, seq: u64) -> tokio::task::JoinHandle<()> {
-    let client = Arc::clone(&app.client);
+fn spawn_library_worker(app: &mut App_, seq: u64) -> Option<tokio::task::JoinHandle<()>> {
+    let account_id = app.effective_account_id()?;
+    let mut account = app.account.clone()?;
+    let client = match app.session_client_for(&account_id, &account) {
+        Ok(c) => c,
+        Err(e) => {
+            app.status_message = format!("Failed to prepare account session: {e}");
+            return None;
+        }
+    };
+    let store = Arc::clone(&app.account_store);
+    let cookie_path = app.account_store.cookie_path_for(&account_id);
     let tx = app.action_tx.clone();
-    let mut account = app.account.clone().unwrap();
 
-    tokio::spawn(async move {
+    Some(tokio::spawn(async move {
         let mut reauths = 0u32;
 
         loop {
             let res = {
                 let c = client.lock().await;
-                ipatool_core::api::purchases::list_all_purchases(&c, &account).await
+                let out = ipatool_core::api::purchases::list_all_purchases(&c, &account).await;
+                if out.is_ok() {
+                    c.save_cookies(&cookie_path).ok();
+                }
+                out
             };
 
             match res {
@@ -2106,7 +2703,16 @@ fn spawn_library_worker(app: &App_, seq: u64) -> tokio::task::JoinHandle<()> {
                         "Token expired, re-authenticating...".into(),
                     ))
                     .ok();
-                    if let Err(err) = tui_reauth_and_update(&client, &mut account, &tx).await {
+                    if let Err(err) = tui_reauth_and_update(
+                        &client,
+                        &store,
+                        &account_id,
+                        &cookie_path,
+                        &mut account,
+                        &tx,
+                    )
+                    .await
+                    {
                         tx.send(Action::LibraryError { seq, error: err }).ok();
                         return;
                     }
@@ -2121,21 +2727,30 @@ fn spawn_library_worker(app: &App_, seq: u64) -> tokio::task::JoinHandle<()> {
                 }
             }
         }
-    })
+    }))
 }
 
 fn spawn_version_list_worker(
-    app: &App_,
+    app: &mut App_,
     seq: u64,
     target_app: ipatool_core::model::App,
     platform: Platform,
     auto_purchase: bool,
-) -> tokio::task::JoinHandle<()> {
-    let client = Arc::clone(&app.client);
+) -> Option<tokio::task::JoinHandle<()>> {
+    let account_id = app.effective_account_id()?;
+    let mut account = app.account.clone()?;
+    let client = match app.session_client_for(&account_id, &account) {
+        Ok(c) => c,
+        Err(e) => {
+            app.status_message = format!("Failed to prepare account session: {e}");
+            return None;
+        }
+    };
+    let store = Arc::clone(&app.account_store);
+    let cookie_path = app.account_store.cookie_path_for(&account_id);
     let tx = app.action_tx.clone();
-    let mut account = app.account.clone().unwrap();
 
-    tokio::spawn(async move {
+    Some(tokio::spawn(async move {
         let max_attempts = 3;
         let mut purchase_attempted = false;
         let mut last_error = None;
@@ -2143,13 +2758,17 @@ fn spawn_version_list_worker(
         for attempt in 0..max_attempts {
             let res = {
                 let c = client.lock().await;
-                ipatool_core::api::versions::list_versions_for_platform(
+                let out = ipatool_core::api::versions::list_versions_for_platform(
                     &c,
                     target_app.id,
                     &account,
                     platform,
                 )
-                .await
+                .await;
+                if out.is_ok() {
+                    c.save_cookies(&cookie_path).ok();
+                }
+                out
             };
 
             match res {
@@ -2165,15 +2784,24 @@ fn spawn_version_list_worker(
                         note: format!("Claiming free license for {}...", target_app.name),
                     })
                     .ok();
-                    if let Err(err) =
-                        purchase_for_download(&client, target_app.id, platform, &mut account, &tx)
-                            .await
+                    if let Err(err) = purchase_for_download(
+                        &client,
+                        &store,
+                        &account_id,
+                        &cookie_path,
+                        target_app.id,
+                        platform,
+                        &mut account,
+                        &tx,
+                    )
+                    .await
                     {
                         tx.send(Action::VersionsError { seq, error: err }).ok();
                         return;
                     }
                     purchase_attempted = true;
                     tx.send(Action::LicenseAcquired {
+                        account_id: account_id.clone(),
                         app: target_app.clone(),
                         platform,
                         announce_purchase: false,
@@ -2204,7 +2832,16 @@ fn spawn_version_list_worker(
                         note: "Token expired, re-authenticating...".into(),
                     })
                     .ok();
-                    if let Err(err) = tui_reauth_and_update(&client, &mut account, &tx).await {
+                    if let Err(err) = tui_reauth_and_update(
+                        &client,
+                        &store,
+                        &account_id,
+                        &cookie_path,
+                        &mut account,
+                        &tx,
+                    )
+                    .await
+                    {
                         tx.send(Action::VersionsError { seq, error: err }).ok();
                         return;
                     }
@@ -2225,28 +2862,41 @@ fn spawn_version_list_worker(
             |e| format!("failed to list versions after retries: {e}"),
         );
         tx.send(Action::VersionsError { seq, error: err }).ok();
-    })
+    }))
 }
 
 fn spawn_version_meta_worker(
-    app: &App_,
+    app: &mut App_,
     seq: u64,
     app_id: i64,
     platform: Platform,
     ext_id: String,
-) -> tokio::task::JoinHandle<()> {
-    let client = Arc::clone(&app.client);
+) -> Option<tokio::task::JoinHandle<()>> {
+    let account_id = app.effective_account_id()?;
+    let mut account = app.account.clone()?;
+    let client = match app.session_client_for(&account_id, &account) {
+        Ok(c) => c,
+        Err(e) => {
+            app.status_message = format!("Failed to prepare account session: {e}");
+            return None;
+        }
+    };
+    let store = Arc::clone(&app.account_store);
+    let cookie_path = app.account_store.cookie_path_for(&account_id);
     let tx = app.action_tx.clone();
-    let mut account = app.account.clone().unwrap();
 
-    tokio::spawn(async move {
+    Some(tokio::spawn(async move {
         for attempt in 0..2 {
             let res = {
                 let c = client.lock().await;
-                ipatool_core::api::versions::get_version_metadata_for_platform(
+                let out = ipatool_core::api::versions::get_version_metadata_for_platform(
                     &c, app_id, &account, &ext_id, platform,
                 )
-                .await
+                .await;
+                if out.is_ok() {
+                    c.save_cookies(&cookie_path).ok();
+                }
+                out
             };
 
             match res {
@@ -2271,7 +2921,16 @@ fn spawn_version_meta_worker(
                     return;
                 }
                 Err(e) if e.is_token_expired() && attempt == 0 => {
-                    if let Err(err) = tui_reauth_and_update(&client, &mut account, &tx).await {
+                    if let Err(err) = tui_reauth_and_update(
+                        &client,
+                        &store,
+                        &account_id,
+                        &cookie_path,
+                        &mut account,
+                        &tx,
+                    )
+                    .await
+                    {
                         tx.send(Action::VersionMetadataError {
                             seq,
                             external_version_id: ext_id,
@@ -2292,7 +2951,7 @@ fn spawn_version_meta_worker(
                 }
             }
         }
-    })
+    }))
 }
 
 fn spawn_ota_install(app: &mut App_, ipa_path: PathBuf) {
@@ -2305,7 +2964,7 @@ fn spawn_ota_install(app: &mut App_, ipa_path: PathBuf) {
     app.next_ota_session_id += 1;
     app.status_message = format!("Starting wireless OTA server for {}...", ipa_path.display());
 
-    let ca_dir = data_dir().join("ota");
+    let ca_dir = app.data_dir.join("ota");
     let tx = app.action_tx.clone();
 
     tokio::spawn(async move {
@@ -2338,6 +2997,9 @@ fn spawn_ota_install(app: &mut App_, ipa_path: PathBuf) {
 #[allow(clippy::too_many_arguments)]
 async fn acquire_download_item(
     client: &Arc<Mutex<AppleClient>>,
+    store: &AccountStore,
+    account_id: &AccountId,
+    cookie_path: &Path,
     app_id: i64,
     bundle_id: &str,
     app_name: &str,
@@ -2375,9 +3037,20 @@ async fn acquire_download_item(
                     total: 0,
                 })
                 .ok();
-                purchase_for_download(client, app_id, platform, account, tx).await?;
+                purchase_for_download(
+                    client,
+                    store,
+                    account_id,
+                    cookie_path,
+                    app_id,
+                    platform,
+                    account,
+                    tx,
+                )
+                .await?;
                 purchase_attempted = true;
                 tx.send(Action::LicenseAcquired {
+                    account_id: account_id.clone(),
                     app: ipatool_core::model::App {
                         id: app_id,
                         bundle_id: bundle_id.to_string(),
@@ -2404,7 +3077,7 @@ async fn acquire_download_item(
                     "Token expired, re-authenticating...".into(),
                 ))
                 .ok();
-                tui_reauth_and_update(client, account, tx).await?;
+                tui_reauth_and_update(client, store, account_id, cookie_path, account, tx).await?;
             }
             Err(e)
                 if external_version_id.is_some()
@@ -2446,8 +3119,12 @@ fn purchase_error_text(error: &ipatool_core::error::ClientError, platform: Platf
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn purchase_for_download(
     client: &Arc<Mutex<AppleClient>>,
+    store: &AccountStore,
+    account_id: &AccountId,
+    cookie_path: &Path,
     app_id: i64,
     platform: Platform,
     account: &mut ipatool_core::model::Account,
@@ -2464,11 +3141,17 @@ async fn purchase_for_download(
                 "Token expired, re-authenticating...".into(),
             ))
             .ok();
-            tui_reauth_and_update(client, account, tx).await?;
+            tui_reauth_and_update(client, store, account_id, cookie_path, account, tx).await?;
             let retry = {
                 let c = client.lock().await;
-                ipatool_core::api::purchase::purchase_with_platform(&c, app_id, account, platform)
-                    .await
+                let res = ipatool_core::api::purchase::purchase_with_platform(
+                    &c, app_id, account, platform,
+                )
+                .await;
+                if res.is_ok() {
+                    c.save_cookies(cookie_path).ok();
+                }
+                res
             };
             match retry {
                 Ok(()) => Ok(()),

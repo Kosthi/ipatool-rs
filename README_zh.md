@@ -100,15 +100,16 @@ ipatool download -b com.tencent.xin --version-id 865432100
 ## 功能特性
 
 - **交互式 TUI 模式**：无参数运行 `ipatool`，即刻打开「搜索、资料库（已购与下架应用）、下载、账号」四大标签页。
+- **多账户配置与会话隔离**：支持保存多个不同地区的 Apple ID 并设置易记别名（如 `us`、`jp`），每个账号拥有独立隔离的 Cookie 会话；CLI、TUI 与 iOS 客户端均可秒切活跃账号且绝不中断其他账号正在进行的并发下载，并支持从 v0.4.0 单账号凭证自动无感迁移。
 - **已购与下架应用全平台下载**：并发同步 Apple ID 在移动端与 Mac 商店的完整已购记录（CLI `ipatool purchases` / `list-purchases`、TUI **Library** 标签页、iOS **已购**标签页），直接找回并下载无法在商店检索到的已下架应用；CLI `download -b` 与 `version list -b` 在公开目录查无此包时也会自动回退匹配已购历史。
 - **原生级签名登录与设备证明**：自动完成 2026 年 11 月起强制要求的 Apple SAP 握手与 Store ADI（`X-Apple-AMD`）设备预配，且仓库与二进制不分发任何 Apple 版权文件。
-- **多区商店搜索**：支持按任意国家或地区代码（如 `--country CN`、`US`、`JP`）检索对应 App Store 目录。
+- **多区商店搜索**：未指定 `--country` 时默认继承当前活跃账号（或 `--account` 指定账号）所属商店区域（未登录时回退为 `US`），也可通过 `--country CN`、`US`、`JP` 等显式检索任意区 App Store 目录，并在跨区应用未找到或未持牌时智能提示本地其他可用账号。
 - **多平台下载**：`search`、`purchase`、`download`、`version` 均支持 `--platform`（`-p`），可选 `iphone`（默认）、`ipad`、`tvos`、`macos`、`visionos`；macOS 应用下载为 `.pkg` 安装包，其余平台为 `.ipa`。TUI 中按 `p` 切换平台。
 - **零重压缩 IPA 修补**：注入购买元数据（`iTunesMetadata.plist`）与 `SC_Info/*.sinf` 授权信息时直接透传原始 ZIP 压缩流，不对数 GB 应用主体做二次解压重编码。
 - **稳健的下载与会话恢复**：应用包先流式写入 `.partial` 文件；网络中断时自动通过 HTTP `Range` 断点续传，配合指数退避重试，并在签名 CDN 链接过期时自动换取新链接。下载中断后，再次运行相同的 `ipatool download` 命令或在 TUI 中按 `r`，即可从已保存的进度继续；过期会话会使用已存凭证自动续期。
 - **局域网二维码无线安装（OTA）**：内置单端口 HTTP+HTTPS 自签名 `itms-services://` 服务，在 TUI 搜索结果或下载完成项上按 `i` 或运行 `ipatool install <app.ipa>` 即可直接在终端渲染二维码，iPhone / iPad 相机一扫即可隔空无线安装（引导页支持中英双语自动识别与切换）。
-- **免 JIT 原生 iOS 客户端**：基于内嵌 Unicorn-TCI 解释器的自包含 SwiftUI 客户端（`ipatool-ios.ipa`），无需越狱、无需开启 JIT、无需电脑配对即可直接在 iPhone / iPad 上运行，支持 5 平台搜索与下载、历史旧版降级、断点续传，以及本机 `127.0.0.1` 回环 OTA 或 TrollStore 一键安装。
-- **自动化友好**：内置 `--format json` 结构化输出与 `--non-interactive` 无交互模式。
+- **免 JIT 原生 iOS 客户端**：基于内嵌 Unicorn-TCI 解释器的自包含 SwiftUI 客户端（`ipatool-ios.ipa`），无需越狱、无需开启 JIT、无需电脑配对即可直接在 iPhone / iPad 上运行，支持多账户切换与别名管理、5 平台搜索与下载、历史旧版降级、断点续传，以及本机 `127.0.0.1` 回环 OTA 或 TrollStore 一键安装。
+- **自动化友好与动态 Shell 补全**：内置 `--format json` 结构化输出、`--non-interactive` 无交互模式，以及 `ipatool completions <bash|zsh|fish>` 动态补全已保存的账号别名与邮箱。
 
 ## 安装
 
@@ -243,31 +244,62 @@ ipatool
 | | `r` | 从已保存的进度继续已暂停或失败的下载 |
 | | `x` | 暂停进行中的下载；移除已暂停或失败的下载并删除其 `.partial` 文件 |
 | | `c` | 清理已完成的下载记录 |
-| **账号页** | `l` | 登录 Apple ID |
-| | `r` | 退出登录并清除系统钥匙串凭证 |
+| **账号页** | `Enter` | 将选中的已保存账号切换为当前默认活跃账号 |
+| | `e` | 设置、修改或清空选中账号的别名 |
+| | `a` / `l` | 添加或登录新的 Apple ID（按 `Esc` 返回账号列表） |
+| | `r` | 注销并移除选中账号的已存凭证（再次按 `r` 确认） |
 
 ### 命令行模式（CLI）
 
 > [!NOTE]
 > **首次登录会一次性下载约 50 MB 组件。** Apple 要求登录与商店请求携带由官方原生代码生成的动作签名及 Store ADI 设备证明（详见[工作原理](#工作原理)）。这些组件仅在首次运行时通过 HTTP Range 请求拉取、经钉死的 SHA-256 校验后缓存在 `~/.ipatool/cache/`，后续运行直接复用。
 
-#### 1. 登录与管理 Apple ID
+#### 1. 登录与管理多个 Apple ID
 
 ```bash
-# 交互式登录（安全输入密码，按需提示输入 2FA 双重验证码）
-ipatool auth login --email your@apple.id
+# 交互式登录并设置账号别名（安全输入密码，按需提示输入 2FA 双重验证码）
+ipatool auth login --email your@apple.id --alias us
+
+# 添加另一个地区的 Apple ID，同时保持当前默认活跃账号不变
+ipatool auth login --email jp@apple.id --alias jp --no-switch
 
 # 直接传入密码与 2FA 验证码
 ipatool auth login --email your@apple.id --password 'password' --auth-code 123456
 
-# 查看当前登录账号与商店区域
-ipatool auth info
+# 列出所有已保存账号、活跃状态、别名与商店区域
+ipatool auth list          # 简写别名：ipatool auth ls
 
-# 退出登录并清除已存凭证
-ipatool auth revoke
+# 切换默认活跃账号（支持别名、邮箱、DSID 或唯一的两位国家代码；
+# 不传参数时：2 个账号直接来回切换，3 个及以上进入交互式选择）
+ipatool auth switch jp     # 简写别名：ipatool auth use jp
+
+# 设置、修改或清空账号别名
+ipatool auth alias jp@apple.id jp-main
+ipatool auth alias jp-main --unset
+
+# 查看当前活跃（或指定）账号详情
+ipatool auth info
+ipatool auth info jp
+
+# 单次命令临时指定账号执行（不改变全局默认活跃账号）
+ipatool download --account jp -b jp.co.example.app --purchase
+
+# 注销单个账号（若为当前活跃账号会自动回退至最近使用的剩余账号）或清空全部账号
+ipatool auth revoke jp     # 简写别名：ipatool auth logout
+ipatool auth revoke --all
 ```
 
+**账号解析优先级**（从高到低）：
+1. 子命令位置参数 `<account>`（如 `ipatool auth info jp`）
+2. 全局命令行参数 `--account <ACCOUNT>`（如 `ipatool download --account jp ...`）
+3. 环境变量 `IPATOOL_ACCOUNT`
+4. `ipatool auth login` / `ipatool auth switch` 持久化的默认活跃账号
+
+> **v0.4.0 自动无感迁移**：从 v0.4.0 升级后，首次启动（无论 CLI、TUI 还是 iOS 客户端）均会自动、崩溃安全地将旧版单账户钥匙串/文件凭证与 `cookies.json` 迁移至 `~/.ipatool/accounts.json` 及单账户隔离的 `~/.ipatool/accounts/<id>/` 会话目录。
+
 #### 2. 搜索 App Store 应用
+
+默认情况下，`search` 会自动继承当前活跃账号（或通过 `--account` / `IPATOOL_ACCOUNT` 所选账号）的商店区域，未登录时回退为 `US`；也可传入 `--country` 显式指定区域：
 
 ```bash
 ipatool search "WeChat" --limit 10
@@ -276,7 +308,7 @@ ipatool search "Telegram" --limit 5 --country US
 
 #### 3. 获取免费授权并下载 IPA
 
-IPA 默认保存在当前目录下，命名格式为 `{bundle_id}_{version_id}_{version}.ipa`（其他平台会加上平台名：`{bundle_id}_{platform}_{version_id}_{version}.ipa`，macOS 为 `.pkg`）。加上 `--purchase` 可在账号尚未拥有该免费应用时自动领取授权后再下载。
+IPA 默认保存在当前目录下，命名格式为 `{bundle_id}_{account_id}_{version_id}_{version}.ipa`（其他平台会加上平台名：`{bundle_id}_{platform}_{account_id}_{version_id}_{version}.ipa`，macOS 为 `.pkg`）。加上 `--purchase` 可在账号尚未拥有该免费应用时自动领取授权后再下载。
 
 下载数据会先写入 `.partial` 文件。若下载中断，再次运行相同的命令即可从已保存的进度继续，无需从头开始。
 
@@ -339,7 +371,7 @@ ipatool download -b com.tencent.xin --version-id 865432100
 
 ```bash
 # 启动本地 OTA 服务并在终端渲染二维码
-ipatool install ./com.example.app_865432100_1.2.3.ipa
+ipatool install ./com.example.app_123456789_865432100_1.2.3.ipa
 
 # 首次传输完成后自动退出，或手动指定局域网 IP / 端口
 ipatool install ./app.ipa --once
@@ -350,9 +382,25 @@ ipatool install ./app.ipa --host 192.168.1.50 --port 8443
 
 日后如需从 iPhone 移除该证书：**设置 → 通用 → VPN 与设备管理 → ipatool Local OTA Root CA → 移除描述文件**。
 
+#### 7. 动态 Shell 自动补全
+
+支持为 **Bash**、**Zsh** 与 **Fish** 生成补全脚本，在补全 `--account`、`auth switch`、`auth info`、`auth alias` 与 `auth revoke` 时直接纯读 `accounts.json` 元数据（零延迟、不触发系统钥匙串解锁弹窗），动态列出已保存的账号别名与邮箱：
+
+```bash
+# Bash (~/.bashrc)
+source <(ipatool completions bash)
+
+# Zsh (~/.zshrc)
+source <(ipatool completions zsh)
+
+# Fish (~/.config/fish/config.fish)
+ipatool completions fish | source
+```
+
 #### 全局参数
 
 ```text
+--account <ACCOUNT>     按别名、邮箱、DSID 或唯一国家代码指定已保存账号（环境变量：IPATOOL_ACCOUNT）
 --format <text|json>    输出格式（默认：text）
 --verbose               开启调试日志
 --non-interactive       禁用交互式输入提示（适用于脚本 / CI）
@@ -364,9 +412,10 @@ ipatool install ./app.ipa --host 192.168.1.50 --port 8443
 
 | 操作 | `majd/ipatool`（Go） | `ipatool-rs` |
 |------|----------------------|--------------|
-| 登录账号 | `ipatool auth login -e ...` | `ipatool auth login --email ...` |
-| 查看账号 | `ipatool auth info` | `ipatool auth info` |
-| 注销凭证 | `ipatool auth revoke` | `ipatool auth revoke` |
+| 登录账号 | `ipatool auth login -e ...` | `ipatool auth login --email ... [--alias us]` |
+| 多账号列表与切换 | *仅单账号* | `ipatool auth list`、`ipatool auth switch <账号>`、`--account <账号>` |
+| 查看账号 | `ipatool auth info` | `ipatool auth info [账号]` |
+| 注销凭证 | `ipatool auth revoke` | `ipatool auth revoke [账号 \| --all]` |
 | 搜索应用 | `ipatool search "term"` | `ipatool search "term" [--country US]` |
 | 获取免费授权 | `ipatool purchase -b <bundle_id>` | `ipatool purchase -b <bundle_id>` |
 | 列出已购 / 下架应用 | `ipatool list-purchases` | `ipatool purchases`（兼容 `ipatool list-purchases`，新增 `--search` 与 `--all`） |
@@ -413,7 +462,8 @@ ipatool-rs/
     |       |-- ota/            # 单端口 HTTP+HTTPS OTA 服务、本地根证书与移动端引导页
     |       |-- sap/            # SAP 签名运行时、Mach-O 加载器与 Unicorn 引擎
     |       |-- error.rs        # 结构化错误定义
-    |       |-- credential.rs   # 原生系统钥匙串存储
+    |       |-- account_store.rs # 多账号索引、零歧义选择器与 v0.4.0 自动迁移
+    |       |-- credential.rs   # 原生系统钥匙串与私有文件回退存储
     |       `-- guid.rs         # 设备 GUID 生成
     |-- ipatool-cli/            # 命令行与 TUI 二进制 Crate (`ipatool`)
     |   `-- src/
@@ -430,7 +480,7 @@ ipatool-rs/
 <summary><strong>我的 Apple ID 密码会被明文保存在硬盘上吗？</strong></summary>
 <br>
 仅在系统钥匙串不可用时才会。登录成功后，<code>ipatool-rs</code> 会把 Apple 签发的会话令牌（<code>password_token</code>）、账号信息和你的密码存入操作系统钥匙串（macOS 钥匙串、Linux Secret Service / <code>libsecret</code> 或 Windows 凭据管理器）。保存密码是为了在会话过期时自动重新登录，无人值守下载依赖这一点。<br><br>
-如果钥匙串不可用或操作失败（例如没有 Secret Service 的无图形界面 Linux 服务器、通过 SSH 访问已锁定的钥匙环，或 Windows 的 SSH 会话），<code>ipatool-rs</code> 会把同样的数据（包括密码）以明文存到 <code>~/.ipatool/credentials.json</code>，文件权限为 <code>0600</code>，只有你的用户可以读取；发生这种情况时 <code>ipatool auth login</code> 会提示。设置 <code>IPATOOL_CREDENTIAL_STORE=file</code> 可始终使用该文件，<code>ipatool auth revoke</code> 会删除它。
+如果钥匙串不可用或操作失败（例如没有 Secret Service 的无图形界面 Linux 服务器、通过 SSH 访问已锁定的钥匙环，或 Windows 的 SSH 会话），<code>ipatool-rs</code> 会把同样的数据（包括密码）以明文存到 <code>~/.ipatool/accounts/&lt;id&gt;/credentials.json</code>（非敏感账号索引存于 <code>~/.ipatool/accounts.json</code>），文件权限均为 <code>0600</code>，只有你的用户可以读取；发生这种情况时 <code>ipatool auth login</code> 会提示。旧版 v0.4.0 的 <code>~/.ipatool/credentials.json</code> 会在首次运行时自动迁移。设置 <code>IPATOOL_CREDENTIAL_STORE=file</code> 可始终使用文件存储，<code>ipatool auth revoke</code>（或 <code>ipatool auth revoke --all</code>）会删除对应凭证。
 </details>
 
 <details>
@@ -466,7 +516,7 @@ ipatool-rs/
 <details>
 <summary><strong>支持哪些国家或地区的 App Store？</strong></summary>
 <br>
-支持 iTunes Search API 覆盖的所有国家/地区商店。搜索时可通过 <code>--country &lt;两位国家代码&gt;</code> 指定区域（如 <code>--country CN</code>、<code>--country US</code>、<code>--country JP</code>）；下载时会自动使用当前登录 Apple ID 所属的商店区域。
+支持 iTunes Search API 覆盖的所有国家/地区商店。<code>ipatool search</code> 默认使用当前活跃（或 <code>--account</code> 指定）Apple ID 所在的商店区域（未登录时默认 <code>US</code>），也可通过 <code>--country &lt;两位国家代码&gt;</code> 显式指定区域（如 <code>--country CN</code>、<code>--country US</code>、<code>--country JP</code>）；下载时会自动使用当前登录 Apple ID 所属的商店区域。
 </details>
 
 ## 社区交流

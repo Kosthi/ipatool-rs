@@ -231,18 +231,33 @@ impl Vfs {
                             ClientError::Adi(format!("create {}: {e}", parent.display()))
                         })?;
                     }
-                    let temp = host_path.with_extension("partial");
-                    std::fs::write(&temp, data)
-                        .map_err(|e| ClientError::Adi(format!("write {}: {e}", temp.display())))?;
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ =
-                            std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600));
+                    let mut temp_os = host_path.as_os_str().to_os_string();
+                    temp_os.push(format!(".{}.partial", std::process::id()));
+                    let temp = std::path::PathBuf::from(temp_os);
+
+                    let write_res = (|| -> std::io::Result<()> {
+                        use std::io::Write as _;
+                        let _ = std::fs::remove_file(&temp);
+                        let mut opts = std::fs::OpenOptions::new();
+                        opts.write(true).create_new(true);
+                        #[cfg(unix)]
+                        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+                        let mut f = opts.open(&temp)?;
+                        f.write_all(data)?;
+                        f.flush()?;
+                        Ok(())
+                    })();
+                    if let Err(e) = write_res {
+                        let _ = std::fs::remove_file(&temp);
+                        return Err(ClientError::Adi(format!("write {}: {e}", temp.display())));
                     }
-                    std::fs::rename(&temp, &host_path).map_err(|e| {
-                        ClientError::Adi(format!("install {}: {e}", host_path.display()))
-                    })?;
+                    if let Err(e) = std::fs::rename(&temp, &host_path) {
+                        let _ = std::fs::remove_file(&temp);
+                        return Err(ClientError::Adi(format!(
+                            "install {}: {e}",
+                            host_path.display()
+                        )));
+                    }
                     expected_files.insert(host_path);
                 }
             }
@@ -295,6 +310,12 @@ fn prune_stale_files(dir: &Path, expected: &std::collections::HashSet<std::path:
         if path.is_dir() {
             prune_stale_files(&path, expected);
         } else if !expected.contains(&path) {
+            if path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().ends_with(".partial"))
+            {
+                continue;
+            }
             let _ = std::fs::remove_file(&path);
         }
     }
@@ -1227,5 +1248,40 @@ mod tests {
         assert_eq!(normalize_path("/adi//adi.pb"), "/adi/adi.pb");
         assert_eq!(normalize_path("/adi/./sub/../adi.pb/"), "/adi/adi.pb");
         assert_eq!(normalize_path("/"), "/");
+    }
+
+    #[test]
+    fn flush_to_disk_writes_private_files_and_preserves_other_process_partials() {
+        let dir = std::env::temp_dir().join(format!("ipatool-adi-vfs-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut vfs = Vfs::load_from_disk(&dir).unwrap();
+        vfs.insert_file("/adi/adi.pb", b"provisioned-state".to_vec(), 0o600, 100);
+
+        // Simulate an in-flight `.{other_pid}.partial` created concurrently by another process.
+        let disk_vfs = dir.join("vfs");
+        std::fs::create_dir_all(&disk_vfs).unwrap();
+        let other_partial = disk_vfs.join("adi.pb.999999.partial");
+        std::fs::write(&other_partial, b"in-flight").unwrap();
+        let stale_file = disk_vfs.join("obsolete.bin");
+        std::fs::write(&stale_file, b"stale").unwrap();
+
+        vfs.flush_to_disk(&dir).unwrap();
+
+        assert_eq!(
+            std::fs::read(disk_vfs.join("adi.pb")).unwrap(),
+            b"provisioned-state"
+        );
+        assert!(
+            other_partial.exists(),
+            "in-flight .partial from another PID must not be deleted by prune_stale_files"
+        );
+        assert!(!stale_file.exists(), "regular stale files must be pruned");
+
+        let reloaded = Vfs::load_from_disk(&dir).unwrap();
+        assert!(reloaded.nodes.contains_key("/adi/adi.pb"));
+        assert!(!reloaded.nodes.contains_key("/adi/adi.pb.999999.partial"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

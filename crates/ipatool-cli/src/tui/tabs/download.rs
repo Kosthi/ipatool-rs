@@ -1,5 +1,6 @@
 use ratatui::Frame;
 use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, List, ListItem, Paragraph};
 
@@ -36,6 +37,10 @@ pub fn render(f: &mut Frame, app: &mut App_, area: Rect) {
                 Some(ver) => format!("[{} · {ver}]", dl.platform.display_name()),
                 None => format!("[{}]", dl.platform.display_name()),
             };
+            let account_tag = format!("[{}]", dl.account_label);
+            let account_style = Style::default()
+                .fg(theme::ACCENT)
+                .add_modifier(Modifier::BOLD);
 
             match dl.stage {
                 DownloadStage::Downloading | DownloadStage::Retrying if dl.total > 0 => {
@@ -55,6 +60,8 @@ pub fn render(f: &mut Frame, app: &mut App_, area: Rect) {
                     let header = Line::from(vec![
                         Span::styled(format!("  {} ", dl.app_name), theme::value()),
                         Span::styled(platform_tag, theme::label()),
+                        Span::styled(" ", theme::label()),
+                        Span::styled(account_tag, account_style),
                         Span::styled("  ", theme::label()),
                         Span::styled(bar, theme::progress_gauge()),
                         Span::styled(
@@ -134,6 +141,8 @@ pub fn render(f: &mut Frame, app: &mut App_, area: Rect) {
                     let header = Line::from(vec![
                         Span::styled(format!("  {} ", dl.app_name), theme::value()),
                         Span::styled(platform_tag, theme::label()),
+                        Span::styled(" ", theme::label()),
+                        Span::styled(account_tag, account_style),
                         Span::styled(" — ", theme::label()),
                         Span::styled(dl.stage.to_string(), stage_style),
                         Span::styled(saved_progress, theme::label()),
@@ -165,6 +174,8 @@ pub fn render(f: &mut Frame, app: &mut App_, area: Rect) {
                     let mut spans = vec![
                         Span::styled(format!("  {} ", dl.app_name), theme::value()),
                         Span::styled(platform_tag, theme::label()),
+                        Span::styled(" ", theme::label()),
+                        Span::styled(account_tag, account_style),
                         Span::styled(" — ", theme::label()),
                         Span::styled(dl.stage.to_string(), status_style),
                     ];

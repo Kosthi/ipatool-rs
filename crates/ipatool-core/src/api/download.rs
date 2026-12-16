@@ -1177,6 +1177,7 @@ where
     let mut high_water_mark = file_len_or_zero(partial_path).await;
     // Offset of the last signed-URL refresh: the first refresh at an offset is free.
     let mut url_refreshed_at: Option<u64> = None;
+    let mut last_refresh_err: Option<String> = None;
 
     loop {
         if cancel.is_cancelled() {
@@ -1310,12 +1311,18 @@ where
                 | reqwest::StatusCode::GONE
         ) {
             if url_refreshed_at == Some(existing_size) {
+                let reason = match last_refresh_err.as_deref() {
+                    Some(err) => {
+                        format!("signed CDN URL expired or rejected (HTTP {status}; {err})")
+                    }
+                    None => format!("signed CDN URL expired or rejected (HTTP {status})"),
+                };
                 wait_or_fail_retry(
                     &mut attempt,
                     policy,
                     partial_path,
                     known_total,
-                    format!("signed CDN URL expired or rejected (HTTP {status})"),
+                    reason,
                     cancel,
                     &mut on_event,
                 )
@@ -1332,14 +1339,22 @@ where
                 Ok(Some(fresh_url)) if !fresh_url.is_empty() => {
                     tracing::info!("refreshed expired CDN download URL");
                     current_url = fresh_url;
+                    last_refresh_err = None;
                 }
-                Ok(_) => {}
-                // The session or license is gone: retrying the dead URL cannot succeed.
-                Err(err) if err.is_token_expired() || err.is_license_not_found() => {
+                Ok(_) => {
+                    last_refresh_err = None;
+                }
+                // The session, credentials, or license cannot recover automatically: stop retrying.
+                Err(err)
+                    if err.is_token_expired()
+                        || err.is_license_not_found()
+                        || err.is_unrecoverable_auth() =>
+                {
                     return Err(DownloadTransferError::Fatal(err));
                 }
                 Err(refresh_err) => {
                     tracing::warn!("failed to refresh CDN URL during retry: {refresh_err}");
+                    last_refresh_err = Some(refresh_err.to_string());
                 }
             }
             continue;
@@ -1369,6 +1384,7 @@ where
                 ClientError::UnexpectedResponse(format!("CDN returned HTTP {status}")),
             ));
         }
+        last_refresh_err = None;
 
         // 5. Determine write mode: append on `206 Partial Content` (with matching start offset),
         //    or safely truncate & rewrite from byte 0 if server ignored `Range` and returned `200 OK`.
@@ -2725,6 +2741,113 @@ mod tests {
         assert!(matches!(&err, DownloadTransferError::Fatal(e) if e.is_token_expired()));
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         let _ = tokio::fs::remove_file(&part_path).await;
+    }
+
+    #[tokio::test]
+    async fn unrecoverable_auth_errors_during_url_refresh_abort_immediately_without_retry_storm() {
+        for fatal_store_err in [
+            StoreError::InvalidCredentials,
+            StoreError::AuthCodeRequired,
+            StoreError::AccountDisabled,
+            StoreError::TermsAcceptanceRequired,
+        ] {
+            let (addr, hits) =
+                spawn_scripted_server(|_, _, _| status_response("403 Forbidden", "")).await;
+            let part_path = temp_download_path("refresh-fatal-auth");
+            let refresh_calls = AtomicUsize::new(0);
+            let expected_msg = fatal_store_err.to_string();
+
+            let err = download_file_resumable(
+                &reqwest::Client::new(),
+                &format!("http://{addr}/app.ipa"),
+                &part_path,
+                &fast_test_policy(5),
+                &CancellationToken::new(),
+                || {
+                    refresh_calls.fetch_add(1, Ordering::SeqCst);
+                    let se = fatal_store_err.clone();
+                    async move { Err(ClientError::Store(se)) }
+                },
+                |_| {},
+            )
+            .await
+            .expect_err("unrecoverable auth error must abort transfer immediately");
+
+            match err {
+                DownloadTransferError::Fatal(ce) => {
+                    assert!(ce.is_unrecoverable_auth());
+                    assert_eq!(ce.to_string(), expected_msg);
+                }
+                other => panic!("expected Fatal, got {other:?}"),
+            }
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+            assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
+            let _ = tokio::fs::remove_file(&part_path).await;
+        }
+
+        // Permanent local re-auth failure (`ClientError::ReauthFailed`) also aborts in 1 call.
+        let (addr, hits) =
+            spawn_scripted_server(|_, _, _| status_response("403 Forbidden", "")).await;
+        let part_path = temp_download_path("refresh-reauth-failed");
+        let refresh_calls = AtomicUsize::new(0);
+        let err = download_file_resumable(
+            &reqwest::Client::new(),
+            &format!("http://{addr}/app.ipa"),
+            &part_path,
+            &fast_test_policy(5),
+            &CancellationToken::new(),
+            || {
+                refresh_calls.fetch_add(1, Ordering::SeqCst);
+                async {
+                    Err(ClientError::ReauthFailed(
+                        "no stored password for re-auth".into(),
+                    ))
+                }
+            },
+            |_| {},
+        )
+        .await
+        .expect_err("ReauthFailed must abort immediately");
+        match err {
+            DownloadTransferError::Fatal(ce) => {
+                assert!(ce.is_unrecoverable_auth());
+                assert_eq!(ce.to_string(), "no stored password for re-auth");
+            }
+            other => panic!("expected Fatal(ReauthFailed), got {other:?}"),
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
+        let _ = tokio::fs::remove_file(&part_path).await;
+
+        // Transient refresh errors preserve the last refresh failure message when retries exhaust.
+        let (addr2, _) =
+            spawn_scripted_server(|_, _, _| status_response("403 Forbidden", "")).await;
+        let part_path2 = temp_download_path("refresh-transient-exhausted");
+        let err2 = download_file_resumable(
+            &reqwest::Client::new(),
+            &format!("http://{addr2}/app.ipa"),
+            &part_path2,
+            &fast_test_policy(2),
+            &CancellationToken::new(),
+            || async {
+                Err(ClientError::UnexpectedResponse(
+                    "upstream DNS timeout".into(),
+                ))
+            },
+            |_| {},
+        )
+        .await
+        .expect_err("transient refresh errors must exhaust retries");
+        match err2 {
+            DownloadTransferError::Exhausted { last_error, .. } => {
+                assert!(
+                    last_error.contains("upstream DNS timeout"),
+                    "expected Exhausted reason to preserve refresh failure, got: {last_error}"
+                );
+            }
+            other => panic!("expected Exhausted, got {other:?}"),
+        }
+        let _ = tokio::fs::remove_file(&part_path2).await;
     }
 
     /// An `.ipa` whose `Info.plist` declares `platforms` in `CFBundleSupportedPlatforms`.

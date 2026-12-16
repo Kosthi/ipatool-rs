@@ -8,22 +8,23 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
+use ipatool_core::account_store::AccountStore;
 use ipatool_core::api;
 use ipatool_core::api::bag::BagConfig;
 use ipatool_core::api::download::{
     DownloadRetryPolicy, DownloadStreamEvent, DownloadTransferError, download_file_resumable,
 };
-use ipatool_core::client::AppleClient;
-use ipatool_core::credential::{self, StoreMode};
-use ipatool_core::error::{ClientError, StoreError};
+use ipatool_core::client::{AppleClient, SharedAmdState};
+use ipatool_core::credential::StoreMode;
+use ipatool_core::error::{ClientError, IpaError, StoreError};
 use ipatool_core::fs_util;
 use ipatool_core::guid::{MachineIdentity, generate_machine_identity_in};
 use ipatool_core::ipa::info::inspect_ipa;
 use ipatool_core::ipa::patch::{
     decrypted_stage_path, mac_dp_info, open_pkg_decrypter, prepare_staged_package_with_progress,
 };
-use ipatool_core::model::storefront::{STOREFRONTS, country_code_from_store_front};
-use ipatool_core::model::{Account, PackageFormat, Platform};
+use ipatool_core::model::storefront::STOREFRONTS;
+use ipatool_core::model::{Account, AccountId, PackageFormat, Platform, ProfileAlias};
 use ipatool_core::ota::{OtaCa, OtaServer, OtaServerConfig};
 use ipatool_core::sap::{self, ActionSigner};
 
@@ -69,9 +70,19 @@ where
 
 struct PendingSapSession {
     email: String,
+    client: Arc<AppleClient>,
     bag: BagConfig,
     signer: sap::Signer,
     created_at: Instant,
+}
+
+struct AccountSession {
+    account_id: AccountId,
+    client: Arc<AppleClient>,
+    account: RwLock<Option<Account>>,
+    /// Held while re-authenticating this account, so concurrent requests renew its session once.
+    reauth_lock: tokio::sync::Mutex<()>,
+    cookie_path: PathBuf,
 }
 
 /// `.partial` files written by running downloads, each flagged once its task was discarded.
@@ -135,15 +146,14 @@ impl Drop for InflightDownload<'_> {
 pub struct IpatoolCore {
     data_dir: PathBuf,
     cache_dir: PathBuf,
-    cookie_path: PathBuf,
     ota_ca_dir: PathBuf,
-    credential_mode: StoreMode,
     machine: MachineIdentity,
-    client: RwLock<Arc<AppleClient>>,
-    account: RwLock<Option<Account>>,
+    account_store: AccountStore,
+    shared_amd: SharedAmdState,
+    anonymous_client: Arc<AppleClient>,
+    sessions: RwLock<HashMap<AccountId, Arc<AccountSession>>>,
+    active_account_id: RwLock<Option<AccountId>>,
     pending_sap: Mutex<Option<PendingSapSession>>,
-    /// Held while re-authenticating, so concurrent requests renew the session only once.
-    reauth_lock: tokio::sync::Mutex<()>,
     registry: Mutex<DownloadRegistry>,
     inflight_downloads: InflightDownloads,
 }
@@ -161,7 +171,7 @@ impl IpatoolCore {
         let data_dir_override = data_dir_override
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from);
-        // An overridden data dir (tests, previews) keeps its account there, out of the Keychain.
+        // An overridden data dir (tests, previews) keeps its accounts there, out of the Keychain.
         let credential_mode = if data_dir_override.is_some() {
             StoreMode::File
         } else {
@@ -176,44 +186,177 @@ impl IpatoolCore {
         std::fs::create_dir_all(&data_dir)?;
         std::fs::create_dir_all(&cache_dir)?;
 
-        let cookie_path = data_dir.join("cookies.json");
         let ota_ca_dir = data_dir.join("ota");
         let downloads_dir = data_dir.join("downloads");
 
         let machine = generate_machine_identity_in(&data_dir)?;
-        let client = build_apple_client(&machine, &cookie_path, &cache_dir, &data_dir)?;
-        let stored_account = match credential::load_account_in(&data_dir, credential_mode) {
-            Ok(acc) => acc,
-            Err(err) => {
-                tracing::warn!("failed to load stored account on startup: {err}");
-                None
-            }
-        };
+        let account_store =
+            AccountStore::open_recovering_corrupt_in_with_mode(&data_dir, credential_mode)?;
+        let shared_amd = SharedAmdState::new();
+        let anonymous_client = Arc::new(build_apple_client(
+            &machine,
+            None,
+            &cache_dir,
+            &data_dir,
+            &shared_amd,
+        )?);
         let registry = DownloadRegistry::new(downloads_dir)?;
 
-        Ok(Arc::new(Self {
+        let core = Arc::new(Self {
             data_dir,
             cache_dir,
-            cookie_path,
             ota_ca_dir,
-            credential_mode,
             machine,
-            client: RwLock::new(Arc::new(client)),
-            account: RwLock::new(stored_account),
+            account_store,
+            shared_amd,
+            anonymous_client,
+            sessions: RwLock::new(HashMap::new()),
+            active_account_id: RwLock::new(None),
             pending_sap: Mutex::new(None),
-            reauth_lock: tokio::sync::Mutex::new(()),
             registry: Mutex::new(registry),
             inflight_downloads: Mutex::new(HashMap::new()),
-        }))
+        });
+
+        if let Some(initial_id) = core.account_store.active_account_id() {
+            match core.ensure_session(&initial_id) {
+                Ok(_) => {
+                    *core.active_account_id.write().unwrap() = Some(initial_id);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "failed to load stored active account {initial_id} on startup: {err}"
+                    );
+                }
+            }
+        }
+
+        Ok(core)
     }
 
-    /// Returns the currently signed-in Apple ID summary, or `nil` if signed out.
+    /// Returns the currently active Apple ID summary, or `nil` if signed out.
     pub fn current_account(&self) -> Option<FfiAccountInfo> {
-        self.account
+        let active_id = self.active_account_id.read().unwrap().clone()?;
+        self.account_store
+            .summaries()
+            .into_iter()
+            .find(|s| s.id == active_id)
+            .map(|mut s| {
+                s.active = true;
+                FfiAccountInfo::from(&s)
+            })
+    }
+
+    /// Lists all saved Apple ID accounts using pure metadata without unlocking the Keychain.
+    pub fn list_accounts(&self) -> Vec<FfiAccountInfo> {
+        let active_id = self.active_account_id.read().unwrap().clone();
+        self.account_store
+            .summaries()
+            .into_iter()
+            .map(|mut s| {
+                s.active = active_id.as_ref().is_some_and(|act| *act == s.id);
+                FfiAccountInfo::from(&s)
+            })
+            .collect()
+    }
+
+    /// Switches the active Apple ID account, loading its credentials, preparing an isolated
+    /// session, and clearing any stale pending 2FA handshake.
+    pub fn switch_account(&self, account_id: String) -> Result<FfiAccountInfo, FfiError> {
+        let meta = self
+            .account_store
+            .resolve(Some(&account_id))
+            .map_err(map_account_store_error)?;
+        let _ = self.ensure_session(&meta.id)?;
+        let updated = self
+            .account_store
+            .switch_active(&meta.id)
+            .map_err(map_account_store_error)?;
+        *self.active_account_id.write().unwrap() = Some(updated.id.clone());
+        *self.pending_sap.lock().unwrap() = None;
+
+        let mut summary = self.account_store.summary_for(&updated);
+        summary.active = true;
+        Ok(FfiAccountInfo::from(&summary))
+    }
+
+    /// Sets or clears a human-friendly profile alias for `account_id`.
+    /// Passing `None` or a whitespace-only string clears the alias.
+    pub fn set_account_alias(
+        &self,
+        account_id: String,
+        alias: Option<String>,
+    ) -> Result<FfiAccountInfo, FfiError> {
+        let meta = self
+            .account_store
+            .resolve(Some(&account_id))
+            .map_err(map_account_store_error)?;
+        let parsed_alias = match alias.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(ProfileAlias::new(raw).map_err(map_account_store_error)?),
+            None => None,
+        };
+        let updated = self
+            .account_store
+            .set_alias(&meta.id, parsed_alias)
+            .map_err(map_account_store_error)?;
+        let mut summary = self.account_store.summary_for(&updated);
+        summary.active = self
+            .active_account_id
             .read()
             .unwrap()
             .as_ref()
-            .map(FfiAccountInfo::from)
+            .is_some_and(|act| *act == updated.id);
+        Ok(FfiAccountInfo::from(&summary))
+    }
+
+    /// Removes `account_id`, wiping its isolated session, Keychain/file credentials, and
+    /// `cookies.json`. If the removed account was currently active, automatically activates
+    /// the fallback account (most recently used) and returns the resulting active account
+    /// (`Some(active)` or `None` when no accounts remain).
+    pub fn remove_account(&self, account_id: String) -> Result<Option<FfiAccountInfo>, FfiError> {
+        let meta = self
+            .account_store
+            .resolve(Some(&account_id))
+            .map_err(map_account_store_error)?;
+        {
+            let mut pending = self.pending_sap.lock().unwrap();
+            if pending.as_ref().is_some_and(|p| {
+                p.email.eq_ignore_ascii_case(&meta.email)
+                    || p.created_at.elapsed() >= PENDING_SAP_TTL
+            }) {
+                *pending = None;
+            }
+        }
+
+        let outcome = self
+            .account_store
+            .revoke(&meta.id)
+            .map_err(map_account_store_error)?;
+
+        if let Some(removed_session) = self.sessions.write().unwrap().remove(&meta.id) {
+            *removed_session.account.write().unwrap() = None;
+        }
+
+        if outcome.was_active {
+            match outcome.new_active {
+                Some(ref next_meta) => match self.ensure_session(&next_meta.id) {
+                    Ok(_) => {
+                        *self.active_account_id.write().unwrap() = Some(next_meta.id.clone());
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "failed to prepare fallback account {} after removal: {err}",
+                            next_meta.id
+                        );
+                        *self.active_account_id.write().unwrap() = None;
+                    }
+                },
+                None => {
+                    *self.active_account_id.write().unwrap() = None;
+                }
+            }
+        }
+
+        Ok(self.current_account())
     }
 
     /// Returns the persisted 12-hex-character device GUID bound to SAP/ADI requests.
@@ -234,12 +377,13 @@ impl IpatoolCore {
         items
     }
 
-    /// Signs in with an Apple ID and password.
+    /// Signs in with an Apple ID and password using an isolated cookie jar so signing into or
+    /// abandoning a 2FA flow never pollutes any other active account's cookies.
     ///
     /// Supports two-step 2FA: call first with `auth_code = None`; if Apple requires a
     /// verification code, this returns `FfiError::AuthCodeRequired` while caching the
-    /// active SAP signing session so the follow-up call with `auth_code = Some(code)`
-    /// completes without repeating the SAP setup handshake.
+    /// active SAP signing session and isolated `AppleClient` so the follow-up call with
+    /// `auth_code = Some(code)` completes without repeating the SAP setup handshake.
     pub async fn login(
         self: Arc<Self>,
         email: String,
@@ -257,9 +401,7 @@ impl IpatoolCore {
                 .map(|c| c.trim().to_string())
                 .filter(|c| !c.is_empty());
 
-            let client = self.client_arc();
-
-            // Reuse a cached SAP session from Step 1 if the user is submitting their 2FA code.
+            // Reuse the cached SAP session and isolated client from Step 1 if submitting a 2FA code.
             let cached = match self.pending_sap.lock().unwrap().take() {
                 Some(session)
                     if session.email.eq_ignore_ascii_case(&clean_email)
@@ -270,14 +412,33 @@ impl IpatoolCore {
                 _ => None,
             };
 
-            let (bag, signer) = match cached {
-                Some(s) => (s.bag, s.signer),
+            let (client, bag, signer) = match cached {
+                Some(s) => (s.client, s.bag, s.signer),
                 None => {
-                    let bag = api::bag::fetch_bag(&client).await?;
-                    client.set_amd_finish_url(bag.amd_finish_url.clone()).await;
-                    let signer =
-                        sap::new_default_signer(&client, &bag.sap, client.hardware_id()).await?;
-                    (bag, signer)
+                    let existing_cookie_path = self
+                        .account_store
+                        .list()
+                        .into_iter()
+                        .find(|m| m.email.eq_ignore_ascii_case(&clean_email))
+                        .map(|m| self.account_store.cookie_path_for(&m.id));
+                    let login_client = Arc::new(build_apple_client(
+                        &self.machine,
+                        existing_cookie_path.as_deref(),
+                        &self.cache_dir,
+                        &self.data_dir,
+                        &self.shared_amd,
+                    )?);
+                    let bag = api::bag::fetch_bag(&login_client).await?;
+                    login_client
+                        .set_amd_finish_url(bag.amd_finish_url.clone())
+                        .await;
+                    let signer = sap::new_default_signer(
+                        &login_client,
+                        &bag.sap,
+                        login_client.hardware_id(),
+                    )
+                    .await?;
+                    (login_client, bag, signer)
                 }
             };
 
@@ -294,15 +455,35 @@ impl IpatoolCore {
             match auth_res {
                 Ok(mut account) => {
                     account.password = Some(password);
-                    credential::store_account_in(&self.data_dir, self.credential_mode, &account)?;
-                    let _ = client.save_cookies(&self.cookie_path);
-                    let info = FfiAccountInfo::from(&account);
-                    *self.account.write().unwrap() = Some(account);
-                    Ok(info)
+                    let outcome = self
+                        .account_store
+                        .upsert_login(&account, None, true)
+                        .map_err(map_account_store_error)?;
+                    let id = outcome.metadata.id.clone();
+                    let cookie_path = self.account_store.cookie_path_for(&id);
+                    let _ = client.save_cookies(&cookie_path);
+
+                    let new_session = Arc::new(AccountSession {
+                        account_id: id.clone(),
+                        client,
+                        account: RwLock::new(Some(account.clone())),
+                        reauth_lock: tokio::sync::Mutex::new(()),
+                        cookie_path,
+                    });
+                    {
+                        let mut sessions = self.sessions.write().unwrap();
+                        if let Some(prev) = sessions.insert(id.clone(), new_session) {
+                            *prev.account.write().unwrap() = Some(account);
+                        }
+                    }
+                    *self.active_account_id.write().unwrap() = Some(id);
+
+                    Ok(FfiAccountInfo::from(&outcome.summary))
                 }
                 Err(ClientError::Store(StoreError::AuthCodeRequired)) if clean_code.is_none() => {
                     *self.pending_sap.lock().unwrap() = Some(PendingSapSession {
                         email: clean_email,
+                        client,
                         bag,
                         signer,
                         created_at: Instant::now(),
@@ -320,33 +501,26 @@ impl IpatoolCore {
         .await
     }
 
-    /// Signs out of the current Apple ID, clearing Keychain credentials, session cookies,
-    /// and any half-finished 2FA sign-in.
+    /// Signs out of the currently active Apple ID, clearing its Keychain credentials, session
+    /// cookies, and any pending 2FA sign-in. If other saved accounts remain, automatically falls
+    /// back to the next active account; if no active account is selected, returns `Ok(())`
+    /// without removing saved accounts.
     pub fn logout(&self) -> Result<(), FfiError> {
-        credential::delete_account_in(&self.data_dir, self.credential_mode)?;
         *self.pending_sap.lock().unwrap() = None;
-        match std::fs::remove_file(&self.cookie_path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(FfiError::Io {
-                    message: e.to_string(),
-                });
-            }
+        let active_id = self
+            .active_account_id
+            .read()
+            .unwrap()
+            .clone()
+            .or_else(|| self.account_store.active_account_id());
+        if let Some(id) = active_id {
+            let _ = self.remove_account(id.into_inner())?;
         }
-        *self.account.write().unwrap() = None;
-        let fresh_client = build_apple_client(
-            &self.machine,
-            &self.cookie_path,
-            &self.cache_dir,
-            &self.data_dir,
-        )?;
-        *self.client.write().unwrap() = Arc::new(fresh_client);
         Ok(())
     }
 
     /// Searches the App Store catalog for `platform` (`iphone`, `ipad`, `appletv`, `macos`, `visionos`)
-    /// in the given `country` storefront (e.g. `"US"`, `"CN"`).
+    /// in the given `country` storefront (e.g. `"US"`, `"CN"`) using the anonymous client.
     pub async fn search_apps(
         self: Arc<Self>,
         term: String,
@@ -361,10 +535,14 @@ impl IpatoolCore {
             }
             let core_platform = Platform::from(platform);
             let cc = normalize_country(&country, self.account_country().as_deref());
-            let client = self.client_arc();
-            let apps =
-                api::search::search(&client, trimmed, &cc, core_platform, limit.clamp(1, 200))
-                    .await?;
+            let apps = api::search::search(
+                &self.anonymous_client,
+                trimmed,
+                &cc,
+                core_platform,
+                limit.clamp(1, 200),
+            )
+            .await?;
             Ok(apps
                 .into_iter()
                 .map(|app| FfiApp::from_core(app, core_platform))
@@ -373,7 +551,7 @@ impl IpatoolCore {
         .await
     }
 
-    /// Looks up a single App Store app by bundle identifier for `platform`.
+    /// Looks up a single App Store app by bundle identifier for `platform` using the anonymous client.
     pub async fn lookup_app(
         self: Arc<Self>,
         bundle_id: String,
@@ -387,14 +565,14 @@ impl IpatoolCore {
             }
             let core_platform = Platform::from(platform);
             let cc = normalize_country(&country, self.account_country().as_deref());
-            let client = self.client_arc();
-            let app = api::lookup::lookup(&client, trimmed, &cc, core_platform).await?;
+            let app =
+                api::lookup::lookup(&self.anonymous_client, trimmed, &cc, core_platform).await?;
             Ok(app.map(|a| FfiApp::from_core(a, core_platform)))
         })
         .await
     }
 
-    /// Claims a free App Store license for `app_id` on `platform` under the signed-in account.
+    /// Claims a free App Store license for `app_id` on `platform` under the active account.
     pub async fn purchase_license(
         self: Arc<Self>,
         app_id: i64,
@@ -402,11 +580,10 @@ impl IpatoolCore {
     ) -> Result<(), FfiError> {
         run_on_tokio(async move {
             let core_platform = Platform::from(platform);
-            let client = self.client_arc();
-            let mut account = self.require_account()?;
-            self.purchase_with_reauth(&client, app_id, core_platform, &mut account)
+            let (session, mut account) = self.require_active_session()?;
+            self.purchase_with_reauth(&session, app_id, core_platform, &mut account)
                 .await?;
-            let _ = client.save_cookies(&self.cookie_path);
+            let _ = session.client.save_cookies(&session.cookie_path);
             Ok(())
         })
         .await
@@ -417,21 +594,20 @@ impl IpatoolCore {
     /// ordered newest purchase first.
     pub async fn list_purchased_apps(self: Arc<Self>) -> Result<Vec<FfiPurchasedApp>, FfiError> {
         run_on_tokio(async move {
-            let client = self.client_arc();
-            let mut account = self.require_account()?;
+            let (session, mut account) = self.require_active_session()?;
             let mut attempt = 0;
 
             let apps = loop {
-                match api::purchases::list_all_purchases(&client, &account).await {
+                match api::purchases::list_all_purchases(&session.client, &account).await {
                     Ok(apps) => break apps,
                     Err(e) if e.is_token_expired() && attempt + 1 < MAX_COMMERCE_RETRIES => {
                         attempt += 1;
-                        account = self.refresh_session(&client, &account).await?;
+                        account = self.refresh_session(&session, &account).await?;
                     }
                     Err(e) => return Err(FfiError::from(e)),
                 }
             };
-            let _ = client.save_cookies(&self.cookie_path);
+            let _ = session.client.save_cookies(&session.cookie_path);
 
             Ok(apps.into_iter().map(FfiPurchasedApp::from).collect())
         })
@@ -449,14 +625,13 @@ impl IpatoolCore {
     ) -> Result<FfiVersionList, FfiError> {
         run_on_tokio(async move {
             let core_platform = Platform::from(platform);
-            let client = self.client_arc();
-            let mut account = self.require_account()?;
+            let (session, mut account) = self.require_active_session()?;
             let mut purchased = false;
             let mut listed = None;
 
             for attempt in 0..MAX_COMMERCE_RETRIES {
                 match api::versions::list_versions_for_platform(
-                    &client,
+                    &session.client,
                     app_id,
                     &account,
                     core_platform,
@@ -468,12 +643,12 @@ impl IpatoolCore {
                         break;
                     }
                     Err(e) if e.is_license_not_found() && auto_purchase && !purchased => {
-                        self.purchase_with_reauth(&client, app_id, core_platform, &mut account)
+                        self.purchase_with_reauth(&session, app_id, core_platform, &mut account)
                             .await?;
                         purchased = true;
                     }
                     Err(e) if e.is_token_expired() && attempt + 1 < MAX_COMMERCE_RETRIES => {
-                        account = self.refresh_session(&client, &account).await?;
+                        account = self.refresh_session(&session, &account).await?;
                     }
                     Err(e) => return Err(FfiError::from(e)),
                 }
@@ -482,7 +657,7 @@ impl IpatoolCore {
                 message: "Failed to list versions after retries".into(),
             })?;
 
-            let _ = client.save_cookies(&self.cookie_path);
+            let _ = session.client.save_cookies(&session.cookie_path);
             let latest_id = output.latest_external_version_id.clone();
             let mut versions: Vec<FfiVersionEntry> = output
                 .versions
@@ -526,12 +701,11 @@ impl IpatoolCore {
     ) -> Result<FfiVersionMetadata, FfiError> {
         run_on_tokio(async move {
             let core_platform = Platform::from(platform);
-            let client = self.client_arc();
-            let mut account = self.require_account()?;
+            let (session, mut account) = self.require_active_session()?;
             let ext_id = external_version_id.trim().to_string();
 
             let meta = match api::versions::get_version_metadata_for_platform(
-                &client,
+                &session.client,
                 app_id,
                 &account,
                 &ext_id,
@@ -541,9 +715,9 @@ impl IpatoolCore {
             {
                 Ok(m) => m,
                 Err(e) if e.is_token_expired() => {
-                    account = self.refresh_session(&client, &account).await?;
+                    account = self.refresh_session(&session, &account).await?;
                     api::versions::get_version_metadata_for_platform(
-                        &client,
+                        &session.client,
                         app_id,
                         &account,
                         &ext_id,
@@ -564,17 +738,50 @@ impl IpatoolCore {
         .await
     }
 
-    /// Acquires download info for `platform` (optionally auto-purchasing a free license), streams
-    /// the `.ipa` or macOS `.pkg` to a resumable `.partial` file with automatic HTTP `Range`
-    /// retries and CDN URL refresh, finalizes it (`.ipa` in place without a 2x flash copy;
-    /// FairPlay-protected macOS `.pkg` via a sibling `.partial.decrypted` stream so `.partial`
-    /// stays intact if interrupted), and records it.
+    /// Acquires download info for `platform` under the currently active account (optionally
+    /// auto-purchasing a free license), streams the `.ipa` or macOS `.pkg` to a resumable
+    /// `.partial` file with automatic HTTP `Range` retries and CDN URL refresh, finalizes it
+    /// (`.ipa` in place without a 2x flash copy; FairPlay-protected macOS `.pkg` via a sibling
+    /// `.partial.decrypted` stream so `.partial` stays intact if interrupted), and records it.
     ///
     /// On network drop or cancellation, the `.partial` file is preserved on disk so subsequent
     /// calls resume seamlessly from the last flushed byte.
     #[allow(clippy::too_many_arguments)]
     pub async fn download_ipa(
         self: Arc<Self>,
+        app_id: i64,
+        bundle_id: Option<String>,
+        app_name: Option<String>,
+        artwork_url: Option<String>,
+        external_version_id: Option<String>,
+        platform: FfiPlatform,
+        auto_purchase: bool,
+        progress: Option<Arc<dyn FfiDownloadProgressCallback>>,
+        cancel_token: Option<Arc<FfiCancelToken>>,
+    ) -> Result<FfiDownloadedIpa, FfiError> {
+        self.download_ipa_for_account(
+            None,
+            app_id,
+            bundle_id,
+            app_name,
+            artwork_url,
+            external_version_id,
+            platform,
+            auto_purchase,
+            progress,
+            cancel_token,
+        )
+        .await
+    }
+
+    /// Acquires download info for `platform` pinned to a specific `account_id` (or the active
+    /// account at call time when `account_id` is `None`), locking onto that account's isolated
+    /// session for the entire transfer so switching UI active accounts mid-download never crosses
+    /// sessions or tokens.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn download_ipa_for_account(
+        self: Arc<Self>,
+        account_id: Option<String>,
         app_id: i64,
         bundle_id: Option<String>,
         app_name: Option<String>,
@@ -596,8 +803,7 @@ impl IpatoolCore {
             }
 
             let core_platform = Platform::from(platform);
-            let client = self.client_arc();
-            let mut account = self.require_account()?;
+            let (session, mut account) = self.require_session_for(account_id.as_deref())?;
             let clean_ver = external_version_id
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty());
@@ -609,7 +815,7 @@ impl IpatoolCore {
             for attempt in 0..MAX_COMMERCE_RETRIES {
                 let info_res = token
                     .run_until_cancelled(api::download::get_download_info_for_platform(
-                        &client,
+                        &session.client,
                         app_id,
                         &account,
                         clean_ver.as_deref(),
@@ -629,7 +835,7 @@ impl IpatoolCore {
                         }
                         token
                             .run_until_cancelled(self.purchase_with_reauth(
-                                &client,
+                                &session,
                                 app_id,
                                 core_platform,
                                 &mut account,
@@ -641,7 +847,7 @@ impl IpatoolCore {
                     Err(e) if e.is_token_expired() && attempt + 1 < MAX_COMMERCE_RETRIES => {
                         last_err = Some(FfiError::from(e));
                         account = token
-                            .run_until_cancelled(self.refresh_session(&client, &account))
+                            .run_until_cancelled(self.refresh_session(&session, &account))
                             .await
                             .ok_or(FfiError::Cancelled)??;
                     }
@@ -657,7 +863,7 @@ impl IpatoolCore {
                     }));
                 }
             };
-            let _ = client.save_cookies(&self.cookie_path);
+            let _ = session.client.save_cookies(&session.cookie_path);
 
             let core_pkg_format = item.resolved_package_format(core_platform)?;
             let ext = core_pkg_format.extension();
@@ -693,14 +899,14 @@ impl IpatoolCore {
                 .clone()
                 .or_else(|| item.latest_external_version_id());
 
-            let safe_bid = sanitize_filename_component(&resolved_bid);
-            let safe_ver_id = sanitize_filename_component(pinned_ver.as_deref().unwrap_or("latest"));
-            let safe_ver = sanitize_filename_component(meta_ver);
-            let filename = if core_platform == Platform::IPhone {
-                format!("{safe_bid}_{safe_ver_id}_{safe_ver}.{ext}")
-            } else {
-                format!("{safe_bid}_{core_platform}_{safe_ver_id}_{safe_ver}.{ext}")
-            };
+            let filename = format_download_filename(
+                &resolved_bid,
+                &session.account_id,
+                pinned_ver.as_deref(),
+                meta_ver,
+                core_platform,
+                ext,
+            );
 
             let downloads_dir = self.registry.lock().unwrap().downloads_dir().to_path_buf();
             std::fs::create_dir_all(&downloads_dir)?;
@@ -726,19 +932,21 @@ impl IpatoolCore {
                 ..DownloadRetryPolicy::default()
             };
             let refresh_core = Arc::clone(&self);
+            let refresh_session = Arc::clone(&session);
             let refresh_ver = pinned_ver.clone();
 
             let stream_res = download_file_resumable(
-                client.http(),
+                session.client.http(),
                 &item.url,
                 &partial_path,
                 &policy,
                 &token,
                 || {
                     let core = Arc::clone(&refresh_core);
+                    let sess = Arc::clone(&refresh_session);
                     let ver = refresh_ver.clone();
                     async move {
-                        core.refresh_download_url(app_id, ver.as_deref(), core_platform)
+                        core.refresh_download_url(&sess, app_id, ver.as_deref(), core_platform)
                             .await
                     }
                 },
@@ -820,7 +1028,7 @@ impl IpatoolCore {
 
             let pkg_agent = if is_encrypted_pkg {
                 token
-                    .run_until_cancelled(open_pkg_decrypter(&client, &item))
+                    .run_until_cancelled(open_pkg_decrypter(&session.client, &item))
                     .await
                     .ok_or(FfiError::Cancelled)??
             } else {
@@ -926,7 +1134,7 @@ impl IpatoolCore {
                         build_version: meta_build,
                         external_version_id: pinned_ver,
                         artwork_url,
-                        apple_id: Some(account.email),
+                        apple_id: Some(account.email.clone()),
                         file_path: final_path.to_string_lossy().into_owned(),
                         file_size: pkg_file_size,
                         downloaded_at_unix: now_unix(),
@@ -1105,39 +1313,97 @@ impl IpatoolCore {
             .collect()
     }
 
-    fn client_arc(&self) -> Arc<AppleClient> {
-        Arc::clone(&self.client.read().unwrap())
+    fn ensure_session(&self, id: &AccountId) -> Result<(Arc<AccountSession>, Account), FfiError> {
+        if let Some(existing) = self.sessions.read().unwrap().get(id).cloned() {
+            let maybe_acc = existing.account.read().unwrap().clone();
+            if let Some(acc) = maybe_acc {
+                return Ok((existing, acc));
+            }
+        }
+
+        let loaded = self
+            .account_store
+            .load_account(id)
+            .map_err(map_account_store_error)?
+            .ok_or(FfiError::NotAuthenticated)?;
+
+        let mut sessions = self.sessions.write().unwrap();
+        if let Some(existing) = sessions.get(id).cloned() {
+            let mut slot = existing.account.write().unwrap();
+            let acc = match slot.as_ref() {
+                Some(live) => live.clone(),
+                None => {
+                    *slot = Some(loaded.clone());
+                    loaded
+                }
+            };
+            drop(slot);
+            return Ok((existing, acc));
+        }
+
+        let cookie_path = self.account_store.cookie_path_for(id);
+        let client = Arc::new(build_apple_client(
+            &self.machine,
+            Some(&cookie_path),
+            &self.cache_dir,
+            &self.data_dir,
+            &self.shared_amd,
+        )?);
+        let session = Arc::new(AccountSession {
+            account_id: id.clone(),
+            client,
+            account: RwLock::new(Some(loaded.clone())),
+            reauth_lock: tokio::sync::Mutex::new(()),
+            cookie_path,
+        });
+        sessions.insert(id.clone(), Arc::clone(&session));
+        Ok((session, loaded))
     }
 
-    fn require_account(&self) -> Result<Account, FfiError> {
-        if let Some(acc) = self.account.read().unwrap().clone() {
-            return Ok(acc);
+    fn require_active_session(&self) -> Result<(Arc<AccountSession>, Account), FfiError> {
+        let active_id = self
+            .active_account_id
+            .read()
+            .unwrap()
+            .clone()
+            .or_else(|| self.account_store.active_account_id())
+            .ok_or(FfiError::NotAuthenticated)?;
+        let res = self.ensure_session(&active_id)?;
+        *self.active_account_id.write().unwrap() = Some(active_id);
+        Ok(res)
+    }
+
+    fn require_session_for(
+        &self,
+        account_id: Option<&str>,
+    ) -> Result<(Arc<AccountSession>, Account), FfiError> {
+        match account_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                let meta = self
+                    .account_store
+                    .resolve(Some(raw))
+                    .map_err(|_| FfiError::NotAuthenticated)?;
+                self.ensure_session(&meta.id)
+            }
+            None => self.require_active_session(),
         }
-        if let Some(acc) = credential::load_account_in(&self.data_dir, self.credential_mode)? {
-            *self.account.write().unwrap() = Some(acc.clone());
-            return Ok(acc);
-        }
-        Err(FfiError::NotAuthenticated)
     }
 
     fn account_country(&self) -> Option<String> {
-        self.account
-            .read()
-            .unwrap()
-            .as_ref()
-            .and_then(|acc| country_code_from_store_front(&acc.store_front))
-            .map(String::from)
+        self.current_account().map(|acc| acc.country_code)
     }
 
-    /// Renews the session `account` used, once for all requests that found it expired.
+    /// Renews the session `account` used on `session`, once for all concurrent requests on
+    /// `session.account_id` that found it expired, writing refreshed tokens directly to
+    /// `session.account_id` without altering `active_account_id` or `alias`.
     async fn refresh_session(
         &self,
-        client: &AppleClient,
+        session: &AccountSession,
         account: &Account,
     ) -> Result<Account, FfiError> {
-        let _reauth = self.reauth_lock.lock().await;
-        // While this request waited, the user may have signed out or another request renewed it.
-        let current = self
+        let _reauth = session.reauth_lock.lock().await;
+        // While this request waited, the account may have been removed or another request renewed it.
+        let current = session
             .account
             .read()
             .unwrap()
@@ -1149,29 +1415,42 @@ impl IpatoolCore {
         if current.password.is_none() {
             return Err(FfiError::NotAuthenticated);
         }
-        let renewed = api::reauth::reauthenticate(client, &current).await?;
-        if self.account.read().unwrap().is_none() {
+        let renewed = api::reauth::reauthenticate(&session.client, &current).await?;
+        if session.account.read().unwrap().is_none() {
             return Err(FfiError::NotAuthenticated);
         }
-        credential::store_account_in(&self.data_dir, self.credential_mode, &renewed)?;
-        let _ = client.save_cookies(&self.cookie_path);
-        *self.account.write().unwrap() = Some(renewed.clone());
+        self.account_store
+            .update_refreshed_account(&session.account_id, &renewed)
+            .map_err(|e| match e {
+                IpaError::Credential(_) => FfiError::NotAuthenticated,
+                other => FfiError::from(other),
+            })?;
+        let _ = session.client.save_cookies(&session.cookie_path);
+        *session.account.write().unwrap() = Some(renewed.clone());
         Ok(renewed)
     }
 
     async fn purchase_with_reauth(
         &self,
-        client: &AppleClient,
+        session: &AccountSession,
         app_id: i64,
         platform: Platform,
         account: &mut Account,
     ) -> Result<(), FfiError> {
-        match api::purchase::purchase_with_platform(client, app_id, account, platform).await {
+        match api::purchase::purchase_with_platform(&session.client, app_id, account, platform)
+            .await
+        {
             Ok(()) => Ok(()),
             Err(e) if e.is_license_already_exists() => Ok(()),
             Err(e) if e.is_token_expired() => {
-                *account = self.refresh_session(client, account).await?;
-                match api::purchase::purchase_with_platform(client, app_id, account, platform).await
+                *account = self.refresh_session(session, account).await?;
+                match api::purchase::purchase_with_platform(
+                    &session.client,
+                    app_id,
+                    account,
+                    platform,
+                )
+                .await
                 {
                     Ok(()) => Ok(()),
                     Err(e2) if e2.is_license_already_exists() => Ok(()),
@@ -1184,30 +1463,41 @@ impl IpatoolCore {
 
     async fn refresh_download_url(
         &self,
+        session: &Arc<AccountSession>,
         app_id: i64,
         external_version_id: Option<&str>,
         platform: Platform,
     ) -> Result<Option<String>, ClientError> {
+        let session_for_fetch = Arc::clone(session);
+        let session_for_renew = Arc::clone(session);
         self.refresh_download_url_with(
-            |c, acc| async move {
-                let item = api::download::get_download_info_for_platform(
-                    &c,
-                    app_id,
-                    &acc,
-                    external_version_id,
-                    platform,
-                )
-                .await?;
-                let _ = c.save_cookies(&self.cookie_path);
-                Ok(item.url)
+            session,
+            move |c, acc| {
+                let sess = Arc::clone(&session_for_fetch);
+                async move {
+                    let item = api::download::get_download_info_for_platform(
+                        &c,
+                        app_id,
+                        &acc,
+                        external_version_id,
+                        platform,
+                    )
+                    .await?;
+                    let _ = c.save_cookies(&sess.cookie_path);
+                    Ok(item.url)
+                }
             },
-            |c, acc| async move { self.refresh_session(&c, &acc).await },
+            move |_c, acc| {
+                let sess = Arc::clone(&session_for_renew);
+                async move { self.refresh_session(&sess, &acc).await }
+            },
         )
         .await
     }
 
     async fn refresh_download_url_with<F, FFut, R, RFut>(
         &self,
+        session: &AccountSession,
         mut fetch: F,
         mut renew: R,
     ) -> Result<Option<String>, ClientError>
@@ -1217,10 +1507,13 @@ impl IpatoolCore {
         R: FnMut(Arc<AppleClient>, Account) -> RFut,
         RFut: std::future::Future<Output = Result<Account, FfiError>>,
     {
-        let c = self.client_arc();
-        let acc = self
-            .require_account()
-            .map_err(|_| ClientError::Store(StoreError::SignInRequired))?;
+        let c = Arc::clone(&session.client);
+        let acc = session
+            .account
+            .read()
+            .unwrap()
+            .clone()
+            .ok_or(ClientError::Store(StoreError::SignInRequired))?;
         match fetch(Arc::clone(&c), acc.clone()).await {
             Ok(url) => Ok(Some(url)),
             Err(e) if e.is_token_expired() => {
@@ -1235,24 +1528,59 @@ impl IpatoolCore {
     }
 }
 
+fn map_account_store_error(err: IpaError) -> FfiError {
+    match err {
+        IpaError::Credential(message) => FfiError::Internal { message },
+        other => FfiError::from(other),
+    }
+}
+
 fn map_ffi_reauth_error(err: FfiError) -> ClientError {
     match err {
         FfiError::NotAuthenticated => ClientError::Store(StoreError::SignInRequired),
         FfiError::InvalidCredentials { .. } => ClientError::Store(StoreError::InvalidCredentials),
         FfiError::AuthCodeRequired => ClientError::Store(StoreError::AuthCodeRequired),
-        other => ClientError::UnexpectedResponse(other.to_string()),
+        FfiError::LicenseRequired { .. } => ClientError::Store(StoreError::LicenseNotFound),
+        FfiError::Network { message } => ClientError::UnexpectedResponse(message),
+        FfiError::Store { ref message } if message == &StoreError::AccountDisabled.to_string() => {
+            ClientError::Store(StoreError::AccountDisabled)
+        }
+        FfiError::Store { ref message }
+            if message == &StoreError::TemporarilyUnavailable.to_string() =>
+        {
+            ClientError::Store(StoreError::TemporarilyUnavailable)
+        }
+        FfiError::Store { ref message } if message == &StoreError::RateLimited.to_string() => {
+            ClientError::Store(StoreError::RateLimited)
+        }
+        other => ClientError::ReauthFailed(other.to_string()),
     }
 }
 
 fn build_apple_client(
     machine: &MachineIdentity,
-    cookie_path: &Path,
+    cookie_path: Option<&Path>,
     cache_dir: &Path,
     data_dir: &Path,
+    shared_amd: &SharedAmdState,
 ) -> Result<AppleClient, FfiError> {
-    let client = AppleClient::new(machine.clone(), Some(cookie_path), cache_dir)
-        .map(|c| c.with_adi_state_dir(data_dir.join("adi")))?;
-    Ok(client)
+    let raw_client = match AppleClient::new(machine.clone(), cookie_path, cache_dir) {
+        Ok(client) => client,
+        Err(err) if cookie_path.is_some_and(Path::exists) => {
+            if let Some(p) = cookie_path {
+                tracing::warn!(
+                    "failed to load cookie jar at {}, resetting to empty jar: {err}",
+                    p.display()
+                );
+                let _ = std::fs::remove_file(p);
+            }
+            AppleClient::new(machine.clone(), None, cache_dir)?
+        }
+        Err(err) => return Err(FfiError::from(err)),
+    };
+    Ok(raw_client
+        .with_adi_state_dir(data_dir.join("adi"))
+        .with_shared_amd_state(shared_amd.clone()))
 }
 
 fn normalize_country(requested: &str, fallback_account_cc: Option<&str>) -> String {
@@ -1266,6 +1594,25 @@ fn normalize_country(requested: &str, fallback_account_cc: Option<&str>) -> Stri
         return cc.to_string();
     }
     "US".to_string()
+}
+
+fn format_download_filename(
+    bundle_id: &str,
+    account_id: &AccountId,
+    version_id: Option<&str>,
+    version: &str,
+    platform: Platform,
+    ext: &str,
+) -> String {
+    let safe_bid = sanitize_filename_component(bundle_id);
+    let safe_acc = sanitize_filename_component(account_id.as_str());
+    let safe_ver_id = sanitize_filename_component(version_id.unwrap_or("latest"));
+    let safe_ver = sanitize_filename_component(version);
+    if platform == Platform::IPhone {
+        format!("{safe_bid}_{safe_acc}_{safe_ver_id}_{safe_ver}.{ext}")
+    } else {
+        format!("{safe_bid}_{platform}_{safe_acc}_{safe_ver_id}_{safe_ver}.{ext}")
+    }
 }
 
 fn sanitize_filename_component(raw: &str) -> String {
@@ -1650,22 +1997,325 @@ mod tests {
     }
 
     #[test]
-    fn an_overridden_data_dir_keeps_the_account_out_of_the_keychain() {
+    fn an_overridden_data_dir_keeps_the_account_out_of_the_keychain_and_migrates_v040_legacy_files()
+    {
         let root = temp_test_root("credentials");
         let data_dir = root.join("data");
-        credential::store_account_in(&data_dir, StoreMode::File, &sample_account("token")).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        // Seed true v0.4.0 single-account `<data_dir>/credentials.json` + `<data_dir>/cookies.json`
+        // (without `<data_dir>/accounts.json`).
+        let legacy_cred_path = data_dir.join("credentials.json");
+        let legacy_cookie_path = data_dir.join("cookies.json");
+        std::fs::write(
+            &legacy_cred_path,
+            serde_json::to_vec_pretty(&sample_account("token-v040")).unwrap(),
+        )
+        .unwrap();
+        let seed_jar = ipatool_core::client::cookie_jar::new_cookie_store(None).unwrap();
+        ipatool_core::client::cookie_jar::save_cookie_store(&seed_jar, &legacy_cookie_path)
+            .unwrap();
+        assert!(legacy_cred_path.is_file());
+        assert!(legacy_cookie_path.is_file());
 
         let core = core_in(&root);
-        assert_eq!(core.credential_mode, StoreMode::File);
-        assert!(core.current_account().is_some());
+        assert_eq!(core.account_store.mode(), StoreMode::File);
+
+        let cur = core.current_account().expect("migrated active account");
+        assert_eq!(cur.id, "1");
+        assert_eq!(cur.email, "user@example.com");
+        assert_eq!(cur.country_code, "US");
+        assert!(cur.active);
+        assert_eq!(core.list_accounts(), vec![cur]);
+
+        // Legacy files are migrated into `<data_dir>/accounts/1/` and `<data_dir>/accounts.json`.
+        assert!(!legacy_cred_path.exists());
+        assert!(!legacy_cookie_path.exists());
+        assert!(data_dir.join("accounts.json").is_file());
+        let migrated_cookie = data_dir.join("accounts").join("1").join("cookies.json");
+        assert!(migrated_cookie.is_file());
 
         core.logout().unwrap();
         assert!(core.current_account().is_none());
-        assert!(
-            credential::load_account_in(&data_dir, StoreMode::File)
-                .unwrap()
-                .is_none()
+        assert!(core.list_accounts().is_empty());
+        assert!(!migrated_cookie.exists());
+        #[allow(deprecated)]
+        let legacy_loaded =
+            ipatool_core::credential::load_account_in(&data_dir, StoreMode::File).unwrap();
+        assert!(legacy_loaded.is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn seed_multi_account(
+        core: &IpatoolCore,
+        dsid: &str,
+        email: &str,
+        name: &str,
+        store_front: &str,
+        alias: Option<&str>,
+        set_active: bool,
+    ) -> AccountId {
+        let acc = Account {
+            email: email.to_string(),
+            password_token: format!("tok-{dsid}"),
+            directory_services_id: dsid.to_string(),
+            name: name.to_string(),
+            store_front: store_front.to_string(),
+            pod: Some("25".to_string()),
+            password: Some(format!("pw-{dsid}")),
+        };
+        let parsed_alias = alias.map(|a| ProfileAlias::new(a).unwrap());
+        let outcome = core
+            .account_store
+            .upsert_login(&acc, parsed_alias, set_active)
+            .unwrap();
+        let cookie_path = core.account_store.cookie_path_for(&outcome.metadata.id);
+        let jar = ipatool_core::client::cookie_jar::new_cookie_store(None).unwrap();
+        ipatool_core::client::cookie_jar::save_cookie_store(&jar, &cookie_path).unwrap();
+        if set_active {
+            let _ = core.ensure_session(&outcome.metadata.id).unwrap();
+            *core.active_account_id.write().unwrap() = Some(outcome.metadata.id.clone());
+        }
+        outcome.metadata.id
+    }
+
+    #[test]
+    fn multi_account_list_switch_alias_remove_and_logout_lifecycle() {
+        let root = temp_test_root("multi-lifecycle");
+        let core = core_in(&root);
+
+        let id_us = seed_multi_account(
+            &core,
+            "1001",
+            "alice@example.com",
+            "Alice US",
+            "143441-1,29",
+            Some("us"),
+            true,
         );
+        let id_jp = seed_multi_account(
+            &core,
+            "2002",
+            "bob@example.jp",
+            "Bob JP",
+            "143462-9,29",
+            Some("jp"),
+            false,
+        );
+        let id_gb = seed_multi_account(
+            &core,
+            "3003",
+            "carol@example.co.uk",
+            "Carol GB",
+            "143444-2,29",
+            None,
+            false,
+        );
+
+        // 1. `list_accounts` returns all 3 secret-free summaries with `1001` marked active.
+        let list = core.list_accounts();
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].id, "1001");
+        assert_eq!(list[0].alias.as_deref(), Some("us"));
+        assert_eq!(list[0].country_code, "US");
+        assert!(list[0].active);
+        assert_eq!(list[1].id, "2002");
+        assert_eq!(list[1].alias.as_deref(), Some("jp"));
+        assert_eq!(list[1].country_code, "JP");
+        assert!(!list[1].active);
+        assert_eq!(list[2].id, "3003");
+        assert_eq!(list[2].alias, None);
+        assert_eq!(list[2].country_code, "GB");
+        assert!(!list[2].active);
+
+        // 2. `set_account_alias`: set, conflict error, invalid error, and clear (both empty string and None).
+        let aliased_gb = core
+            .set_account_alias("3003".into(), Some("UK-Main".into()))
+            .expect("set alias");
+        assert_eq!(aliased_gb.alias.as_deref(), Some("uk-main"));
+        assert!(!aliased_gb.active);
+
+        let conflict_err = core
+            .set_account_alias("3003".into(), Some("JP".into()))
+            .unwrap_err();
+        assert!(conflict_err.to_string().contains("already in use"));
+
+        for bad_alias in ["all", "default", "9999", "bad@alias"] {
+            assert!(
+                core.set_account_alias("3003".into(), Some(bad_alias.into()))
+                    .is_err(),
+                "expected invalid alias '{bad_alias}' to fail"
+            );
+        }
+
+        let cleared_empty = core
+            .set_account_alias("3003".into(), Some("   ".into()))
+            .expect("clear alias via empty string");
+        assert_eq!(cleared_empty.alias, None);
+
+        let _ = core
+            .set_account_alias("3003".into(), Some("uk".into()))
+            .unwrap();
+        let cleared_none = core
+            .set_account_alias("3003".into(), None)
+            .expect("clear alias via None");
+        assert_eq!(cleared_none.alias, None);
+
+        // 3. `switch_account` activates JP, prepares its isolated session, and updates `current_account`.
+        let switched_jp = core.switch_account("2002".into()).expect("switch to JP");
+        assert_eq!(switched_jp.id, "2002");
+        assert!(switched_jp.active);
+        assert_eq!(switched_jp.country_code, "JP");
+        assert_eq!(core.current_account(), Some(switched_jp));
+        assert!(core.sessions.read().unwrap().contains_key(&id_jp));
+
+        // Switch to US and then back to JP so US (`1001`) has a newer `last_used_at_unix` than GB (`3003`).
+        let _ = core.switch_account("1001".into()).unwrap();
+        let _ = core.switch_account("2002".into()).unwrap();
+        let _ = core.ensure_session(&id_gb).unwrap();
+
+        // 4. `remove_account` on non-active account (`3003`) cleans its session/cookies without affecting active (`2002`).
+        let gb_cookie = core.account_store.cookie_path_for(&id_gb);
+        assert!(gb_cookie.is_file());
+        let after_remove_inactive = core
+            .remove_account("3003".into())
+            .expect("remove non-active account");
+        assert_eq!(
+            after_remove_inactive.as_ref().map(|a| a.id.as_str()),
+            Some("2002")
+        );
+        assert!(!gb_cookie.exists());
+        assert!(!core.sessions.read().unwrap().contains_key(&id_gb));
+        assert!(core.sessions.read().unwrap().contains_key(&id_jp));
+        assert_eq!(core.list_accounts().len(), 2);
+
+        // 5. `remove_account` on active account (`2002`) falls back automatically to `1001` (US).
+        let jp_cookie = core.account_store.cookie_path_for(&id_jp);
+        assert!(jp_cookie.is_file());
+        let after_remove_active = core
+            .remove_account("2002".into())
+            .expect("remove active account");
+        let fallback = after_remove_active.expect("fallback active account");
+        assert_eq!(fallback.id, "1001");
+        assert!(fallback.active);
+        assert_eq!(fallback.country_code, "US");
+        assert_eq!(core.current_account(), Some(fallback));
+        assert!(!jp_cookie.exists());
+        assert!(!core.sessions.read().unwrap().contains_key(&id_jp));
+        assert!(core.sessions.read().unwrap().contains_key(&id_us));
+
+        // 6. Removing the last remaining account returns `None` and leaves `current_account` empty.
+        let after_remove_last = core
+            .remove_account("1001".into())
+            .expect("remove last account");
+        assert_eq!(after_remove_last, None);
+        assert_eq!(core.current_account(), None);
+        assert!(core.list_accounts().is_empty());
+        assert!(core.sessions.read().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn isolated_account_sessions_separate_cookies_and_share_amd_and_adi() {
+        let root = temp_test_root("isolated-sessions");
+        let core = core_in(&root);
+
+        let id_us = seed_multi_account(
+            &core,
+            "1001",
+            "us@example.com",
+            "US User",
+            "143441-1,29",
+            Some("us"),
+            true,
+        );
+        let id_jp = seed_multi_account(
+            &core,
+            "2002",
+            "jp@example.jp",
+            "JP User",
+            "143462-9,29",
+            Some("jp"),
+            false,
+        );
+
+        let (sess_us, _) = core.ensure_session(&id_us).unwrap();
+        let (sess_jp, _) = core.ensure_session(&id_jp).unwrap();
+
+        // Separate client instances and separate per-account cookie paths.
+        assert!(!Arc::ptr_eq(&sess_us.client, &sess_jp.client));
+        assert!(!Arc::ptr_eq(&sess_us.client, &core.anonymous_client));
+        assert_eq!(
+            sess_us.cookie_path,
+            root.join("data")
+                .join("accounts")
+                .join("1001")
+                .join("cookies.json")
+        );
+        assert_eq!(
+            sess_jp.cookie_path,
+            root.join("data")
+                .join("accounts")
+                .join("2002")
+                .join("cookies.json")
+        );
+
+        // Shared ADI directory (`<data_dir>/adi`) and shared `SharedAmdState` across all clients,
+        // while keeping `has_custom_amd() == false`.
+        let expected_adi_dir = root.join("data").join("adi");
+        for client in [&sess_us.client, &sess_jp.client, &core.anonymous_client] {
+            assert_eq!(client.adi_state_dir(), expected_adi_dir);
+            assert!(!client.has_custom_amd());
+        }
+
+        let finish_url = "https://auth.itunes.apple.com/auth/v1/otp/1.5/finish?pod=77"
+            .parse()
+            .unwrap();
+        sess_us.client.set_amd_finish_url(finish_url).await;
+        assert_eq!(
+            sess_jp.client.amd_finish_url().await.as_str(),
+            "https://auth.itunes.apple.com/auth/v1/otp/1.5/finish?pod=77"
+        );
+        assert_eq!(
+            core.anonymous_client.amd_finish_url().await.as_str(),
+            "https://auth.itunes.apple.com/auth/v1/otp/1.5/finish?pod=77"
+        );
+
+        // Switching UI active account to JP while US has an in-flight download session MUST keep
+        // US's pinned session resolving and refreshing US (`1001`) without altering JP's active flag.
+        core.switch_account("2002".into()).unwrap();
+        assert_eq!(core.current_account().unwrap().id, "2002");
+
+        let (pinned_us, pinned_acc) = core.require_session_for(Some("1001")).unwrap();
+        assert!(Arc::ptr_eq(&pinned_us, &sess_us));
+        assert_eq!(pinned_acc.email, "us@example.com");
+
+        // `logout()` only signs out active account JP (`2002`) and automatically falls back to US (`1001`).
+        core.logout().unwrap();
+        assert_eq!(core.current_account().unwrap().id, "1001");
+        assert!(sess_jp.account.read().unwrap().is_none());
+        assert!(sess_us.account.read().unwrap().is_some());
+
+        // When saved accounts exist on disk with `active_account_id: null` and `core.active_account_id`
+        // is `None`, `logout()` returns `Ok(())` idempotently without deleting any saved account.
+        let index_path = root.join("data").join("accounts.json");
+        let mut index_val: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&index_path).unwrap()).unwrap();
+        index_val["active_account_id"] = serde_json::Value::Null;
+        std::fs::write(&index_path, serde_json::to_vec_pretty(&index_val).unwrap()).unwrap();
+        *core.active_account_id.write().unwrap() = None;
+        assert!(core.current_account().is_none());
+        assert_eq!(core.list_accounts().len(), 1);
+
+        core.logout().unwrap();
+        assert_eq!(
+            core.list_accounts().len(),
+            1,
+            "logout() with no active account must never wipe saved accounts"
+        );
+        assert_eq!(core.list_accounts()[0].id, "1001");
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1674,17 +2324,27 @@ mod tests {
     async fn refresh_session_reuses_a_renewed_session_and_stops_after_sign_out() {
         let root = temp_test_root("reauth");
         let core = core_in(&root);
-        let client = core.client_arc();
+        let id = seed_multi_account(
+            &core,
+            "1",
+            "user@example.com",
+            "User",
+            "143441-1,29",
+            None,
+            true,
+        );
+        let (session, _) = core.ensure_session(&id).unwrap();
         let expired = sample_account("expired");
 
         // Another request renewed the session while this one waited for the lock.
-        *core.account.write().unwrap() = Some(sample_account("renewed"));
-        let account = core.refresh_session(&client, &expired).await.unwrap();
+        *session.account.write().unwrap() = Some(sample_account("renewed"));
+        let account = core.refresh_session(&session, &expired).await.unwrap();
         assert_eq!(account.password_token, "renewed");
 
-        *core.account.write().unwrap() = None;
+        // Removing/logging out the account invalidates `session.account` so in-flight reauth stops.
+        core.logout().unwrap();
         assert!(matches!(
-            core.refresh_session(&client, &expired).await,
+            core.refresh_session(&session, &expired).await,
             Err(FfiError::NotAuthenticated)
         ));
 
@@ -1695,15 +2355,26 @@ mod tests {
     async fn refresh_download_url_reads_live_account_across_multiple_token_expirations() {
         let root = temp_test_root("refresh-url-live");
         let core = core_in(&root);
-        *core.account.write().unwrap() = Some(sample_account("token-1"));
+        let id = seed_multi_account(
+            &core,
+            "1",
+            "user@example.com",
+            "User",
+            "143441-1,29",
+            None,
+            true,
+        );
+        let (session, _) = core.ensure_session(&id).unwrap();
+        *session.account.write().unwrap() = Some(sample_account("token-1"));
 
         let renew_calls = Arc::new(Mutex::new(Vec::<String>::new()));
 
-        // First CDN URL refresh: `token-1` is expired; renews to `token-2` and updates `core.account`.
+        // First CDN URL refresh: `token-1` is expired; renews to `token-2` and updates `session.account`.
         let calls_1 = Arc::clone(&renew_calls);
-        let core_1 = Arc::clone(&core);
+        let sess_1 = Arc::clone(&session);
         let url_1 = core
             .refresh_download_url_with(
+                &session,
                 |_c, acc| async move {
                     if acc.password_token == "token-2" {
                         Ok("https://cdn.example.invalid/v2.ipa".to_string())
@@ -1713,11 +2384,11 @@ mod tests {
                 },
                 move |_c, stale_acc| {
                     let calls = Arc::clone(&calls_1);
-                    let core_ref = Arc::clone(&core_1);
+                    let sess_ref = Arc::clone(&sess_1);
                     async move {
                         calls.lock().unwrap().push(stale_acc.password_token.clone());
                         let next = sample_account("token-2");
-                        *core_ref.account.write().unwrap() = Some(next.clone());
+                        *sess_ref.account.write().unwrap() = Some(next.clone());
                         Ok(next)
                     }
                 },
@@ -1730,9 +2401,10 @@ mod tests {
         // `refresh_download_url_with` must pass live `token-2` (NOT stale `token-1`) to `renew`,
         // so `refresh_session` does not short-circuit on `current != account`.
         let calls_2 = Arc::clone(&renew_calls);
-        let core_2 = Arc::clone(&core);
+        let sess_2 = Arc::clone(&session);
         let url_2 = core
             .refresh_download_url_with(
+                &session,
                 |_c, acc| async move {
                     if acc.password_token == "token-3" {
                         Ok("https://cdn.example.invalid/v3.ipa".to_string())
@@ -1742,7 +2414,7 @@ mod tests {
                 },
                 move |_c, stale_acc| {
                     let calls = Arc::clone(&calls_2);
-                    let core_ref = Arc::clone(&core_2);
+                    let sess_ref = Arc::clone(&sess_2);
                     async move {
                         calls.lock().unwrap().push(stale_acc.password_token.clone());
                         assert_eq!(
@@ -1750,7 +2422,7 @@ mod tests {
                             "must pass live token-2 rather than initial token-1"
                         );
                         let next = sample_account("token-3");
-                        *core_ref.account.write().unwrap() = Some(next.clone());
+                        *sess_ref.account.write().unwrap() = Some(next.clone());
                         Ok(next)
                     }
                 },
@@ -1763,10 +2435,11 @@ mod tests {
             vec!["token-1".to_string(), "token-2".to_string()]
         );
 
-        // Signing out mid-download causes `refresh_download_url` to fail with `SignInRequired` (`is_token_expired()`).
+        // Signing out that account mid-download causes `refresh_download_url` to fail with `SignInRequired`.
         core.logout().unwrap();
         let signed_out_err = core
             .refresh_download_url_with(
+                &session,
                 |_c, _acc| async { Ok("unreachable".to_string()) },
                 |_c, _acc| async { Err(FfiError::NotAuthenticated) },
             )
@@ -1777,6 +2450,221 @@ mod tests {
             ClientError::Store(StoreError::SignInRequired)
         ));
         assert!(signed_out_err.is_token_expired());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ffi_account_isolated_filenames_preserve_registry_invariants_and_legacy_records() {
+        let root = temp_test_root("isolated-filenames");
+        let downloads_dir = root.join("downloads");
+        let registry = DownloadRegistry::new(downloads_dir.clone()).unwrap();
+
+        let id_us = AccountId::new("1001").unwrap();
+        let id_jp = AccountId::new("2002").unwrap();
+        let id_mac = AccountId::new("3003").unwrap();
+
+        let f_us = format_download_filename(
+            "com.example.app",
+            &id_us,
+            Some("850000"),
+            "2.1.0",
+            Platform::IPhone,
+            "ipa",
+        );
+        let f_jp = format_download_filename(
+            "com.example.app",
+            &id_jp,
+            Some("850000"),
+            "2.1.0",
+            Platform::IPhone,
+            "ipa",
+        );
+        let f_mac = format_download_filename(
+            "com.apple.dt.Xcode",
+            &id_mac,
+            Some("893468794"),
+            "16.2",
+            Platform::MacOS,
+            "pkg",
+        );
+        let f_ipad = format_download_filename(
+            "com.example.tablet",
+            &id_us,
+            None,
+            "1.0",
+            Platform::IPad,
+            "ipa",
+        );
+
+        assert_eq!(f_us, "com.example.app_1001_850000_2.1.0.ipa");
+        assert_eq!(f_jp, "com.example.app_2002_850000_2.1.0.ipa");
+        assert_ne!(f_us, f_jp);
+        assert_eq!(f_mac, "com.apple.dt.Xcode_macos_3003_893468794_16.2.pkg");
+        assert_eq!(f_ipad, "com.example.tablet_ipad_1001_latest_1.0.ipa");
+
+        // Seed Account A and Account B downloads of the exact same app + version + legacy record
+        // with a stale container path to verify UUID re-anchoring and orphan `.pkg` parsing.
+        let path_us = downloads_dir.join(&f_us);
+        let path_jp = downloads_dir.join(&f_jp);
+        let path_mac = downloads_dir.join(&f_mac);
+        let legacy_name = "com.example.legacy_42_1.0.ipa";
+        let path_legacy = downloads_dir.join(legacy_name);
+
+        write_sample_ipa(&path_us, Some("iPhoneOS"));
+        write_sample_ipa(&path_jp, Some("iPhoneOS"));
+        std::fs::write(&path_mac, b"pkg-bytes").unwrap();
+        write_sample_ipa(&path_legacy, Some("iPhoneOS"));
+
+        let make_rec = |id: &str, file_path: String, apple_id: &str| FfiDownloadedIpa {
+            id: id.to_string(),
+            app_id: 123,
+            display_name: "App".into(),
+            bundle_id: "com.example.app".into(),
+            version: "2.1.0".into(),
+            build_version: None,
+            external_version_id: Some("850000".into()),
+            artwork_url: None,
+            apple_id: Some(apple_id.into()),
+            file_path,
+            file_size: 10,
+            downloaded_at_unix: 100,
+            has_sinf: false,
+            platform: FfiPlatform::Iphone,
+            package_format: FfiPackageFormat::Ipa,
+            supports_local_ios_install: true,
+        };
+
+        registry
+            .upsert(make_rec(
+                &f_us,
+                path_us.to_string_lossy().into_owned(),
+                "us@example.com",
+            ))
+            .unwrap();
+        registry
+            .upsert(make_rec(
+                &f_jp,
+                path_jp.to_string_lossy().into_owned(),
+                "jp@example.jp",
+            ))
+            .unwrap();
+        // Simulate iOS app upgrade changing container UUID on a legacy record (`record.id == filename`).
+        registry
+            .upsert(make_rec(
+                legacy_name,
+                "/var/mobile/Containers/Data/Application/OLD-UUID/Library/Application Support/ipatool/downloads/com.example.legacy_42_1.0.ipa".into(),
+                "legacy@example.com",
+            ))
+            .unwrap();
+
+        let listed = registry.list().unwrap();
+        assert_eq!(listed.len(), 4);
+        assert!(
+            listed
+                .iter()
+                .any(|r| r.id == f_us && r.apple_id.as_deref() == Some("us@example.com"))
+        );
+        assert!(
+            listed
+                .iter()
+                .any(|r| r.id == f_jp && r.apple_id.as_deref() == Some("jp@example.jp"))
+        );
+        let reanchored = listed.iter().find(|r| r.id == legacy_name).unwrap();
+        assert_eq!(reanchored.file_path, path_legacy.to_string_lossy());
+
+        // Orphan `.pkg` with AccountId filename parses `bundle_id` (first segment) and `version` (last segment).
+        let adopted_pkg = listed.iter().find(|r| r.id == f_mac).unwrap();
+        assert_eq!(adopted_pkg.bundle_id, "com.apple.dt.Xcode");
+        assert_eq!(adopted_pkg.version, "16.2");
+        assert_eq!(adopted_pkg.platform, FfiPlatform::Macos);
+        assert_eq!(adopted_pkg.package_format, FfiPackageFormat::Pkg);
+
+        registry.delete(&f_us).unwrap();
+        assert!(!path_us.exists());
+        assert!(path_jp.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ffi_new_recovers_corrupt_accounts_json_but_rejects_newer_schema_version() {
+        // 1. Corrupt JSON syntax in `accounts.json` is quarantined to `accounts.json.corrupt`.
+        let root = temp_test_root("corrupt-recovery");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let index_path = data_dir.join("accounts.json");
+        std::fs::write(&index_path, b"{truncated-corrupt-json").unwrap();
+
+        let core = core_in(&root);
+        assert!(core.list_accounts().is_empty());
+        assert!(core.current_account().is_none());
+        assert!(!index_path.exists());
+        assert!(data_dir.join("accounts.json.corrupt").is_file());
+
+        // 2. Structural corruption (missing `schema_version`) is also quarantined cleanly.
+        std::fs::write(&index_path, br#"{"unexpected": true}"#).unwrap();
+        let core2 = core_in(&root);
+        assert!(core2.list_accounts().is_empty());
+        assert!(data_dir.join("accounts.json.corrupt").is_file());
+
+        // 2b. Non-UTF-8 binary garbage in `accounts.json` is also classified as Corrupt (not Io)
+        //     and quarantined cleanly.
+        std::fs::write(&index_path, [0xffu8, 0xfe, 0x00, 0x80]).unwrap();
+        let core_bin = core_in(&root);
+        assert!(core_bin.list_accounts().is_empty());
+        assert!(!index_path.exists());
+        assert!(data_dir.join("accounts.json.corrupt").is_file());
+
+        // 3. `schema_version > 1` MUST NOT be quarantined or overwritten — startup fails safely.
+        let future_json = r#"{"schema_version": 2, "active_account_id": "1", "accounts": []}"#;
+        std::fs::write(&index_path, future_json).unwrap();
+        let err = IpatoolCore::new(
+            Some(data_dir.to_string_lossy().into_owned()),
+            Some(root.join("cache").to_string_lossy().into_owned()),
+        )
+        .err()
+        .expect("schema_version 2 must fail FFI init without renaming accounts.json");
+        assert!(err.to_string().contains("schema_version 2"));
+        assert!(
+            index_path.is_file(),
+            "newer schema_version accounts.json must remain untouched"
+        );
+
+        // Also verify `map_ffi_reauth_error` preserves fatal vs transient classification.
+        assert!(
+            map_ffi_reauth_error(FfiError::Store {
+                message: StoreError::AccountDisabled.to_string()
+            })
+            .is_unrecoverable_auth()
+        );
+        assert!(map_ffi_reauth_error(FfiError::AuthCodeRequired).is_unrecoverable_auth());
+        assert!(
+            map_ffi_reauth_error(FfiError::InvalidCredentials {
+                message: "bad".into()
+            })
+            .is_unrecoverable_auth()
+        );
+        assert!(
+            map_ffi_reauth_error(FfiError::Internal {
+                message: "no stored password for re-auth".into()
+            })
+            .is_unrecoverable_auth()
+        );
+        assert!(
+            map_ffi_reauth_error(FfiError::Store {
+                message: StoreError::TermsAcceptanceRequired.to_string()
+            })
+            .is_unrecoverable_auth()
+        );
+        let transient_net = map_ffi_reauth_error(FfiError::Network {
+            message: "connection reset".into(),
+        });
+        assert!(!transient_net.is_unrecoverable_auth() && !transient_net.is_token_expired());
+        let transient_store = map_ffi_reauth_error(FfiError::Store {
+            message: StoreError::TemporarilyUnavailable.to_string(),
+        });
+        assert!(!transient_store.is_unrecoverable_auth() && !transient_store.is_token_expired());
 
         let _ = std::fs::remove_dir_all(&root);
     }

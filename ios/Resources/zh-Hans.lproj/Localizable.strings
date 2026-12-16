@@ -8,6 +8,7 @@
 "common.remove" = "移除";
 "common.refresh" = "刷新";
 "common.delete" = "删除";
+"common.save" = "保存";
 "common.free" = "免费";
 
 /* Platforms */
@@ -43,11 +44,42 @@
 
 /* Account Tab */
 "account.nav_title" = "Apple ID 账号";
-"account.signed_in.section" = "当前已登录账号";
+"account.signed_in.section" = "当前活跃账号";
+"account.signed_in.active_badge" = "当前活跃";
+"account.signed_in.alias" = "别名";
+"account.signed_in.alias_none" = "未设置";
 "account.signed_in.storefront_region" = "商店国家 / 地区";
 "account.signed_in.storefront_id" = "StoreFront ID";
 "account.signed_in.dsid" = "DSID";
+"account.signed_in.edit_alias" = "设置账号别名";
 "account.signed_in.sign_out" = "退出登录并清除 Keychain 凭据";
+"account.signed_in.sign_out_current" = "退出当前账号";
+
+"account.accounts.section" = "已保存账号 (%@)";
+"account.accounts.footer" = "点击任意已保存账号即可立即切换活跃商店，不会中断其他账号正在进行的下载任务；左滑账号可修改别名或单独退出。";
+"account.accounts.add_button" = "添加 Apple ID 账号";
+"account.accounts.remove_action" = "退出";
+"account.accounts.alias_action" = "别名";
+
+"account.add.nav_title" = "添加 Apple ID";
+"account.add.section" = "登录新的 Apple ID";
+"account.add.footer" = "新账号登录全程使用独立隔离的 Cookie 会话，仅在认证成功后切换为当前活跃账号；中途取消不会影响现有已登录账号。";
+
+"account.alias.nav_title" = "账号别名";
+"account.alias.section" = "为 %@ 设置别名";
+"account.alias.placeholder" = "输入别名（如 us、jp、work）";
+"account.alias.optional_placeholder" = "账号别名（可选，如 us、jp、work）";
+"account.alias.footer" = "别名会自动转为小写（1–32 位字母、数字、.、_、-，且不能为纯数字），留空保存即可清空别名。";
+"account.alias.clear_button" = "清空当前别名";
+"account.alias.retry_prompt" = "已成功登录 %@。请修正下方的账号别名，或暂时跳过：";
+"account.alias.skip_button" = "跳过别名并完成";
+"account.alias.error.length" = "别名长度必须为 1–32 位 ASCII 字符。";
+"account.alias.error.at_sign" = "别名中不能包含 '@' 字符。";
+"account.alias.error.start_char" = "别名首字符必须为英文字母或数字。";
+"account.alias.error.chars" = "别名仅允许包含英文字母、数字、'.'、'_' 和 '-'。";
+"account.alias.error.digits_only" = "别名不能为纯数字（纯数字保留用于 DSID）。";
+"account.alias.error.reserved" = "「%@」为保留关键字，不能用作别名。";
+"account.alias.error.conflict" = "别名「%@」已被账号 %@ 占用。";
 
 "account.signin.section" = "登录 App Store";
 "account.signin.email_placeholder" = "Apple ID 邮箱";
@@ -147,6 +179,7 @@
 
 /* Downloads & OTA Install */
 "download.auth_required_message" = "请先登录 Apple ID 后再下载应用包。";
+"download.account_removed_message" = "下载所属账号「%@」已退出登录，请重新登录该 Apple ID 后再继续下载。";
 "download.version_latest_fallback" = "最新版";
 "download.stage.initializing" = "准备获取下载信息…";
 "download.stage.preparing" = "正在向 App Store 请求签名下载链接…";

@@ -93,13 +93,19 @@ struct SearchTabView: View {
             .sheet(isPresented: $showStorefrontPicker) {
                 StorefrontPickerSheet(
                     selectedCountry: $store.selectedCountry,
-                    storefronts: store.storefronts,
-                    onSelected: {
-                        if hasSearched && !query.trimmingCharacters(in: .whitespaces).isEmpty {
-                            performSearch()
-                        }
-                    }
+                    storefronts: store.storefronts
                 )
+            }
+            .onChange(of: store.selectedCountry) { _ in
+                if hasSearched && !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    results = []
+                    performSearch()
+                } else {
+                    searchTask?.cancel()
+                    isSearching = false
+                    errorMessage = nil
+                    results = []
+                }
             }
         }
         .navigationViewStyle(.stack)
@@ -293,7 +299,6 @@ private struct StorefrontPickerSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Binding var selectedCountry: String
     let storefronts: [FfiStorefront]
-    let onSelected: () -> Void
 
     @State private var filterText: String = ""
 
@@ -339,7 +344,6 @@ private struct StorefrontPickerSheet: View {
         Button {
             selectedCountry = code
             dismiss()
-            onSelected()
         } label: {
             HStack {
                 Text(Formatters.countryDisplayName(code))

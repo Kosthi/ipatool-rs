@@ -1363,7 +1363,7 @@ public protocol IpatoolCoreProtocol: AnyObject, Sendable {
     func clearCache() throws  -> UInt64
     
     /**
-     * Returns the currently signed-in Apple ID summary, or `nil` if signed out.
+     * Returns the currently active Apple ID summary, or `nil` if signed out.
      */
     func currentAccount()  -> FfiAccountInfo?
     
@@ -1386,11 +1386,11 @@ public protocol IpatoolCoreProtocol: AnyObject, Sendable {
     func discardPartialPath(partialPath: String)  -> UInt64
     
     /**
-     * Acquires download info for `platform` (optionally auto-purchasing a free license), streams
-     * the `.ipa` or macOS `.pkg` to a resumable `.partial` file with automatic HTTP `Range`
-     * retries and CDN URL refresh, finalizes it (`.ipa` in place without a 2x flash copy;
-     * FairPlay-protected macOS `.pkg` via a sibling `.partial.decrypted` stream so `.partial`
-     * stays intact if interrupted), and records it.
+     * Acquires download info for `platform` under the currently active account (optionally
+     * auto-purchasing a free license), streams the `.ipa` or macOS `.pkg` to a resumable
+     * `.partial` file with automatic HTTP `Range` retries and CDN URL refresh, finalizes it
+     * (`.ipa` in place without a 2x flash copy; FairPlay-protected macOS `.pkg` via a sibling
+     * `.partial.decrypted` stream so `.partial` stays intact if interrupted), and records it.
      *
      * On network drop or cancellation, the `.partial` file is preserved on disk so subsequent
      * calls resume seamlessly from the last flushed byte.
@@ -1398,10 +1398,23 @@ public protocol IpatoolCoreProtocol: AnyObject, Sendable {
     func downloadIpa(appId: Int64, bundleId: String?, appName: String?, artworkUrl: String?, externalVersionId: String?, platform: FfiPlatform, autoPurchase: Bool, progress: FfiDownloadProgressCallback?, cancelToken: FfiCancelToken?) async throws  -> FfiDownloadedIpa
     
     /**
+     * Acquires download info for `platform` pinned to a specific `account_id` (or the active
+     * account at call time when `account_id` is `None`), locking onto that account's isolated
+     * session for the entire transfer so switching UI active accounts mid-download never crosses
+     * sessions or tokens.
+     */
+    func downloadIpaForAccount(accountId: String?, appId: Int64, bundleId: String?, appName: String?, artworkUrl: String?, externalVersionId: String?, platform: FfiPlatform, autoPurchase: Bool, progress: FfiDownloadProgressCallback?, cancelToken: FfiCancelToken?) async throws  -> FfiDownloadedIpa
+    
+    /**
      * Resolves the human-readable `CFBundleShortVersionString` and release date for a specific
      * historical `external_version_id` on `platform`.
      */
     func getVersionMetadata(appId: Int64, externalVersionId: String, platform: FfiPlatform) async throws  -> FfiVersionMetadata
+    
+    /**
+     * Lists all saved Apple ID accounts using pure metadata without unlocking the Keychain.
+     */
+    func listAccounts()  -> [FfiAccountInfo]
     
     /**
      * Returns all locally downloaded `.ipa` and `.pkg` packages, reconciled with the filesystem.
@@ -1423,23 +1436,26 @@ public protocol IpatoolCoreProtocol: AnyObject, Sendable {
     func listVersions(appId: Int64, platform: FfiPlatform, autoPurchase: Bool) async throws  -> FfiVersionList
     
     /**
-     * Signs in with an Apple ID and password.
+     * Signs in with an Apple ID and password using an isolated cookie jar so signing into or
+     * abandoning a 2FA flow never pollutes any other active account's cookies.
      *
      * Supports two-step 2FA: call first with `auth_code = None`; if Apple requires a
      * verification code, this returns `FfiError::AuthCodeRequired` while caching the
-     * active SAP signing session so the follow-up call with `auth_code = Some(code)`
-     * completes without repeating the SAP setup handshake.
+     * active SAP signing session and isolated `AppleClient` so the follow-up call with
+     * `auth_code = Some(code)` completes without repeating the SAP setup handshake.
      */
     func login(email: String, password: String, authCode: String?) async throws  -> FfiAccountInfo
     
     /**
-     * Signs out of the current Apple ID, clearing Keychain credentials, session cookies,
-     * and any half-finished 2FA sign-in.
+     * Signs out of the currently active Apple ID, clearing its Keychain credentials, session
+     * cookies, and any pending 2FA sign-in. If other saved accounts remain, automatically falls
+     * back to the next active account; if no active account is selected, returns `Ok(())`
+     * without removing saved accounts.
      */
     func logout() throws 
     
     /**
-     * Looks up a single App Store app by bundle identifier for `platform`.
+     * Looks up a single App Store app by bundle identifier for `platform` using the anonymous client.
      */
     func lookupApp(bundleId: String, country: String, platform: FfiPlatform) async throws  -> FfiApp?
     
@@ -1449,15 +1465,29 @@ public protocol IpatoolCoreProtocol: AnyObject, Sendable {
     func otaCaFingerprint() throws  -> String
     
     /**
-     * Claims a free App Store license for `app_id` on `platform` under the signed-in account.
+     * Claims a free App Store license for `app_id` on `platform` under the active account.
      */
     func purchaseLicense(appId: Int64, platform: FfiPlatform) async throws 
     
     /**
+     * Removes `account_id`, wiping its isolated session, Keychain/file credentials, and
+     * `cookies.json`. If the removed account was currently active, automatically activates
+     * the fallback account (most recently used) and returns the resulting active account
+     * (`Some(active)` or `None` when no accounts remain).
+     */
+    func removeAccount(accountId: String) throws  -> FfiAccountInfo?
+    
+    /**
      * Searches the App Store catalog for `platform` (`iphone`, `ipad`, `appletv`, `macos`, `visionos`)
-     * in the given `country` storefront (e.g. `"US"`, `"CN"`).
+     * in the given `country` storefront (e.g. `"US"`, `"CN"`) using the anonymous client.
      */
     func searchApps(term: String, country: String, platform: FfiPlatform, limit: UInt32) async throws  -> [FfiApp]
+    
+    /**
+     * Sets or clears a human-friendly profile alias for `account_id`.
+     * Passing `None` or a whitespace-only string clears the alias.
+     */
+    func setAccountAlias(accountId: String, alias: String?) throws  -> FfiAccountInfo
     
     /**
      * Starts the local loopback `OtaServer` bound strictly to `127.0.0.1` (`host = "localhost"`),
@@ -1469,6 +1499,12 @@ public protocol IpatoolCoreProtocol: AnyObject, Sendable {
      * Returns all supported App Store country storefronts, sorted by ISO country code.
      */
     func supportedStorefronts()  -> [FfiStorefront]
+    
+    /**
+     * Switches the active Apple ID account, loading its credentials, preparing an isolated
+     * session, and clearing any stale pending 2FA handshake.
+     */
+    func switchAccount(accountId: String) throws  -> FfiAccountInfo
     
 }
 /**
@@ -1570,7 +1606,7 @@ open func clearCache()throws  -> UInt64  {
 }
     
     /**
-     * Returns the currently signed-in Apple ID summary, or `nil` if signed out.
+     * Returns the currently active Apple ID summary, or `nil` if signed out.
      */
 open func currentAccount() -> FfiAccountInfo?  {
     return try!  FfiConverterOptionTypeFfiAccountInfo.lift(try! rustCall() {
@@ -1622,11 +1658,11 @@ open func discardPartialPath(partialPath: String) -> UInt64  {
 }
     
     /**
-     * Acquires download info for `platform` (optionally auto-purchasing a free license), streams
-     * the `.ipa` or macOS `.pkg` to a resumable `.partial` file with automatic HTTP `Range`
-     * retries and CDN URL refresh, finalizes it (`.ipa` in place without a 2x flash copy;
-     * FairPlay-protected macOS `.pkg` via a sibling `.partial.decrypted` stream so `.partial`
-     * stays intact if interrupted), and records it.
+     * Acquires download info for `platform` under the currently active account (optionally
+     * auto-purchasing a free license), streams the `.ipa` or macOS `.pkg` to a resumable
+     * `.partial` file with automatic HTTP `Range` retries and CDN URL refresh, finalizes it
+     * (`.ipa` in place without a 2x flash copy; FairPlay-protected macOS `.pkg` via a sibling
+     * `.partial.decrypted` stream so `.partial` stays intact if interrupted), and records it.
      *
      * On network drop or cancellation, the `.partial` file is preserved on disk so subsequent
      * calls resume seamlessly from the last flushed byte.
@@ -1637,6 +1673,28 @@ open func downloadIpa(appId: Int64, bundleId: String?, appName: String?, artwork
             rustFutureFunc: {
                 uniffi_ipatool_ffi_fn_method_ipatoolcore_download_ipa(
                         self.uniffiCloneHandle(),FfiConverterInt64.lower(appId),FfiConverterOptionString.lower(bundleId),FfiConverterOptionString.lower(appName),FfiConverterOptionString.lower(artworkUrl),FfiConverterOptionString.lower(externalVersionId),FfiConverterTypeFfiPlatform_lower(platform),FfiConverterBool.lower(autoPurchase),FfiConverterOptionTypeFfiDownloadProgressCallback.lower(progress),FfiConverterOptionTypeFfiCancelToken.lower(cancelToken)
+                )
+            },
+            pollFunc: ffi_ipatool_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_ipatool_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_ipatool_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeFfiDownloadedIpa_lift,
+            errorHandler: FfiConverterTypeFfiError_lift
+        )
+}
+    
+    /**
+     * Acquires download info for `platform` pinned to a specific `account_id` (or the active
+     * account at call time when `account_id` is `None`), locking onto that account's isolated
+     * session for the entire transfer so switching UI active accounts mid-download never crosses
+     * sessions or tokens.
+     */
+open func downloadIpaForAccount(accountId: String?, appId: Int64, bundleId: String?, appName: String?, artworkUrl: String?, externalVersionId: String?, platform: FfiPlatform, autoPurchase: Bool, progress: FfiDownloadProgressCallback?, cancelToken: FfiCancelToken?)async throws  -> FfiDownloadedIpa  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_ipatool_ffi_fn_method_ipatoolcore_download_ipa_for_account(
+                        self.uniffiCloneHandle(),FfiConverterOptionString.lower(accountId),FfiConverterInt64.lower(appId),FfiConverterOptionString.lower(bundleId),FfiConverterOptionString.lower(appName),FfiConverterOptionString.lower(artworkUrl),FfiConverterOptionString.lower(externalVersionId),FfiConverterTypeFfiPlatform_lower(platform),FfiConverterBool.lower(autoPurchase),FfiConverterOptionTypeFfiDownloadProgressCallback.lower(progress),FfiConverterOptionTypeFfiCancelToken.lower(cancelToken)
                 )
             },
             pollFunc: ffi_ipatool_ffi_rust_future_poll_rust_buffer,
@@ -1665,6 +1723,18 @@ open func getVersionMetadata(appId: Int64, externalVersionId: String, platform: 
             liftFunc: FfiConverterTypeFfiVersionMetadata_lift,
             errorHandler: FfiConverterTypeFfiError_lift
         )
+}
+    
+    /**
+     * Lists all saved Apple ID accounts using pure metadata without unlocking the Keychain.
+     */
+open func listAccounts() -> [FfiAccountInfo]  {
+    return try!  FfiConverterSequenceTypeFfiAccountInfo.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_ipatool_ffi_fn_method_ipatoolcore_list_accounts(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
 }
     
     /**
@@ -1722,12 +1792,13 @@ open func listVersions(appId: Int64, platform: FfiPlatform, autoPurchase: Bool)a
 }
     
     /**
-     * Signs in with an Apple ID and password.
+     * Signs in with an Apple ID and password using an isolated cookie jar so signing into or
+     * abandoning a 2FA flow never pollutes any other active account's cookies.
      *
      * Supports two-step 2FA: call first with `auth_code = None`; if Apple requires a
      * verification code, this returns `FfiError::AuthCodeRequired` while caching the
-     * active SAP signing session so the follow-up call with `auth_code = Some(code)`
-     * completes without repeating the SAP setup handshake.
+     * active SAP signing session and isolated `AppleClient` so the follow-up call with
+     * `auth_code = Some(code)` completes without repeating the SAP setup handshake.
      */
 open func login(email: String, password: String, authCode: String?)async throws  -> FfiAccountInfo  {
     return
@@ -1746,8 +1817,10 @@ open func login(email: String, password: String, authCode: String?)async throws 
 }
     
     /**
-     * Signs out of the current Apple ID, clearing Keychain credentials, session cookies,
-     * and any half-finished 2FA sign-in.
+     * Signs out of the currently active Apple ID, clearing its Keychain credentials, session
+     * cookies, and any pending 2FA sign-in. If other saved accounts remain, automatically falls
+     * back to the next active account; if no active account is selected, returns `Ok(())`
+     * without removing saved accounts.
      */
 open func logout()throws   {try rustCallWithError(FfiConverterTypeFfiError_lift) {
         uniffiCallStatus in
@@ -1758,7 +1831,7 @@ open func logout()throws   {try rustCallWithError(FfiConverterTypeFfiError_lift)
 }
     
     /**
-     * Looks up a single App Store app by bundle identifier for `platform`.
+     * Looks up a single App Store app by bundle identifier for `platform` using the anonymous client.
      */
 open func lookupApp(bundleId: String, country: String, platform: FfiPlatform)async throws  -> FfiApp?  {
     return
@@ -1789,7 +1862,7 @@ open func otaCaFingerprint()throws  -> String  {
 }
     
     /**
-     * Claims a free App Store license for `app_id` on `platform` under the signed-in account.
+     * Claims a free App Store license for `app_id` on `platform` under the active account.
      */
 open func purchaseLicense(appId: Int64, platform: FfiPlatform)async throws   {
     return
@@ -1808,8 +1881,24 @@ open func purchaseLicense(appId: Int64, platform: FfiPlatform)async throws   {
 }
     
     /**
+     * Removes `account_id`, wiping its isolated session, Keychain/file credentials, and
+     * `cookies.json`. If the removed account was currently active, automatically activates
+     * the fallback account (most recently used) and returns the resulting active account
+     * (`Some(active)` or `None` when no accounts remain).
+     */
+open func removeAccount(accountId: String)throws  -> FfiAccountInfo?  {
+    return try  FfiConverterOptionTypeFfiAccountInfo.lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_ipatool_ffi_fn_method_ipatoolcore_remove_account(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
      * Searches the App Store catalog for `platform` (`iphone`, `ipad`, `appletv`, `macos`, `visionos`)
-     * in the given `country` storefront (e.g. `"US"`, `"CN"`).
+     * in the given `country` storefront (e.g. `"US"`, `"CN"`) using the anonymous client.
      */
 open func searchApps(term: String, country: String, platform: FfiPlatform, limit: UInt32)async throws  -> [FfiApp]  {
     return
@@ -1825,6 +1914,21 @@ open func searchApps(term: String, country: String, platform: FfiPlatform, limit
             liftFunc: FfiConverterSequenceTypeFfiApp.lift,
             errorHandler: FfiConverterTypeFfiError_lift
         )
+}
+    
+    /**
+     * Sets or clears a human-friendly profile alias for `account_id`.
+     * Passing `None` or a whitespace-only string clears the alias.
+     */
+open func setAccountAlias(accountId: String, alias: String?)throws  -> FfiAccountInfo  {
+    return try  FfiConverterTypeFfiAccountInfo_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_ipatool_ffi_fn_method_ipatoolcore_set_account_alias(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),
+        FfiConverterOptionString.lower(alias),uniffiCallStatus
+    )
+})
 }
     
     /**
@@ -1855,6 +1959,20 @@ open func supportedStorefronts() -> [FfiStorefront]  {
         uniffiCallStatus in
     uniffi_ipatool_ffi_fn_method_ipatoolcore_supported_storefronts(
             self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Switches the active Apple ID account, loading its credentials, preparing an isolated
+     * session, and clearing any stale pending 2FA handshake.
+     */
+open func switchAccount(accountId: String)throws  -> FfiAccountInfo  {
+    return try  FfiConverterTypeFfiAccountInfo_lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_ipatool_ffi_fn_method_ipatoolcore_switch_account(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(accountId),uniffiCallStatus
     )
 })
 }
@@ -1911,22 +2029,28 @@ public func FfiConverterTypeIpatoolCore_lift(_ handle: UInt64) throws -> Ipatool
  * Signed-in Apple Account summary (never exposes raw password or token to UI).
  */
 public struct FfiAccountInfo: Equatable, Hashable {
+    public var id: String
+    public var alias: String?
     public var email: String
     public var name: String
     public var directoryServicesId: String
     public var storeFront: String
     public var countryCode: String
     public var pod: String?
+    public var active: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(email: String, name: String, directoryServicesId: String, storeFront: String, countryCode: String, pod: String?) {
+    public init(id: String, alias: String?, email: String, name: String, directoryServicesId: String, storeFront: String, countryCode: String, pod: String?, active: Bool) {
+        self.id = id
+        self.alias = alias
         self.email = email
         self.name = name
         self.directoryServicesId = directoryServicesId
         self.storeFront = storeFront
         self.countryCode = countryCode
         self.pod = pod
+        self.active = active
     }
 
     
@@ -1945,22 +2069,28 @@ public struct FfiConverterTypeFfiAccountInfo: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiAccountInfo {
         return
             try FfiAccountInfo(
+                id: FfiConverterString.read(from: &buf), 
+                alias: FfiConverterOptionString.read(from: &buf), 
                 email: FfiConverterString.read(from: &buf), 
                 name: FfiConverterString.read(from: &buf), 
                 directoryServicesId: FfiConverterString.read(from: &buf), 
                 storeFront: FfiConverterString.read(from: &buf), 
                 countryCode: FfiConverterString.read(from: &buf), 
-                pod: FfiConverterOptionString.read(from: &buf)
+                pod: FfiConverterOptionString.read(from: &buf), 
+                active: FfiConverterBool.read(from: &buf)
         )
     }
 
     public static func write(_ value: FfiAccountInfo, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterOptionString.write(value.alias, into: &buf)
         FfiConverterString.write(value.email, into: &buf)
         FfiConverterString.write(value.name, into: &buf)
         FfiConverterString.write(value.directoryServicesId, into: &buf)
         FfiConverterString.write(value.storeFront, into: &buf)
         FfiConverterString.write(value.countryCode, into: &buf)
         FfiConverterOptionString.write(value.pod, into: &buf)
+        FfiConverterBool.write(value.active, into: &buf)
     }
 }
 
@@ -3464,6 +3594,31 @@ fileprivate struct FfiConverterOptionTypeFfiApp: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeFfiAccountInfo: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiAccountInfo]
+
+    public static func write(_ value: [FfiAccountInfo], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiAccountInfo.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiAccountInfo] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiAccountInfo]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiAccountInfo.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeFfiApp: FfiConverterRustBuffer {
     typealias SwiftType = [FfiApp]
 
@@ -3680,7 +3835,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_clear_cache() != 5028) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_current_account() != 33863) {
+    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_current_account() != 25497) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_delete_download() != 31545) {
@@ -3692,10 +3847,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_discard_partial_path() != 18012) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_download_ipa() != 15754) {
+    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_download_ipa() != 48680) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_download_ipa_for_account() != 13017) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_get_version_metadata() != 48732) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_list_accounts() != 43948) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_list_downloads() != 15845) {
@@ -3707,28 +3868,37 @@ private let initializationResult: InitializationResult = {
     if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_list_versions() != 44297) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_login() != 6194) {
+    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_login() != 13766) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_logout() != 9296) {
+    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_logout() != 14276) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_lookup_app() != 52638) {
+    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_lookup_app() != 14061) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_ota_ca_fingerprint() != 28264) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_purchase_license() != 61230) {
+    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_purchase_license() != 30252) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_search_apps() != 51853) {
+    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_remove_account() != 32488) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_search_apps() != 48460) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_set_account_alias() != 46342) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_start_local_ota() != 2234) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_supported_storefronts() != 33606) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_ipatool_ffi_checksum_method_ipatoolcore_switch_account() != 64495) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ipatool_ffi_checksum_method_fficanceltoken_cancel() != 27056) {

@@ -325,9 +325,19 @@ uint64_t uniffi_ipatool_ffi_fn_method_ipatoolcore_discard_partial_path(uint64_t 
 uint64_t uniffi_ipatool_ffi_fn_method_ipatoolcore_download_ipa(uint64_t ptr, int64_t app_id, RustBuffer bundle_id, RustBuffer app_name, RustBuffer artwork_url, RustBuffer external_version_id, RustBuffer platform, int8_t auto_purchase, RustBuffer progress, RustBuffer cancel_token
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_FN_METHOD_IPATOOLCORE_DOWNLOAD_IPA_FOR_ACCOUNT
+#define UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_FN_METHOD_IPATOOLCORE_DOWNLOAD_IPA_FOR_ACCOUNT
+uint64_t uniffi_ipatool_ffi_fn_method_ipatoolcore_download_ipa_for_account(uint64_t ptr, RustBuffer account_id, int64_t app_id, RustBuffer bundle_id, RustBuffer app_name, RustBuffer artwork_url, RustBuffer external_version_id, RustBuffer platform, int8_t auto_purchase, RustBuffer progress, RustBuffer cancel_token
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_FN_METHOD_IPATOOLCORE_GET_VERSION_METADATA
 #define UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_FN_METHOD_IPATOOLCORE_GET_VERSION_METADATA
 uint64_t uniffi_ipatool_ffi_fn_method_ipatoolcore_get_version_metadata(uint64_t ptr, int64_t app_id, RustBuffer external_version_id, RustBuffer platform
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_FN_METHOD_IPATOOLCORE_LIST_ACCOUNTS
+#define UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_FN_METHOD_IPATOOLCORE_LIST_ACCOUNTS
+RustBuffer uniffi_ipatool_ffi_fn_method_ipatoolcore_list_accounts(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_FN_METHOD_IPATOOLCORE_LIST_DOWNLOADS
@@ -370,9 +380,19 @@ RustBuffer uniffi_ipatool_ffi_fn_method_ipatoolcore_ota_ca_fingerprint(uint64_t 
 uint64_t uniffi_ipatool_ffi_fn_method_ipatoolcore_purchase_license(uint64_t ptr, int64_t app_id, RustBuffer platform
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_FN_METHOD_IPATOOLCORE_REMOVE_ACCOUNT
+#define UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_FN_METHOD_IPATOOLCORE_REMOVE_ACCOUNT
+RustBuffer uniffi_ipatool_ffi_fn_method_ipatoolcore_remove_account(uint64_t ptr, RustBuffer account_id, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_FN_METHOD_IPATOOLCORE_SEARCH_APPS
 #define UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_FN_METHOD_IPATOOLCORE_SEARCH_APPS
 uint64_t uniffi_ipatool_ffi_fn_method_ipatoolcore_search_apps(uint64_t ptr, RustBuffer term, RustBuffer country, RustBuffer platform, uint32_t limit
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_FN_METHOD_IPATOOLCORE_SET_ACCOUNT_ALIAS
+#define UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_FN_METHOD_IPATOOLCORE_SET_ACCOUNT_ALIAS
+RustBuffer uniffi_ipatool_ffi_fn_method_ipatoolcore_set_account_alias(uint64_t ptr, RustBuffer account_id, RustBuffer alias, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_FN_METHOD_IPATOOLCORE_START_LOCAL_OTA
@@ -383,6 +403,11 @@ uint64_t uniffi_ipatool_ffi_fn_method_ipatoolcore_start_local_ota(uint64_t ptr, 
 #ifndef UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_FN_METHOD_IPATOOLCORE_SUPPORTED_STOREFRONTS
 #define UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_FN_METHOD_IPATOOLCORE_SUPPORTED_STOREFRONTS
 RustBuffer uniffi_ipatool_ffi_fn_method_ipatoolcore_supported_storefronts(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_FN_METHOD_IPATOOLCORE_SWITCH_ACCOUNT
+#define UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_FN_METHOD_IPATOOLCORE_SWITCH_ACCOUNT
+RustBuffer uniffi_ipatool_ffi_fn_method_ipatoolcore_switch_account(uint64_t ptr, RustBuffer account_id, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_FN_CLONE_FFICANCELTOKEN
@@ -773,9 +798,21 @@ uint16_t uniffi_ipatool_ffi_checksum_method_ipatoolcore_download_ipa(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_CHECKSUM_METHOD_IPATOOLCORE_DOWNLOAD_IPA_FOR_ACCOUNT
+#define UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_CHECKSUM_METHOD_IPATOOLCORE_DOWNLOAD_IPA_FOR_ACCOUNT
+uint16_t uniffi_ipatool_ffi_checksum_method_ipatoolcore_download_ipa_for_account(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_CHECKSUM_METHOD_IPATOOLCORE_GET_VERSION_METADATA
 #define UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_CHECKSUM_METHOD_IPATOOLCORE_GET_VERSION_METADATA
 uint16_t uniffi_ipatool_ffi_checksum_method_ipatoolcore_get_version_metadata(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_CHECKSUM_METHOD_IPATOOLCORE_LIST_ACCOUNTS
+#define UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_CHECKSUM_METHOD_IPATOOLCORE_LIST_ACCOUNTS
+uint16_t uniffi_ipatool_ffi_checksum_method_ipatoolcore_list_accounts(void
     
 );
 #endif
@@ -827,9 +864,21 @@ uint16_t uniffi_ipatool_ffi_checksum_method_ipatoolcore_purchase_license(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_CHECKSUM_METHOD_IPATOOLCORE_REMOVE_ACCOUNT
+#define UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_CHECKSUM_METHOD_IPATOOLCORE_REMOVE_ACCOUNT
+uint16_t uniffi_ipatool_ffi_checksum_method_ipatoolcore_remove_account(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_CHECKSUM_METHOD_IPATOOLCORE_SEARCH_APPS
 #define UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_CHECKSUM_METHOD_IPATOOLCORE_SEARCH_APPS
 uint16_t uniffi_ipatool_ffi_checksum_method_ipatoolcore_search_apps(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_CHECKSUM_METHOD_IPATOOLCORE_SET_ACCOUNT_ALIAS
+#define UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_CHECKSUM_METHOD_IPATOOLCORE_SET_ACCOUNT_ALIAS
+uint16_t uniffi_ipatool_ffi_checksum_method_ipatoolcore_set_account_alias(void
     
 );
 #endif
@@ -842,6 +891,12 @@ uint16_t uniffi_ipatool_ffi_checksum_method_ipatoolcore_start_local_ota(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_CHECKSUM_METHOD_IPATOOLCORE_SUPPORTED_STOREFRONTS
 #define UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_CHECKSUM_METHOD_IPATOOLCORE_SUPPORTED_STOREFRONTS
 uint16_t uniffi_ipatool_ffi_checksum_method_ipatoolcore_supported_storefronts(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_CHECKSUM_METHOD_IPATOOLCORE_SWITCH_ACCOUNT
+#define UNIFFI_FFIDEF_UNIFFI_IPATOOL_FFI_CHECKSUM_METHOD_IPATOOLCORE_SWITCH_ACCOUNT
+uint16_t uniffi_ipatool_ffi_checksum_method_ipatoolcore_switch_account(void
     
 );
 #endif

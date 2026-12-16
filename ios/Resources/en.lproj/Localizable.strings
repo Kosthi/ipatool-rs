@@ -8,6 +8,7 @@
 "common.remove" = "Remove";
 "common.refresh" = "Refresh";
 "common.delete" = "Delete";
+"common.save" = "Save";
 "common.free" = "Free";
 
 /* Platforms */
@@ -43,11 +44,42 @@
 
 /* Account Tab */
 "account.nav_title" = "Apple ID Account";
-"account.signed_in.section" = "Signed-In Account";
+"account.signed_in.section" = "Active Account";
+"account.signed_in.active_badge" = "ACTIVE";
+"account.signed_in.alias" = "Alias";
+"account.signed_in.alias_none" = "Not Set";
 "account.signed_in.storefront_region" = "Store Region";
 "account.signed_in.storefront_id" = "StoreFront ID";
 "account.signed_in.dsid" = "DSID";
+"account.signed_in.edit_alias" = "Set Account Alias";
 "account.signed_in.sign_out" = "Sign Out & Clear Keychain Credentials";
+"account.signed_in.sign_out_current" = "Sign Out Current Account";
+
+"account.accounts.section" = "Saved Accounts (%@)";
+"account.accounts.footer" = "Tap any saved account to switch the active storefront immediately without interrupting downloads running on other accounts. Swipe left on an account to edit its alias or sign out.";
+"account.accounts.add_button" = "Add Apple ID Account";
+"account.accounts.remove_action" = "Sign Out";
+"account.accounts.alias_action" = "Alias";
+
+"account.add.nav_title" = "Add Apple ID";
+"account.add.section" = "Sign In Another Apple ID";
+"account.add.footer" = "Signing in uses an isolated cookie session and switches to the new account only after authentication succeeds. Cancelling leaves your current active account unchanged.";
+
+"account.alias.nav_title" = "Account Alias";
+"account.alias.section" = "Profile Alias for %@";
+"account.alias.placeholder" = "Alias (e.g. us, jp, work)";
+"account.alias.optional_placeholder" = "Alias (optional, e.g. us, jp, work)";
+"account.alias.footer" = "Aliases are normalized to lowercase (1–32 characters: letters, digits, '.', '_', '-') and cannot consist solely of digits. Leave blank to clear.";
+"account.alias.clear_button" = "Clear Alias";
+"account.alias.retry_prompt" = "Signed in as %@. Adjust the profile alias below or skip for now:";
+"account.alias.skip_button" = "Skip Alias & Close";
+"account.alias.error.length" = "Alias must be between 1 and 32 ASCII characters.";
+"account.alias.error.at_sign" = "'@' is not allowed in aliases.";
+"account.alias.error.start_char" = "Alias must start with an ASCII letter or digit.";
+"account.alias.error.chars" = "Only ASCII letters, digits, '.', '_', and '-' are allowed in aliases.";
+"account.alias.error.digits_only" = "Alias cannot consist solely of digits (reserved for DSID).";
+"account.alias.error.reserved" = "\"%@\" is a reserved keyword and cannot be used as an alias.";
+"account.alias.error.conflict" = "Alias \"%@\" is already in use by %@.";
 
 "account.signin.section" = "Sign In to App Store";
 "account.signin.email_placeholder" = "Apple ID Email";
@@ -147,6 +179,7 @@
 
 /* Downloads & OTA Install */
 "download.auth_required_message" = "Please sign in to your Apple ID before downloading packages.";
+"download.account_removed_message" = "Account \"%@\" was signed out. Sign in to that Apple ID again before resuming this download.";
 "download.version_latest_fallback" = "Latest";
 "download.stage.initializing" = "Preparing download request…";
 "download.stage.preparing" = "Requesting signed download URL from App Store…";

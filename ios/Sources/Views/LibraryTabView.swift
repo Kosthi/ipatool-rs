@@ -87,6 +87,11 @@ struct LibraryTabView: View {
                     maybeAutoLoadPurchases()
                 }
             }
+            .onChange(of: store.account?.id) { _ in
+                if store.selectedTab == .library {
+                    maybeAutoLoadPurchases()
+                }
+            }
         }
         .navigationViewStyle(.stack)
     }
