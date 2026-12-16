@@ -168,3 +168,7 @@ jobs:
           else
             echo "Skipping altstore-source.json upload for prerelease $RELEASE_TAG"
           fi
+
+          python3 .github/scripts/update_release_ios_links.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --tag "$RELEASE_TAG"
