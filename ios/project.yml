@@ -51,7 +51,7 @@ targets:
           NSAllowsLocalNetworking: true
     settings:
       base:
-        MARKETING_VERSION: "0.5.0"
+        MARKETING_VERSION: "0.5.1"
         DEVELOPMENT_LANGUAGE: en
         PRODUCT_BUNDLE_IDENTIFIER: rs.ipatool.ios
         PRODUCT_NAME: IpatoolIOS

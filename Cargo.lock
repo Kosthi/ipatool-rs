@@ -1685,7 +1685,7 @@ dependencies = [
 
 [[package]]
 name = "ipatool-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "base64",
  "bytes",
@@ -1730,7 +1730,7 @@ dependencies = [
 
 [[package]]
 name = "ipatool-ffi"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "futures-util",
  "ipatool-core",
@@ -1749,7 +1749,7 @@ dependencies = [
 
 [[package]]
 name = "ipatool-rs"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "clap",

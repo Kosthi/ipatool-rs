@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-12-16
+
+### 🐛 Bug Fixes
+
+- **ios:** fix on-device loopback OTA installation (`ASDErrorDomain Code=850`) by advertising `ipatool.localhost` (RFC 6761) over dual-stack loopback (`127.0.0.1` + `[::1]`) — works offline and with Fake-IP VPNs/proxies enabled ([#42](https://github.com/Kosthi/ipatool-rs/pull/42))
+- **ios:** support multi-route concurrent local OTA installs on a shared loopback port (`8443`) with deterministic per-app tokens, 2.2s `itms-services://` prompt pacing, and automatic recovery + HTTP `Range` progress sync after mid-install force-kills
+- **ios:** persist active and paused App Store downloads (`active_downloads.json`) across app restarts with live `.partial` offset reconciliation, and keep the user on the current tab with a non-intrusive toast instead of jumping to Downloads ([#42](https://github.com/Kosthi/ipatool-rs/pull/42))
+- **ios:** fix `NavigationStack` search bar visibility, non-sticky Purchased Library count header, full-width Version History cards, TrollStore detection on iOS 17+, and iPad / Dynamic Type adaptive layouts ([#42](https://github.com/Kosthi/ipatool-rs/pull/42))
+
+### ⚙️ CI & Documentation
+
+- **ci:** attach `ipatool-ios.ipa` links to GitHub Release install & download sections, pin macOS workflow runners to `macos-15`, add PR concurrency cancellation, and skip Rust CI on `ios/**`-only changes
+- **docs:** streamline READMEs and highlight multi-account and native iOS capabilities
+
 ## [0.5.0] - 2026-12-16
 
 **Your all-in-one App Store downloader & downgrader — on desktop and right on your iPhone.**
@@ -193,6 +207,7 @@ No more tedious terminal commands or endlessly signing out and back in to switch
 - add installable release artifacts
 - add CI and release workflows
 - add commit convention and changelog tooling
+[0.5.1]: https://github.com/Kosthi/ipatool-rs/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/Kosthi/ipatool-rs/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/Kosthi/ipatool-rs/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/Kosthi/ipatool-rs/compare/v0.3.0...v0.3.1
