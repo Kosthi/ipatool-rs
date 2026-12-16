@@ -2,18 +2,18 @@
   <img src="media/logo.svg" alt="ipatool-rs logo" width="136">
 </p>
 
-<h1 align="center">ipatool-rs — 全平台 App Store 下载与降级工具（TUI · CLI · iOS 客户端）</h1>
+<h1 align="center">ipatool-rs — App Store 应用下载与降级工具</h1>
 
 <p align="center">
-  告别繁琐的终端命令与反复退出重登切账号。<br>
-  支持<strong>多账户秒切</strong>、<strong>已购与下架应用资料库</strong>、按 <code>v</code> 一键<strong>历史版本降级</strong>，覆盖 <strong>iOS、iPadOS、tvOS、visionOS（<code>.ipa</code>）与 macOS（<code>.pkg</code>）</strong>；提供轻量级 Rust 交互式 TUI / CLI、局域网扫码安装，以及<strong>免越狱、免 JIT 的原生 iOS 客户端</strong>。
+  集 <strong>Rust TUI、CLI 与免越狱免 JIT 原生 iOS 客户端</strong>于一体，全面支持 5 平台 <code>.ipa</code> 与 macOS <code>.pkg</code>。<br>
+  多账户秒切告别反复重登，支持已购与下架资料库、按 <code>v</code> 一键降级、局域网扫码与手机原地安装。
 </p>
 
 <p align="center">
   <a href="https://crates.io/crates/ipatool-rs"><img src="https://img.shields.io/crates/v/ipatool-rs.svg?label=crates.io" alt="Crates.io"></a>
   <a href="https://github.com/Kosthi/ipatool-rs/releases/latest"><img src="https://img.shields.io/github/v/release/Kosthi/ipatool-rs?label=Release" alt="Latest Release"></a>
   <a href="https://github.com/Kosthi/ipatool-rs/releases"><img src="https://img.shields.io/github/downloads/Kosthi/ipatool-rs/total?label=Downloads" alt="GitHub Downloads"></a>
-  <a href="https://github.com/Kosthi/ipatool-rs/actions/workflows/ci.yml"><img src="https://github.com/Kosthi/ipatool-rs/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/Kosthi/ipatool-rs/actions/workflows/ci.yml"><img src="https://github.com/Kosthi/ipatool-rs/actions/workflows/ci.yml/badge.svg" alt="CI"></a><br>
   <a href="https://opensource.org/licenses/MIT"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
   <a href="https://altdirect.app/?url=https://github.com/Kosthi/ipatool-rs/releases/latest/download/altstore-source.json&amp;r=sidestore"><img src="https://img.shields.io/badge/iOS-%E4%B8%80%E9%94%AE%E6%B7%BB%E5%8A%A0%20SideStore-8E5FF5" alt="一键添加到 SideStore"></a>
   <a href="https://t.me/ipatool_rs"><img src="https://img.shields.io/badge/Telegram-Join%20Chat-26A5E4?logo=telegram&logoColor=white" alt="Telegram Group"></a>
@@ -25,11 +25,11 @@
   <a href="#ios-客户端免-jit">iOS 客户端</a> ·
   <a href="#安装">安装</a> ·
   <a href="#使用说明">使用说明</a> ·
-  <a href="#从-majdipatool-迁移">从 ipatool 迁移</a> ·
+  <a href="#从-majdipatool-迁移">迁移指南</a> ·
   <a href="#工作原理">工作原理</a> ·
   <a href="#常见问题">常见问题</a> ·
   <a href="https://github.com/Kosthi/ipatool-rs/discussions">讨论区</a> ·
-  <a href="https://t.me/ipatool_rs">Telegram 群</a> ·
+  <a href="https://t.me/ipatool_rs">Telegram</a> ·
   <a href="README.md">English</a>
 </p>
 

@@ -2,18 +2,18 @@
   <img src="media/logo.svg" alt="ipatool-rs logo" width="136">
 </p>
 
-<h1 align="center">ipatool-rs — All-in-One App Store Downloader &amp; Downgrader (TUI, CLI &amp; iOS App)</h1>
+<h1 align="center">ipatool-rs — App Store Downloader &amp; Downgrader</h1>
 
 <p align="center">
-  No more tedious terminal commands or endlessly signing out and back in to switch accounts.<br>
-  Switch multiple Apple IDs, browse <strong>purchased &amp; delisted apps</strong>, press <code>v</code> for <strong>version history</strong>, and download or downgrade <strong>iOS, iPadOS, tvOS, visionOS (<code>.ipa</code>) &amp; macOS (<code>.pkg</code>)</strong> apps — via a lightweight Rust TUI/CLI, wireless QR OTA install, or our native <strong>no-jailbreak, no-JIT iOS app</strong>.
+  <strong>All-in-one Rust TUI, CLI &amp; no-jailbreak, no-JIT iOS app</strong> for <code>.ipa</code> &amp; macOS <code>.pkg</code>.<br>
+  Multi-account switching, purchased &amp; delisted apps, <code>v</code>-key downgrades, and on-device install.
 </p>
 
 <p align="center">
   <a href="https://crates.io/crates/ipatool-rs"><img src="https://img.shields.io/crates/v/ipatool-rs.svg?label=crates.io" alt="Crates.io"></a>
   <a href="https://github.com/Kosthi/ipatool-rs/releases/latest"><img src="https://img.shields.io/github/v/release/Kosthi/ipatool-rs?label=Release" alt="Latest Release"></a>
   <a href="https://github.com/Kosthi/ipatool-rs/releases"><img src="https://img.shields.io/github/downloads/Kosthi/ipatool-rs/total?label=Downloads" alt="GitHub Downloads"></a>
-  <a href="https://github.com/Kosthi/ipatool-rs/actions/workflows/ci.yml"><img src="https://github.com/Kosthi/ipatool-rs/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/Kosthi/ipatool-rs/actions/workflows/ci.yml"><img src="https://github.com/Kosthi/ipatool-rs/actions/workflows/ci.yml/badge.svg" alt="CI"></a><br>
   <a href="https://opensource.org/licenses/MIT"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
   <a href="https://altdirect.app/?url=https://github.com/Kosthi/ipatool-rs/releases/latest/download/altstore-source.json&amp;r=sidestore"><img src="https://img.shields.io/badge/iOS-Add%20to%20SideStore-8E5FF5" alt="Add to SideStore"></a>
   <a href="https://t.me/ipatool_rs"><img src="https://img.shields.io/badge/Telegram-Join%20Chat-26A5E4?logo=telegram&logoColor=white" alt="Telegram Group"></a>
@@ -25,7 +25,7 @@
   <a href="#ios-app-no-jit">iOS App</a> ·
   <a href="#installation">Installation</a> ·
   <a href="#usage">Usage</a> ·
-  <a href="#migrating-from-majdipatool">Migrating from ipatool</a> ·
+  <a href="#migrating-from-majdipatool">Migration</a> ·
   <a href="#how-it-works">How It Works</a> ·
   <a href="#faq">FAQ</a> ·
   <a href="https://github.com/Kosthi/ipatool-rs/discussions">Discussions</a> ·
