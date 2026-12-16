@@ -247,8 +247,7 @@ Apple 强制要求登录携带官方签名与设备证明。<code>ipatool-rs</co
 - **Telegram**：[@ipatool_rs](https://t.me/ipatool_rs)（中英双语交流与发版播报） · **[GitHub 讨论区](https://github.com/Kosthi/ipatool-rs/discussions)** · **[提交 Issue](https://github.com/Kosthi/ipatool-rs/issues/new/choose)**
 - 基于 [MIT License](LICENSE) 开源。
 
-<details>
-<summary><strong>Star History</strong></summary>
+## Star History
 
 <a href="https://www.star-history.com/?type=date&repos=Kosthi%2Fipatool-rs">
  <picture>
@@ -257,5 +256,3 @@ Apple 强制要求登录携带官方签名与设备证明。<code>ipatool-rs</co
    <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=Kosthi/ipatool-rs&type=date&legend=top-left" />
  </picture>
 </a>
-
-</details>

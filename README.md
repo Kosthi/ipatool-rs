@@ -247,8 +247,7 @@ All 147 iTunes Search storefronts. <code>search</code> defaults to your active (
 - **Telegram**: [@ipatool_rs](https://t.me/ipatool_rs) (English & 中文) · **[Discussions](https://github.com/Kosthi/ipatool-rs/discussions)** · **[Issues](https://github.com/Kosthi/ipatool-rs/issues/new/choose)**
 - Released under the [MIT License](LICENSE).
 
-<details>
-<summary><strong>Star History</strong></summary>
+## Star History
 
 <a href="https://www.star-history.com/?type=date&repos=Kosthi%2Fipatool-rs">
  <picture>
@@ -257,5 +256,3 @@ All 147 iTunes Search storefronts. <code>search</code> defaults to your active (
    <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=Kosthi/ipatool-rs&type=date&legend=top-left" />
  </picture>
 </a>
-
-</details>
