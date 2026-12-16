@@ -2,11 +2,11 @@
   <img src="media/logo.svg" alt="ipatool-rs logo" width="136">
 </p>
 
-<h1 align="center">ipatool-rs — Apple App Store Downloader (TUI, CLI &amp; iOS App)</h1>
+<h1 align="center">ipatool-rs — All-in-One App Store Downloader &amp; Downgrader (TUI, CLI &amp; iOS App)</h1>
 
 <p align="center">
-  Search, purchase, and download <strong>iOS, iPadOS, tvOS, visionOS (<code>.ipa</code>) and macOS (<code>.pkg</code>)</strong> apps — including <strong>older versions</strong> and <strong>delisted purchases</strong>.<br>
-  A lightweight Rust alternative to <a href="https://github.com/majd/ipatool">ipatool</a> with an interactive TUI, scriptable CLI, wireless OTA install, and a standalone <strong>no-JIT iOS app</strong>.
+  No more tedious terminal commands or endlessly signing out and back in to switch accounts.<br>
+  Switch multiple Apple IDs, browse <strong>purchased &amp; delisted apps</strong>, press <code>v</code> for <strong>version history</strong>, and download or downgrade <strong>iOS, iPadOS, tvOS, visionOS (<code>.ipa</code>) &amp; macOS (<code>.pkg</code>)</strong> apps — via a lightweight Rust TUI/CLI, wireless QR OTA install, or our native <strong>no-jailbreak, no-JIT iOS app</strong>.
 </p>
 
 <p align="center">
@@ -47,7 +47,7 @@ Install `ipatool` and launch the interactive terminal UI — or grab an IPA in t
 # 1. Install (macOS / Linux via Homebrew — see below for Windows, Cargo, and curl installers)
 brew install Kosthi/tap/ipatool-rs
 
-# 2a. Launch the interactive TUI (login, search, purchase, and download in one screen)
+# 2a. Launch the interactive TUI (switch accounts, browse Library, downgrade & download in one screen)
 ipatool
 
 # 2b. Or use the CLI directly
@@ -55,7 +55,7 @@ ipatool auth login --email your@apple.id
 ipatool download -b com.tencent.xin --purchase
 ```
 
-Need to **downgrade an iOS app to an older version**? Press `v` on any app in the TUI, or use the CLI:
+Need to **downgrade an app or grab a macOS `.pkg`**? In the TUI, press `v` on any Search or Library item for version history, `p` to cycle platforms (`iphone` / `ipad` / `tvos` / `macos` / `visionos`), and `Enter` on the Account tab to switch Apple IDs — or use the CLI:
 
 ```bash
 ipatool version list -b com.tencent.xin
@@ -73,9 +73,10 @@ While upstream Go [ipatool](https://github.com/majd/ipatool) has also been updat
 
 ### Common Use Cases
 
-- **Downgrade iOS apps**: List historical `version-id` builds from Apple's servers and download older `.ipa` releases without needing discontinued iTunes 12.6.5.
+- **Multi-region Apple IDs without re-login loops**: Keep US, JP, CN, and other Apple IDs saved with aliases (`us`, `jp`, etc.) and jump between them in one keypress across TUI, CLI, and iOS — no more signing out and back in.
+- **Downgrade iOS & macOS apps**: Press `v` in the TUI (or run `ipatool version list`) to browse historical `version-id` builds and download older `.ipa` or macOS `.pkg` releases without discontinued iTunes 12.6.5.
 - **Archive & redownload delisted apps**: Browse your Apple ID's full purchase history (`ipatool purchases`, TUI **Library** tab, or iOS **Library** tab) — including delisted apps that no longer appear in App Store search — and download their `.ipa` / `.pkg` packages or historical builds directly.
-- **Interactive terminal workflow**: Browse App Store results, inspect app details, claim free licenses, and monitor concurrent downloads in a keyboard-driven TUI.
+- **Interactive terminal workflow & on-device iOS installs**: Manage concurrent downloads and wireless QR OTA installs from the TUI, or grab and install apps straight on your iPhone with the native no-jailbreak, no-JIT iOS app.
 - **Automation & CI pipelines**: Combine `--format json` and `--non-interactive` for low-overhead scripted metadata lookups and IPA retrieval.
 
 ### Comparison
@@ -83,6 +84,7 @@ While upstream Go [ipatool](https://github.com/majd/ipatool) has also been updat
 | Aspect | [ipatool](https://github.com/majd/ipatool) (Go, v2.8+) | `ipatool-rs` (Rust) |
 |--------|--------------------------------------------------------|---------------------|
 | **Interactive TUI** | ❌ CLI only | ✅ Built-in keyboard-driven TUI + CLI |
+| **Multi-account switching** | ❌ Single active account (re-login to switch) | ✅ Saved aliases, isolated sessions & instant switching across **TUI + CLI + iOS** |
 | **Background download queue** | ❌ Single CLI invocation | ✅ Concurrent queue in TUI Downloads tab |
 | **Release package size** | ~25–27 MB compressed | ✅ **~2.7–4.3 MB** compressed (~9× smaller) |
 | **Memory model** | Go GC + ObjC runtime bridge heap | ✅ Zero-GC Rust + direct C-ABI shims (`O(1)` streaming RAM) |
@@ -92,7 +94,7 @@ While upstream Go [ipatool](https://github.com/majd/ipatool) has also been updat
 | **Purchased & delisted apps** | ✅ `list-purchases` (CLI) | ✅ Concurrent dual-storefront DAAP across **TUI Library tab + CLI (`purchases` / `list-purchases`) + iOS App** |
 | **Historical versions & Range resume** | ✅ Supported | ✅ Supported (`version list`, `--version-id`, TUI `v`, Range resume) |
 | **Wireless LAN QR OTA install** | ❌ Not available | ✅ Built-in single-port HTTP/HTTPS `itms-services://` server + terminal QR code (`ipatool install` / TUI `i`) |
-| **Native iOS app (No-JIT)** | ❌ Desktop CLI only | ✅ Standalone SwiftUI `ipatool-ios.ipa` (Unicorn-TCI, no jailbreak / no JIT, loopback OTA & TrollStore) |
+| **Native iOS app (No-jailbreak, No-JIT)** | ❌ Desktop CLI only | ✅ Standalone SwiftUI `ipatool-ios.ipa` (Unicorn-TCI, no jailbreak / no JIT, loopback OTA & TrollStore) |
 | **Credential storage** | Native OS keychain | ✅ Native OS keychain (macOS / Linux / Windows / iOS) |
 | **Reusable core library** | Go internal/pkg modules | ✅ Standalone async `ipatool-core` crate (`tokio` + `rustls`) |
 | **Scope** | Multi-platform packages (incl. macOS `.pkg`) + MCP | Lightweight TUI, CLI & no-JIT iOS app for iPhone, iPad, tvOS, and visionOS `.ipa` plus macOS `.pkg` |
@@ -108,7 +110,7 @@ While upstream Go [ipatool](https://github.com/majd/ipatool) has also been updat
 - **Zero-recompression IPA patching**: Injects purchase metadata (`iTunesMetadata.plist`) and SINF authorization data by copying compressed ZIP streams directly without re-deflating the app payload.
 - **Resilient downloads & sessions**: Packages stream into a `.partial` file. Network drops are retried automatically with HTTP `Range` resume, exponential backoff, and a fresh signed CDN URL when the old one expires. An interrupted download continues from the saved bytes when you run the same `ipatool download` again or press `r` in the TUI. Expired sessions are renewed automatically from stored credentials.
 - **Wireless LAN QR OTA install**: Spin up a local single-port HTTP/HTTPS `itms-services://` server and render a scannable QR code directly in `ratatui` (press `i` on a search result or a finished download) or via `ipatool install <app.ipa>` to install IPAs onto an iPhone/iPad over Wi-Fi without cables.
-- **Native No-JIT iOS app**: Self-contained SwiftUI client (`ipatool-ios.ipa`) powered by an embedded Unicorn-TCI interpreter — runs directly on iPhone and iPad with no jailbreak, no JIT, and no computer pairing, supporting multi-account switching & aliases, 5-platform search/download, historical downgrade, resumable downloads, and on-device loopback `127.0.0.1` OTA or TrollStore install.
+- **Native no-jailbreak, no-JIT iOS app**: Self-contained SwiftUI client (`ipatool-ios.ipa`) powered by an embedded Unicorn-TCI interpreter — once installed, runs standalone on iPhone and iPad with **no jailbreak and no JIT**, supporting multi-account switching & aliases, purchased & delisted Library, 5-platform search/download, historical downgrade, resumable downloads, and on-device loopback `127.0.0.1` OTA or TrollStore install.
 - **Script-friendly CLI & dynamic shell completions**: Structured `--format json` output, `--non-interactive` mode, and `ipatool completions <bash|zsh|fish>` with live tab-completion for saved account aliases and emails.
 
 ## Installation
@@ -168,7 +170,7 @@ Each release includes per-asset `.sha256` checksums and a unified `sha256.sum`.
 
 ### iOS App (No-JIT)
 
-Install `ipatool` directly on iPhone or iPad (~4.5 MB, English & Simplified Chinese) — **no jailbreak, no JIT, and no computer pairing required**:
+Install `ipatool` directly on iPhone or iPad (~4.5 MB, English & Simplified Chinese) — **no jailbreak, no JIT**, runs standalone on-device once installed:
 
 <p>
   <a href="https://altdirect.app/?url=https://github.com/Kosthi/ipatool-rs/releases/latest/download/altstore-source.json&amp;r=sidestore"><img src="https://img.shields.io/badge/Add%20to-SideStore-8E5FF5?style=for-the-badge" alt="Add to SideStore"></a>

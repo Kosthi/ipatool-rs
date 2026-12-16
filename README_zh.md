@@ -2,11 +2,11 @@
   <img src="media/logo.svg" alt="ipatool-rs logo" width="136">
 </p>
 
-<h1 align="center">ipatool-rs — Apple App Store 应用下载器（TUI · CLI · iOS 客户端）</h1>
+<h1 align="center">ipatool-rs — 全平台 App Store 下载与降级工具（TUI · CLI · iOS 客户端）</h1>
 
 <p align="center">
-  搜索、获取授权并下载 <strong>iOS、iPadOS、tvOS、visionOS（<code>.ipa</code>）与 macOS（<code>.pkg</code>）</strong>应用，支持<strong>历史旧版本</strong>与<strong>已购 / 下架应用</strong>找回。<br>
-  基于 Rust 构建的轻量级 <a href="https://github.com/majd/ipatool">ipatool</a> 替代方案，提供交互式 TUI、命令行工具、局域网扫码安装，以及<strong>免越狱免 JIT 的原生 iOS 客户端</strong>。
+  告别繁琐的终端命令与反复退出重登切账号。<br>
+  支持<strong>多账户秒切</strong>、<strong>已购与下架应用资料库</strong>、按 <code>v</code> 一键<strong>历史版本降级</strong>，覆盖 <strong>iOS、iPadOS、tvOS、visionOS（<code>.ipa</code>）与 macOS（<code>.pkg</code>）</strong>；提供轻量级 Rust 交互式 TUI / CLI、局域网扫码安装，以及<strong>免越狱、免 JIT 的原生 iOS 客户端</strong>。
 </p>
 
 <p align="center">
@@ -47,7 +47,7 @@
 # 1. 安装（macOS / Linux 推荐使用 Homebrew；Windows、Cargo 及一键脚本见下方安装章节）
 brew install Kosthi/tap/ipatool-rs
 
-# 2a. 启动交互式 TUI（一个界面完成登录、搜索、领免单授权与多任务下载）
+# 2a. 启动交互式 TUI（一个界面完成多账户秒切、已购资料库、历史降级与并发下载）
 ipatool
 
 # 2b. 或直接使用命令行模式
@@ -55,7 +55,7 @@ ipatool auth login --email your@apple.id
 ipatool download -b com.tencent.xin --purchase
 ```
 
-需要**将 iOS 应用降级到历史旧版本**？在 TUI 搜索结果上按 `v` 直接选择历史版本，或使用命令行：
+需要**降级历史旧版本或下载 macOS `.pkg`**？在 TUI 的搜索页或**资料库**上按 `v` 一键查看历史版本，按 `p` 切换 5 平台（`iphone` / `ipad` / `tvos` / `macos` / `visionos`），在账号页按 `Enter` 即可秒切不同地区 Apple ID；也可直接使用命令行：
 
 ```bash
 ipatool version list -b com.tencent.xin
@@ -73,9 +73,10 @@ ipatool download -b com.tencent.xin --version-id 865432100
 
 ### 典型使用场景
 
-- **iOS 应用旧版降级**：直接列出 Apple 服务器上的历史 `version-id` 并下载对应旧版 `.ipa`，彻底告别早已停更的旧版 iTunes 12.6.5。
+- **多区 Apple ID 秒切，告别反复退出重登**：为美区、日区、国区等账号设置易记别名（`us`、`jp` 等），在 TUI、CLI 与 iOS 客户端一键切换，各自会话完全隔离。
+- **iOS 与 macOS 应用旧版降级**：在 TUI 按 `v`（或命令行 `ipatool version list`）列出 Apple 服务器上的历史 `version-id` 并下载对应旧版 `.ipa` 或 macOS `.pkg`，彻底告别停更的旧版 iTunes 12.6.5。
 - **已购与下架应用找回**：在 CLI（`ipatool purchases`）、TUI **资料库（Library）** 或 iOS **已购**标签页中直接浏览账号名下完整已购记录（涵盖已在商店搜索下架的绝版应用），一键下载最新包或历史旧版本。
-- **交互式终端工作流**：在 TUI 中一站式浏览搜索结果、查看详情、获取免费应用许可并管理并发下载队列。
+- **桌面 TUI 工作流与 iPhone 原地安装**：在桌面 TUI 里管理并发下载与局域网扫码无线安装，或直接用免越狱、免 JIT 的原生 iOS 客户端在手机上原地下载、降级并安装。
 - **脚本自动化与 CI 流水线**：配合 `--format json` 与 `--non-interactive`，以极低资源开销接入自动化版本归档脚本。
 
 ### 与上游 `majd/ipatool` 对比
@@ -83,6 +84,7 @@ ipatool download -b com.tencent.xin --version-id 865432100
 | 维度 | [ipatool](https://github.com/majd/ipatool)（Go, v2.8+） | `ipatool-rs`（Rust） |
 |------|---------------------------------------------------------|----------------------|
 | **交互式终端界面（TUI）** | ❌ 仅命令行 | ✅ 内置全键盘驱动 TUI + CLI |
+| **多账户管理与秒切** | ❌ 单账户（切号需反复退出重登） | ✅ 别名管理、独立会话隔离，全端（**TUI + CLI + iOS**）秒切不中断下载 |
 | **后台并发下载队列** | ❌ 单次命令执行 | ✅ TUI 下载标签页多任务队列管理 |
 | **预编译发布包体积** | ~25–27 MB（压缩包） | ✅ **~2.7–4.3 MB**（压缩包，小约 9 倍） |
 | **内存模型与运行时** | Go GC + ObjC 运行时桥接堆 | ✅ 零 GC 原生 Rust + C-ABI 直调（流式 `O(1)` 内存） |
@@ -92,7 +94,7 @@ ipatool download -b com.tencent.xin --version-id 865432100
 | **已购与下架应用列表** | ✅ `list-purchases`（仅 CLI） | ✅ 双商店并发 DAAP，全端支持 **TUI 资料库 + CLI（`purchases` / `list-purchases`）+ iOS 客户端** |
 | **历史旧版本查询与断点续传** | ✅ 支持 | ✅ 支持（`version list`、`--version-id`、TUI 按 `v`、Range 续传） |
 | **局域网扫码无线安装（OTA）** | ❌ 不支持 | ✅ 内置单端口 HTTP/HTTPS `itms-services://` 服务与终端二维码（`ipatool install` / TUI 按 `i`） |
-| **免 JIT 原生 iOS 客户端** | ❌ 仅桌面端 CLI | ✅ 独立 SwiftUI `ipatool-ios.ipa`（Unicorn-TCI 免越狱免 JIT，支持回环 OTA 与 TrollStore） |
+| **免越狱免 JIT 原生 iOS 客户端** | ❌ 仅桌面端 CLI | ✅ 独立 SwiftUI `ipatool-ios.ipa`（Unicorn-TCI 免越狱免 JIT，支持回环 OTA 与 TrollStore） |
 | **凭证安全存储** | 原生系统钥匙串 | ✅ 原生系统钥匙串（macOS / Linux / Windows / iOS） |
 | **可复用核心库** | Go 仓库内部包 | ✅ 独立的异步 `ipatool-core` Crate（`tokio` + `rustls`） |
 | **功能定位** | 多平台包（含 macOS `.pkg`）+ MCP | 轻量级 TUI、CLI 与免 JIT iOS 客户端，支持 iPhone、iPad、tvOS、visionOS `.ipa` 与 macOS `.pkg` |
@@ -108,7 +110,7 @@ ipatool download -b com.tencent.xin --version-id 865432100
 - **零重压缩 IPA 修补**：注入购买元数据（`iTunesMetadata.plist`）与 `SC_Info/*.sinf` 授权信息时直接透传原始 ZIP 压缩流，不对数 GB 应用主体做二次解压重编码。
 - **稳健的下载与会话恢复**：应用包先流式写入 `.partial` 文件；网络中断时自动通过 HTTP `Range` 断点续传，配合指数退避重试，并在签名 CDN 链接过期时自动换取新链接。下载中断后，再次运行相同的 `ipatool download` 命令或在 TUI 中按 `r`，即可从已保存的进度继续；过期会话会使用已存凭证自动续期。
 - **局域网二维码无线安装（OTA）**：内置单端口 HTTP+HTTPS 自签名 `itms-services://` 服务，在 TUI 搜索结果或下载完成项上按 `i` 或运行 `ipatool install <app.ipa>` 即可直接在终端渲染二维码，iPhone / iPad 相机一扫即可隔空无线安装（引导页支持中英双语自动识别与切换）。
-- **免 JIT 原生 iOS 客户端**：基于内嵌 Unicorn-TCI 解释器的自包含 SwiftUI 客户端（`ipatool-ios.ipa`），无需越狱、无需开启 JIT、无需电脑配对即可直接在 iPhone / iPad 上运行，支持多账户切换与别名管理、5 平台搜索与下载、历史旧版降级、断点续传，以及本机 `127.0.0.1` 回环 OTA 或 TrollStore 一键安装。
+- **免越狱免 JIT 原生 iOS 客户端**：基于内嵌 Unicorn-TCI 解释器的自包含 SwiftUI 客户端（`ipatool-ios.ipa`），**无需越狱、无需开启 JIT**，安装后日常即可独立在 iPhone / iPad 上运行，支持多账户切换与别名管理、已购与下架资料库、5 平台搜索与下载、历史旧版降级、断点续传，以及本机 `127.0.0.1` 回环 OTA 或 TrollStore 一键安装。
 - **自动化友好与动态 Shell 补全**：内置 `--format json` 结构化输出、`--non-interactive` 无交互模式，以及 `ipatool completions <bash|zsh|fish>` 动态补全已保存的账号别名与邮箱。
 
 ## 安装
@@ -168,7 +170,7 @@ mise use -g "ubi:Kosthi/ipatool-rs[exe=ipatool]"
 
 ### iOS 客户端（免 JIT）
 
-直接在 iPhone / iPad 上安装 `ipatool`（约 4.5 MB，内置中英双语），**无需越狱、无需 JIT、无需电脑配对**：
+直接在 iPhone / iPad 上安装 `ipatool`（约 4.5 MB，内置中英双语）——**无需越狱、无需 JIT**，安装后日常即可独立在手机上完成登录、下载、降级与安装：
 
 <p>
   <a href="https://altdirect.app/?url=https://github.com/Kosthi/ipatool-rs/releases/latest/download/altstore-source.json&amp;r=sidestore"><img src="https://img.shields.io/badge/%E4%B8%80%E9%94%AE%E6%B7%BB%E5%8A%A0-SideStore-8E5FF5?style=for-the-badge" alt="一键添加到 SideStore"></a>
