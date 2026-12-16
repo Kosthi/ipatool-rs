@@ -1197,20 +1197,21 @@ public func FfiConverterTypeFfiOtaEventCallback_lift(_ handle: UInt64) throws ->
 
 
 /**
- * Handle controlling a running loopback `OtaServer`.
+ * Handle controlling one registered IPA route on the shared loopback `OtaServer`.
  */
 public protocol FfiOtaServerHandleProtocol: AnyObject, Sendable {
     
     func info()  -> FfiOtaSessionInfo
     
     /**
-     * Signals graceful shutdown and awaits completion of any in-flight HTTP/TLS transfers.
+     * Unregisters this IPA route immediately without interrupting other concurrent OTA sessions;
+     * gracefully shuts down the shared loopback listener once the last route is removed.
      */
     func shutdown() async 
     
 }
 /**
- * Handle controlling a running loopback `OtaServer`.
+ * Handle controlling one registered IPA route on the shared loopback `OtaServer`.
  */
 open class FfiOtaServerHandle: FfiOtaServerHandleProtocol, @unchecked Sendable {
     fileprivate let handle: UInt64
@@ -1275,7 +1276,8 @@ open func info() -> FfiOtaSessionInfo  {
 }
     
     /**
-     * Signals graceful shutdown and awaits completion of any in-flight HTTP/TLS transfers.
+     * Unregisters this IPA route immediately without interrupting other concurrent OTA sessions;
+     * gracefully shuts down the shared loopback listener once the last route is removed.
      */
 open func shutdown()async   {
     return
@@ -3920,7 +3922,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_ipatool_ffi_checksum_method_ffiotaserverhandle_info() != 13876) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_ipatool_ffi_checksum_method_ffiotaserverhandle_shutdown() != 48967) {
+    if (uniffi_ipatool_ffi_checksum_method_ffiotaserverhandle_shutdown() != 54744) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ipatool_ffi_checksum_constructor_ipatoolcore_new() != 8762) {

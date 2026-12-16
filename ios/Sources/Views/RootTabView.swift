@@ -36,7 +36,7 @@ struct RootTabView: View {
             ToastBannerOverlay(toast: store.toast)
         }
         .sheet(isPresented: $otaManager.showCaGuideSheet) {
-            CaTrustGuideSheet(sessionState: otaManager.sessionState)
+            CaTrustGuideSheet(sessionState: otaManager.caGuideSessionState)
                 .environmentObject(otaManager)
         }
         .alert(

@@ -1,8 +1,10 @@
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io::SeekFrom;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -110,11 +112,21 @@ impl OtaSessionInfo {
     }
 }
 
-#[derive(Debug)]
 pub struct OtaServer {
     info: OtaSessionInfo,
+    shared: Arc<ServerState>,
     stop: CancellationToken,
     stopped: CancellationToken,
+}
+
+impl std::fmt::Debug for OtaServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OtaServer")
+            .field("info", &self.info)
+            .field("route_count", &self.route_count())
+            .field("stopped", &self.is_stopped())
+            .finish()
+    }
 }
 
 impl OtaServer {
@@ -159,51 +171,28 @@ impl OtaServer {
         let (listener, v6_loopback_listener) = bind_listeners(bind_ip, config.port).await?;
         let local_port = listener.local_addr()?.port();
 
-        let token = if config.deterministic_token {
-            deterministic_session_token(ca.fingerprint_sha256(), &metadata.bundle_id)
-        } else {
-            generate_session_token()?
-        };
         let default_authority = format_authority(&host, local_port);
-
-        let landing_url = format!("http://{default_authority}/{token}");
-        let ca_cert_url = format!("http://{default_authority}/{token}/ca.cer");
-        let manifest_url = format!("https://{default_authority}/{token}/manifest.plist");
-        let ipa_url = format!("https://{default_authority}/{token}/app.ipa");
-        let itms_url = build_itms_services_url(&manifest_url);
-
         let ca_der = Bytes::from(ca.ca_der().to_vec());
         let ca_fingerprint = ca.fingerprint_sha256().to_string();
 
-        let (event_tx, event_rx) = mpsc::unbounded_channel();
-
-        let info = OtaSessionInfo {
-            metadata: metadata.clone(),
+        let shared = Arc::new(ServerState {
             host,
             interface,
             candidates,
-            port: local_port,
-            token: token.clone(),
-            landing_url,
-            ca_cert_url,
-            manifest_url,
-            ipa_url,
-            itms_url,
-            ca_fingerprint: ca_fingerprint.clone(),
-        };
-
-        let shared = Arc::new(ServerState {
-            ipa_path: config.ipa_path,
-            metadata,
-            file_size: info.metadata.file_size,
             default_authority,
             local_port,
-            token,
             ca_der,
             ca_fingerprint,
-            event_tx,
-            tracker: Mutex::new(TransferTracker::default()),
+            next_route_id: AtomicU64::new(1),
+            routes: RwLock::new(HashMap::new()),
         });
+
+        let (info, _route_id, event_rx) = register_route_on_state(
+            &shared,
+            config.ipa_path,
+            metadata,
+            config.deterministic_token,
+        )?;
 
         let stop = CancellationToken::new();
         let stopped = CancellationToken::new();
@@ -211,7 +200,7 @@ impl OtaServer {
             listener,
             v6_loopback_listener,
             tls_acceptor,
-            shared,
+            Arc::clone(&shared),
             stop.clone(),
             stopped.clone(),
         ));
@@ -219,6 +208,7 @@ impl OtaServer {
         Ok((
             Self {
                 info,
+                shared,
                 stop,
                 stopped,
             },
@@ -228,6 +218,39 @@ impl OtaServer {
 
     pub fn info(&self) -> &OtaSessionInfo {
         &self.info
+    }
+
+    /// Registers an additional IPA route on this running server (sharing the same port and TLS
+    /// listener) so multiple concurrent iOS `appstored` installations run without restarting or
+    /// blocking on previous transfers. Returns `(session_info, route_id, event_rx)`.
+    pub fn register_ipa(
+        &self,
+        ipa_path: PathBuf,
+        deterministic_token: bool,
+    ) -> Result<(OtaSessionInfo, u64, UnboundedReceiver<OtaEvent>), IpaError> {
+        let metadata = inspect_ipa(&ipa_path)?;
+        register_route_on_state(&self.shared, ipa_path, metadata, deterministic_token)
+    }
+
+    /// Returns the `route_id` of the initial route created by `OtaServer::start`.
+    pub fn initial_route_id(&self) -> u64 {
+        1
+    }
+
+    /// Removes the route for `token` only if its `route_id` still matches (preventing a stale
+    /// handle from removing a newer registration for the same bundle ID). Returns `true` if any
+    /// routes remain registered on the server.
+    pub fn unregister_route(&self, token: &str, route_id: u64) -> bool {
+        let mut routes = self.shared.routes.write().unwrap();
+        if routes.get(token).is_some_and(|r| r.route_id == route_id) {
+            routes.remove(token);
+        }
+        !routes.is_empty()
+    }
+
+    /// Returns the number of active IPA routes registered on this server.
+    pub fn route_count(&self) -> usize {
+        self.shared.routes.read().unwrap().len()
     }
 
     /// Stops accepting connections and gracefully stops the open ones in the background:
@@ -254,16 +277,77 @@ impl Drop for OtaServer {
 }
 
 struct ServerState {
+    host: String,
+    interface: Option<String>,
+    candidates: Vec<LanCandidate>,
+    default_authority: String,
+    local_port: u16,
+    ca_der: Bytes,
+    ca_fingerprint: String,
+    next_route_id: AtomicU64,
+    routes: RwLock<HashMap<String, Arc<RouteState>>>,
+}
+
+struct RouteState {
+    route_id: u64,
     ipa_path: PathBuf,
     metadata: IpaMetadata,
     file_size: u64,
-    default_authority: String,
-    local_port: u16,
     token: String,
-    ca_der: Bytes,
-    ca_fingerprint: String,
     event_tx: UnboundedSender<OtaEvent>,
     tracker: Mutex<TransferTracker>,
+}
+
+fn register_route_on_state(
+    shared: &ServerState,
+    ipa_path: PathBuf,
+    metadata: IpaMetadata,
+    deterministic_token: bool,
+) -> Result<(OtaSessionInfo, u64, UnboundedReceiver<OtaEvent>), IpaError> {
+    let token = if deterministic_token {
+        deterministic_session_token(&shared.ca_fingerprint, &metadata.bundle_id)
+    } else {
+        generate_session_token()?
+    };
+
+    let authority = &shared.default_authority;
+    let landing_url = format!("http://{authority}/{token}");
+    let ca_cert_url = format!("http://{authority}/{token}/ca.cer");
+    let manifest_url = format!("https://{authority}/{token}/manifest.plist");
+    let ipa_url = format!("https://{authority}/{token}/app.ipa");
+    let itms_url = build_itms_services_url(&manifest_url);
+
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let file_size = metadata.file_size;
+    let route_id = shared.next_route_id.fetch_add(1, Ordering::Relaxed);
+
+    let info = OtaSessionInfo {
+        metadata: metadata.clone(),
+        host: shared.host.clone(),
+        interface: shared.interface.clone(),
+        candidates: shared.candidates.clone(),
+        port: shared.local_port,
+        token: token.clone(),
+        landing_url,
+        ca_cert_url,
+        manifest_url,
+        ipa_url,
+        itms_url,
+        ca_fingerprint: shared.ca_fingerprint.clone(),
+    };
+
+    let route = Arc::new(RouteState {
+        route_id,
+        ipa_path,
+        metadata,
+        file_size,
+        token: token.clone(),
+        event_tx,
+        tracker: Mutex::new(TransferTracker::default()),
+    });
+    shared.routes.write().unwrap().insert(token, route);
+
+    Ok((info, route_id, event_rx))
 }
 
 #[derive(Default)]
@@ -472,8 +556,14 @@ async fn handle_http_request(
     let path = req.uri().path();
     let method = req.method().clone();
 
-    let prefix = format!("/{}", state.token);
-    let Some(subpath) = path.strip_prefix(&prefix) else {
+    let Some(trimmed) = path.strip_prefix('/') else {
+        return Ok(not_found_response());
+    };
+    let (req_token, subpath) = match trimmed.find('/') {
+        Some(idx) => (&trimmed[..idx], &trimmed[idx..]),
+        None => (trimmed, ""),
+    };
+    let Some(route) = state.routes.read().unwrap().get(req_token).cloned() else {
         return Ok(not_found_response());
     };
 
@@ -482,7 +572,7 @@ async fn handle_http_request(
     match (&method, subpath) {
         (&Method::GET | &Method::HEAD, "" | "/") => {
             if !is_head {
-                let _ = state.event_tx.send(OtaEvent::LandingVisited);
+                let _ = route.event_tx.send(OtaEvent::LandingVisited);
             }
 
             let accept_lang = req
@@ -491,13 +581,13 @@ async fn handle_http_request(
                 .and_then(|v| v.to_str().ok());
             let lang = detect_landing_lang(accept_lang);
             let authority = resolve_request_authority(&req, &state);
-            let token = &state.token;
+            let token = &route.token;
             let https_ping_url = format!("https://{authority}/{token}/ping");
             let manifest_url = format!("https://{authority}/{token}/manifest.plist");
             let itms_url = build_itms_services_url(&manifest_url);
             let ca_cert_rel_path = format!("/{token}/ca.cer");
             let html = render_landing_html(&LandingPageParams {
-                meta: &state.metadata,
+                meta: &route.metadata,
                 https_ping_url: &https_ping_url,
                 ca_cert_url: &ca_cert_rel_path,
                 itms_url: &itms_url,
@@ -521,7 +611,7 @@ async fn handle_http_request(
         }
         (&Method::GET | &Method::HEAD, "/ca.cer") => {
             if !is_head {
-                let _ = state.event_tx.send(OtaEvent::CaDownloaded);
+                let _ = route.event_tx.send(OtaEvent::CaDownloaded);
             }
             Ok(Response::builder()
                 .status(StatusCode::OK)
@@ -548,7 +638,7 @@ async fn handle_http_request(
             .unwrap()),
         (&Method::GET | &Method::HEAD, "/ping") => {
             if is_tls && !is_head {
-                let _ = state.event_tx.send(OtaEvent::HttpsVerified);
+                let _ = route.event_tx.send(OtaEvent::HttpsVerified);
             }
             Ok(Response::builder()
                 .status(StatusCode::OK)
@@ -564,10 +654,10 @@ async fn handle_http_request(
                 .unwrap())
         }
         (&Method::GET | &Method::HEAD, "/manifest.plist") => {
-            let _ = state.event_tx.send(OtaEvent::ManifestRequested);
+            let _ = route.event_tx.send(OtaEvent::ManifestRequested);
             let authority = resolve_request_authority(&req, &state);
-            let ipa_url = format!("https://{authority}/{}/app.ipa", state.token);
-            let Ok(xml) = build_manifest_plist(&ipa_url, &state.metadata) else {
+            let ipa_url = format!("https://{authority}/{}/app.ipa", route.token);
+            let Ok(xml) = build_manifest_plist(&ipa_url, &route.metadata) else {
                 return Ok(Response::builder()
                     .status(StatusCode::INTERNAL_SERVER_ERROR)
                     .body(empty_body())
@@ -589,16 +679,16 @@ async fn handle_http_request(
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "application/octet-stream")
             .header(ACCEPT_RANGES, "bytes")
-            .header(CONTENT_LENGTH, state.file_size)
+            .header(CONTENT_LENGTH, route.file_size)
             .body(empty_body())
             .unwrap()),
-        (&Method::GET, "/app.ipa") => Ok(serve_ipa_stream(&req, state).await),
+        (&Method::GET, "/app.ipa") => Ok(serve_ipa_stream(&req, route).await),
         _ => Ok(not_found_response()),
     }
 }
 
-async fn serve_ipa_stream(req: &Request<Incoming>, state: Arc<ServerState>) -> Response<OtaBody> {
-    let total = state.file_size;
+async fn serve_ipa_stream(req: &Request<Incoming>, route: Arc<RouteState>) -> Response<OtaBody> {
+    let total = route.file_size;
     let range_header = req.headers().get(RANGE).and_then(|v| v.to_str().ok());
     let (status, start, end, is_partial, is_resume_to_eof) =
         match range_header.and_then(|h| parse_byte_range(h, total)) {
@@ -623,7 +713,7 @@ async fn serve_ipa_stream(req: &Request<Incoming>, state: Arc<ServerState>) -> R
             None => (StatusCode::OK, 0, total - 1, false, false),
         };
 
-    let mut file = match tokio::fs::File::open(&state.ipa_path).await {
+    let mut file = match tokio::fs::File::open(&route.ipa_path).await {
         Ok(f) => f,
         Err(_) => {
             return Response::builder()
@@ -643,7 +733,7 @@ async fn serve_ipa_stream(req: &Request<Incoming>, state: Arc<ServerState>) -> R
     let length = end - start + 1;
 
     {
-        let mut tracker = state.tracker.lock().unwrap();
+        let mut tracker = route.tracker.lock().unwrap();
         if tracker.completed && start == 0 {
             *tracker = TransferTracker::default();
         }
@@ -658,7 +748,7 @@ async fn serve_ipa_stream(req: &Request<Incoming>, state: Arc<ServerState>) -> R
         }
         if tracker.started_at.is_none() {
             tracker.started_at = Some(Instant::now());
-            let _ = state.event_tx.send(OtaEvent::TransferStarted { total });
+            let _ = route.event_tx.send(OtaEvent::TransferStarted { total });
         }
     }
 
@@ -666,7 +756,7 @@ async fn serve_ipa_stream(req: &Request<Incoming>, state: Arc<ServerState>) -> R
         file,
         remaining: length,
         current_offset: start,
-        server_state: state,
+        route_state: route,
     };
 
     let byte_stream = stream::unfold(stream_state, |mut st| async move {
@@ -682,7 +772,7 @@ async fn serve_ipa_stream(req: &Request<Incoming>, state: Arc<ServerState>) -> R
                 st.remaining -= n as u64;
                 st.current_offset += n as u64;
                 record_chunk_progress(
-                    &st.server_state,
+                    &st.route_state,
                     n as u64,
                     st.current_offset,
                     st.remaining == 0,
@@ -711,16 +801,16 @@ struct StreamReadState {
     file: tokio::fs::File,
     remaining: u64,
     current_offset: u64,
-    server_state: Arc<ServerState>,
+    route_state: Arc<RouteState>,
 }
 
 fn record_chunk_progress(
-    state: &ServerState,
+    route: &RouteState,
     chunk_len: u64,
     new_offset: u64,
     stream_finished: bool,
 ) {
-    let mut tracker = state.tracker.lock().unwrap();
+    let mut tracker = route.tracker.lock().unwrap();
     tracker.bytes_transferred_in_session = tracker
         .bytes_transferred_in_session
         .saturating_add(chunk_len);
@@ -744,17 +834,17 @@ fn record_chunk_progress(
 
     if should_emit_progress {
         tracker.last_emit = Some(now);
-        let _ = state.event_tx.send(OtaEvent::TransferProgress {
-            sent: tracker.covered_bytes().min(state.file_size),
-            total: state.file_size,
+        let _ = route.event_tx.send(OtaEvent::TransferProgress {
+            sent: tracker.covered_bytes().min(route.file_size),
+            total: route.file_size,
             bytes_per_sec,
         });
     }
 
-    if !tracker.completed && tracker.covers_all(state.file_size) {
+    if !tracker.completed && tracker.covers_all(route.file_size) {
         tracker.completed = true;
-        let _ = state.event_tx.send(OtaEvent::TransferComplete {
-            total: state.file_size,
+        let _ = route.event_tx.send(OtaEvent::TransferComplete {
+            total: route.file_size,
         });
     }
 }

@@ -159,6 +159,7 @@ pub struct IpatoolCore {
     pending_sap: Mutex<Option<PendingSapSession>>,
     registry: Mutex<DownloadRegistry>,
     inflight_downloads: InflightDownloads,
+    local_ota_server: Arc<tokio::sync::Mutex<Option<Arc<OtaServer>>>>,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -218,6 +219,7 @@ impl IpatoolCore {
             pending_sap: Mutex::new(None),
             registry: Mutex::new(registry),
             inflight_downloads: Mutex::new(HashMap::new()),
+            local_ota_server: Arc::new(tokio::sync::Mutex::new(None)),
         });
 
         if let Some(initial_id) = core.account_store.active_account_id() {
@@ -1226,27 +1228,48 @@ impl IpatoolCore {
                 });
             }
 
-            let (host, bind_ip) = resolve_local_ota_host();
-            let config = OtaServerConfig {
-                ipa_path: path,
-                ca_dir: self.ota_ca_dir.clone(),
-                host: Some(host),
-                bind_ip,
-                port,
-                deterministic_token: true,
+            let (server, info, route_id, mut event_rx) = {
+                let mut shared = self.local_ota_server.lock().await;
+                let reusable = shared.as_ref().filter(|srv| {
+                    !srv.is_stopped()
+                        && match port {
+                            None | Some(0) => true,
+                            Some(p) => srv.info().port == p,
+                        }
+                });
+                if let Some(existing) = reusable.cloned() {
+                    let (info, route_id, rx) = existing.register_ipa(path, true)?;
+                    (existing, info, route_id, rx)
+                } else {
+                    let (host, bind_ip) = resolve_local_ota_host();
+                    let config = OtaServerConfig {
+                        ipa_path: path,
+                        ca_dir: self.ota_ca_dir.clone(),
+                        host: Some(host),
+                        bind_ip,
+                        port,
+                        deterministic_token: true,
+                    };
+
+                    let (started, rx) = match OtaServer::start(config.clone()).await {
+                        Ok(pair) => pair,
+                        // If a persisted explicit port is now held by another process, fall back to
+                        // the default preferred port / OS-assigned ephemeral port instead of failing.
+                        Err(_) if port.is_some_and(|p| p != 0) => {
+                            let mut fallback = config;
+                            fallback.port = None;
+                            OtaServer::start(fallback).await?
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
+                    let info = started.info().clone();
+                    let route_id = started.initial_route_id();
+                    let arc_srv = Arc::new(started);
+                    *shared = Some(Arc::clone(&arc_srv));
+                    (arc_srv, info, route_id, rx)
+                }
             };
 
-            let (server, mut event_rx) = match OtaServer::start(config.clone()).await {
-                Ok(started) => started,
-                // If a persisted explicit port is now held by another process, fall back to the
-                // default preferred port / OS-assigned ephemeral port instead of failing install.
-                Err(_) if port.is_some_and(|p| p != 0) => {
-                    let mut fallback = config;
-                    fallback.port = None;
-                    OtaServer::start(fallback).await?
-                }
-                Err(e) => return Err(e.into()),
-            };
             if let Some(cb) = listener {
                 tokio::spawn(async move {
                     while let Some(ev) = event_rx.recv().await {
@@ -1255,7 +1278,12 @@ impl IpatoolCore {
                 });
             }
 
-            Ok(FfiOtaServerHandle::new(server))
+            Ok(FfiOtaServerHandle::new(
+                server,
+                &info,
+                route_id,
+                Arc::clone(&self.local_ota_server),
+            ))
         })
         .await
     }
@@ -1705,6 +1733,14 @@ mod tests {
     }
 
     fn write_sample_ipa(path: &Path, supported_platform: Option<&str>) {
+        write_sample_ipa_with_bundle_id(path, "com.example.loopback", supported_platform);
+    }
+
+    fn write_sample_ipa_with_bundle_id(
+        path: &Path,
+        bundle_id: &str,
+        supported_platform: Option<&str>,
+    ) {
         let file = std::fs::File::create(path).unwrap();
         let mut zip = zip::ZipWriter::new(file);
         let opts = zip::write::SimpleFileOptions::default()
@@ -1713,7 +1749,7 @@ mod tests {
         let mut info = plist::Dictionary::new();
         info.insert(
             "CFBundleIdentifier".into(),
-            plist::Value::String("com.example.loopback".into()),
+            plist::Value::String(bundle_id.into()),
         );
         info.insert(
             "CFBundleShortVersionString".into(),
@@ -1889,7 +1925,41 @@ mod tests {
             assert!(v6_resp.status().is_success());
         }
 
+        // Register a second IPA concurrently on the exact same shared loopback server without
+        // restarting or interrupting the first IPA's route.
+        let ipa_path_b = root.join("second_app.ipa");
+        write_sample_ipa_with_bundle_id(&ipa_path_b, "com.example.second", Some("iPhoneOS"));
+        let handle_b = Arc::clone(&core)
+            .start_local_ota(ipa_path_b.to_string_lossy().into_owned(), Some(0), None)
+            .await
+            .expect("register second concurrent IPA on shared OTA server");
+        let info_b = handle_b.info();
+        assert_eq!(info_b.port, info.port);
+        assert_ne!(info_b.token, info.token);
+
+        // Both routes serve simultaneously; shutting down route A leaves route B live.
+        let manifest_b = https_client
+            .head(&info_b.manifest_url)
+            .send()
+            .await
+            .expect("HEAD second manifest_url");
+        assert!(manifest_b.status().is_success());
+
         handle.shutdown().await;
+        let removed_a = https_client
+            .head(&info.manifest_url)
+            .send()
+            .await
+            .expect("HEAD removed first manifest_url");
+        assert_eq!(removed_a.status(), reqwest::StatusCode::NOT_FOUND);
+        let still_live_b = https_client
+            .head(&info_b.manifest_url)
+            .send()
+            .await
+            .expect("HEAD still-live second manifest_url");
+        assert!(still_live_b.status().is_success());
+
+        handle_b.shutdown().await;
 
         // Restarting local OTA for the same IPA must reproduce the exact same token so iOS
         // `appstored` retries reconnect seamlessly after a mid-install force-kill.

@@ -28,10 +28,12 @@ struct DownloadsTabView: View {
                     List {
                         if otaManager.hasActiveSession {
                             Section(L10n.tr("downloads.ota.section")) {
-                                OtaSessionStatusCard(
-                                    sessionState: otaManager.sessionState,
-                                    otaManager: otaManager
-                                )
+                                ForEach(otaManager.sessions) { session in
+                                    OtaSessionStatusCard(
+                                        sessionState: session,
+                                        otaManager: otaManager
+                                    )
+                                }
                             }
                         }
 
@@ -290,14 +292,11 @@ private struct OtaSessionStatusCard: View {
             HStack {
                 Image(systemName: statusIcon)
                     .foregroundColor(statusColor)
-                Text(
-                    sessionState.activeSession.map { "\($0.displayName) (v\($0.bundleVersion))" }
-                        ?? L10n.tr("downloads.ota.default_title")
-                )
-                .font(.subheadline.weight(.semibold))
+                Text(sessionState.displayTitle)
+                    .font(.subheadline.weight(.semibold))
                 Spacer()
                 Button(L10n.tr("common.close")) {
-                    otaManager.stopSession()
+                    otaManager.stopSession(id: sessionState.id)
                 }
                 .font(.caption)
                 .buttonStyle(.bordered)
@@ -318,7 +317,7 @@ private struct OtaSessionStatusCard: View {
                     .font(.caption)
                     .foregroundColor(.orange)
                 Button(L10n.tr("downloads.ota.open_ca_guide_button")) {
-                    otaManager.showCaGuideSheet = true
+                    otaManager.openCaGuide(for: sessionState.id)
                 }
                 .font(.caption.weight(.semibold))
                 .buttonStyle(.borderedProminent)
@@ -328,7 +327,7 @@ private struct OtaSessionStatusCard: View {
                     .foregroundColor(.secondary)
                 AdaptivePairStack(spacing: 8) {
                     Button(L10n.tr("downloads.ota.retrigger_button")) {
-                        otaManager.retriggerSystemPrompt()
+                        otaManager.retriggerSystemPrompt(for: sessionState.id)
                     }
                     .font(.caption.weight(.medium))
                     .lineLimit(1)
@@ -336,7 +335,7 @@ private struct OtaSessionStatusCard: View {
                     .controlSize(.small)
                 } second: {
                     Button(L10n.tr("downloads.ota.ca_guide_short_button")) {
-                        otaManager.showCaGuideSheet = true
+                        otaManager.openCaGuide(for: sessionState.id)
                     }
                     .font(.caption)
                     .lineLimit(1)
@@ -367,7 +366,7 @@ private struct OtaSessionStatusCard: View {
                     .foregroundColor(.red)
                 if sessionState.activeSession != nil {
                     Button(L10n.tr("downloads.ota.ca_guide_short_button")) {
-                        otaManager.showCaGuideSheet = true
+                        otaManager.openCaGuide(for: sessionState.id)
                     }
                     .font(.caption)
                     .lineLimit(1)

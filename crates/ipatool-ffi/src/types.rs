@@ -465,19 +465,36 @@ pub trait FfiOtaEventCallback: Send + Sync {
     fn on_event(&self, event: FfiOtaEvent);
 }
 
-/// Handle controlling a running loopback `OtaServer`.
+struct OtaHandleSlot {
+    server: Arc<OtaServer>,
+    token: String,
+    route_id: u64,
+    shared_server: Arc<Mutex<Option<Arc<OtaServer>>>>,
+}
+
+/// Handle controlling one registered IPA route on the shared loopback `OtaServer`.
 #[derive(uniffi::Object)]
 pub struct FfiOtaServerHandle {
     info: FfiOtaSessionInfo,
-    server: Mutex<Option<OtaServer>>,
+    slot: Mutex<Option<OtaHandleSlot>>,
 }
 
 impl FfiOtaServerHandle {
-    pub(crate) fn new(server: OtaServer) -> Arc<Self> {
-        let info = FfiOtaSessionInfo::from(server.info());
+    pub(crate) fn new(
+        server: Arc<OtaServer>,
+        info: &OtaSessionInfo,
+        route_id: u64,
+        shared_server: Arc<Mutex<Option<Arc<OtaServer>>>>,
+    ) -> Arc<Self> {
+        let ffi_info = FfiOtaSessionInfo::from(info);
         Arc::new(Self {
-            info,
-            server: Mutex::new(Some(server)),
+            slot: Mutex::new(Some(OtaHandleSlot {
+                server,
+                token: ffi_info.token.clone(),
+                route_id,
+                shared_server,
+            })),
+            info: ffi_info,
         })
     }
 }
@@ -488,13 +505,31 @@ impl FfiOtaServerHandle {
         self.info.clone()
     }
 
-    /// Signals graceful shutdown and awaits completion of any in-flight HTTP/TLS transfers.
+    /// Unregisters this IPA route immediately without interrupting other concurrent OTA sessions;
+    /// gracefully shuts down the shared loopback listener once the last route is removed.
     pub async fn shutdown(&self) {
-        let taken = self.server.lock().await.take();
-        if let Some(srv) = taken {
+        let taken = self.slot.lock().await.take();
+        if let Some(slot) = taken {
             let _ = crate::run_on_tokio(async move {
-                srv.shutdown();
-                srv.stopped().await;
+                let server_to_stop = {
+                    let mut shared = slot.shared_server.lock().await;
+                    let has_remaining = slot.server.unregister_route(&slot.token, slot.route_id);
+                    if !has_remaining {
+                        if shared
+                            .as_ref()
+                            .is_some_and(|cur| Arc::ptr_eq(cur, &slot.server))
+                        {
+                            *shared = None;
+                        }
+                        Some(slot.server)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(srv) = server_to_stop {
+                    srv.shutdown();
+                    srv.stopped().await;
+                }
                 Ok(())
             })
             .await;
