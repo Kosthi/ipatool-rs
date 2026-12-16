@@ -5,6 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-16
+
+**Your all-in-one App Store downloader & downgrader — on desktop and right on your iPhone.**
+
+No more tedious terminal commands or endlessly signing out and back in to switch accounts. In just a few keystrokes inside `ipatool` TUI, jump between Apple IDs, browse purchased apps, press **`v`** for version history, and download or downgrade any iOS or **macOS `.pkg` app** (now cleanly decrypted!). Or **grab any app and install straight on-device** with our native iOS app — **no jailbreak, no JIT**.
+
+### 🚀 Features
+
+- **accounts:** add multi-account switching across core, CLI, TUI, and iOS with aliases, isolated sessions, uninterrupted downloads, and automatic v0.4.0 migration ([#36](https://github.com/Kosthi/ipatool-rs/pull/36))
+- **library:** support purchased and delisted apps via Apple DAAP across mobile and Mac storefronts — TUI & iOS Library tabs, `ipatool purchases`, and `-b` fallback ([#39](https://github.com/Kosthi/ipatool-rs/pull/39))
+- **tui:** add one-key version history picker (`v`) on Search & Library to inspect versions (`m`/`Space`), filter (`/`), and download or QR-install (`i`) older builds ([#37](https://github.com/Kosthi/ipatool-rs/pull/37))
+- **purchase:** add opt-in `--accept-terms` flag to accept pending App Store terms updates ([#34](https://github.com/Kosthi/ipatool-rs/pull/34) — special thanks to [@Lucifer7535](https://github.com/Lucifer7535)!)
+
+### 🐛 Bug Fixes
+
+- **macos:** fix Mac App Store `.pkg` decryption end-to-end with Unicorn TB chaining and hardened progress UI ([#41](https://github.com/Kosthi/ipatool-rs/pull/41))
+- **core:** send `Content-Length` on DAAP POSTs to fix Akamai `411` errors and preserve Apple dialog explanations ([#40](https://github.com/Kosthi/ipatool-rs/pull/40))
+- **tui:** persist download history across restarts, resume `.partial` files in place, and restore purchase error prefixes ([#40](https://github.com/Kosthi/ipatool-rs/pull/40))
+- **ios:** render real app icons from DAAP artwork URLs across Library, App Detail, and downloads ([#40](https://github.com/Kosthi/ipatool-rs/pull/40))
+
+### ⚡ Performance
+
+- **ios:** isolate per-task download & OTA progress, move cache scans off `@MainActor`, cache decoded artwork, and use 256 KiB buffered writes for smoother scrolling
+
+### 📚 Documentation
+
+- highlight 5-platform support and no-JIT iOS app in READMEs; add PR template and AI contribution guidelines
+
 ## [0.4.0] - 2026-12-15
 
 ### 🚀 Features
@@ -165,6 +193,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - add installable release artifacts
 - add CI and release workflows
 - add commit convention and changelog tooling
+[0.5.0]: https://github.com/Kosthi/ipatool-rs/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/Kosthi/ipatool-rs/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/Kosthi/ipatool-rs/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Kosthi/ipatool-rs/compare/v0.2.0...v0.3.0
