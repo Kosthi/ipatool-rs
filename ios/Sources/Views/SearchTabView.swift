@@ -56,10 +56,11 @@ struct SearchTabView: View {
                         emptyPlaceholder
                     } else {
                         List(results, id: \.id) { app in
-                            NavigationLink(destination: AppDetailView(app: app)) {
-                                SearchAppRow(app: app) {
-                                    store.startDownload(app: app, externalVersionId: nil, versionLabel: app.version)
-                                }
+                            NavigationLink {
+                                LazyView(AppDetailView(app: app))
+                            } label: {
+                                SearchAppRow(app: app, store: store)
+                                    .equatable()
                             }
                         }
                         .listStyle(.plain)
@@ -229,13 +230,19 @@ struct SearchTabView: View {
     }
 }
 
-private struct SearchAppRow: View {
+private struct SearchAppRow: View, Equatable {
     let app: FfiApp
-    let onQuickDownload: () -> Void
+    /// Plain reference (not `@ObservedObject`) so rows stay `Equatable` without Combine subscriptions.
+    let store: AppStoreModel
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.app == rhs.app && lhs.store === rhs.store
+    }
 
     var body: some View {
         HStack(spacing: 12) {
             AppArtworkView(urlString: app.artworkUrl, size: 58)
+                .equatable()
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
@@ -247,6 +254,7 @@ private struct SearchAppRow: View {
                             platform: app.platform,
                             packageFormat: app.platform == .macos ? .pkg : .ipa
                         )
+                        .equatable()
                     }
                 }
 
@@ -274,7 +282,7 @@ private struct SearchAppRow: View {
             Spacer(minLength: 4)
 
             Button {
-                onQuickDownload()
+                store.startDownload(app: app, externalVersionId: nil, versionLabel: app.version)
             } label: {
                 Image(systemName: "arrow.down.circle.fill")
                     .font(.system(size: 24))
@@ -302,19 +310,20 @@ private struct StorefrontPickerSheet: View {
 
     @State private var filterText: String = ""
 
-    private var filteredStorefronts: [FfiStorefront] {
-        let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    private func computeFilteredStorefronts() -> [FfiStorefront] {
+        let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return storefronts }
         return storefronts.filter { sf in
-            sf.countryCode.lowercased().contains(q)
-                || Formatters.countryDisplayName(sf.countryCode).lowercased().contains(q)
+            sf.countryCode.localizedCaseInsensitiveContains(q)
+                || Formatters.countryDisplayName(sf.countryCode).localizedCaseInsensitiveContains(q)
         }
     }
 
     var body: some View {
+        let matchingStorefronts = computeFilteredStorefronts()
         NavigationView {
             List {
-                if filterText.trimmingCharacters(in: .whitespaces).isEmpty {
+                if filterText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Section(L10n.tr("storefront.popular_section")) {
                         ForEach(AppStoreModel.popularCountryCodes, id: \.self) { code in
                             row(code: code)
@@ -322,8 +331,8 @@ private struct StorefrontPickerSheet: View {
                     }
                 }
 
-                Section(L10n.fmt("storefront.all_section", filteredStorefronts.count)) {
-                    ForEach(filteredStorefronts, id: \.countryCode) { sf in
+                Section(L10n.fmt("storefront.all_section", matchingStorefronts.count)) {
+                    ForEach(matchingStorefronts, id: \.countryCode) { sf in
                         row(code: sf.countryCode)
                     }
                 }

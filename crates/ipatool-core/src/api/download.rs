@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt;
 use indicatif::{ProgressBar, ProgressStyle};
 use serde::Deserialize;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio_util::sync::CancellationToken;
 
 use crate::client::AppleClient;
@@ -15,6 +15,8 @@ use crate::model::{Account, PackageFormat, Platform};
 
 const SAFARI_STOREFRONT_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15";
 const COMMERCE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Coalesces small HTTP/2 TLS frames before dispatching blocking `tokio::fs::File` writes.
+const STREAM_WRITE_BUFFER_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct DownloadItem {
@@ -1445,12 +1447,13 @@ where
         } else {
             open_opts.truncate(true);
         }
-        let mut file = open_opts.open(partial_path).await.map_err(|e| {
+        let raw_file = open_opts.open(partial_path).await.map_err(|e| {
             DownloadTransferError::Fatal(ClientError::UnexpectedResponse(format!(
                 "open partial file {}: {e}",
                 partial_path.display()
             )))
         })?;
+        let mut file = BufWriter::with_capacity(STREAM_WRITE_BUFFER_BYTES, raw_file);
 
         let mut received_bytes = resumed_offset;
         let mut body_received = 0u64;
@@ -2960,5 +2963,104 @@ mod tests {
             "version list error must not tell the user to pass --version-id: {list_err}"
         );
         assert!(list_err.to_string().contains("visionOS"), "{list_err}");
+    }
+
+    #[tokio::test]
+    async fn mid_stream_cancellation_flushes_buffered_bytes_for_subsequent_range_resume() {
+        // 48 KiB initial transfer is smaller than `STREAM_WRITE_BUFFER_BYTES` (256 KiB), proving
+        // cancellation flushes `BufWriter` to disk before returning `Cancelled`.
+        let payload: Arc<Vec<u8>> =
+            Arc::new((0..98_304u32).map(|i| ((i * 11) % 251) as u8).collect());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv_payload = Arc::clone(&payload);
+        let server = tokio::spawn(async move {
+            for call in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let head = read_http_head(&mut sock).await;
+                let (_, range_start) = parse_request_head(&head);
+
+                if call == 0 {
+                    assert_eq!(range_start, None);
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        srv_payload.len()
+                    );
+                    sock.write_all(hdr.as_bytes()).await.unwrap();
+                    sock.write_all(&srv_payload[..49_152]).await.unwrap();
+                    sock.flush().await.unwrap();
+                    // Hold socket open until client cancels and closes connection.
+                    let mut eof_probe = [0u8; 1];
+                    let _ = sock.read(&mut eof_probe).await;
+                } else {
+                    let start = range_start.expect("resume after cancel must send Range") as usize;
+                    assert_eq!(start, 49_152);
+                    let slice = &srv_payload[start..];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                        slice.len(),
+                        start,
+                        srv_payload.len() - 1,
+                        srv_payload.len()
+                    );
+                    sock.write_all(hdr.as_bytes()).await.unwrap();
+                    sock.write_all(slice).await.unwrap();
+                    let _ = sock.shutdown().await;
+                }
+            }
+        });
+
+        let part_path = temp_download_path("cancel-flush-buf");
+        let http = reqwest::Client::new();
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        let mut cancelled_once = false;
+        let mut policy = fast_test_policy(1);
+        policy.progress_interval = Duration::ZERO;
+
+        let err = download_file_resumable(
+            &http,
+            &format!("http://{addr}/app.ipa"),
+            &part_path,
+            &policy,
+            &cancel,
+            || async { Ok(None) },
+            |ev| {
+                if let DownloadStreamEvent::Progress { received_bytes, .. } = ev
+                    && received_bytes >= 49_152
+                    && !cancelled_once
+                {
+                    cancelled_once = true;
+                    cancel_trigger.cancel();
+                }
+            },
+        )
+        .await
+        .expect_err("cancelled download must return Err(Cancelled)");
+
+        assert!(matches!(err, DownloadTransferError::Cancelled));
+        assert_eq!(
+            tokio::fs::metadata(&part_path).await.unwrap().len(),
+            49_152,
+            "buffered bytes must be flushed to .partial on cancellation"
+        );
+
+        let resumed_written = download_file_resumable(
+            &http,
+            &format!("http://{addr}/app.ipa"),
+            &part_path,
+            &fast_test_policy(1),
+            &CancellationToken::new(),
+            || async { Ok(None) },
+            |_| {},
+        )
+        .await
+        .expect("resume after buffered cancel must succeed");
+
+        server.await.unwrap();
+        assert_eq!(resumed_written, payload.len() as u64);
+        assert_eq!(tokio::fs::read(&part_path).await.unwrap(), *payload);
+        let _ = tokio::fs::remove_file(&part_path).await;
     }
 }

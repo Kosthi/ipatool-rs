@@ -24,18 +24,31 @@ enum OtaInstallPhase: Equatable {
     case failed(String)
 }
 
+/// High-frequency OTA session & byte-transfer progress state observed only by
+/// `OtaSessionStatusCard` and `CaTrustGuideSheet`, keeping `RootTabView`, `AccountTabView`,
+/// and `DownloadsTabView` free of transfer-progress re-renders.
+@MainActor
+final class OtaSessionState: ObservableObject {
+    @Published fileprivate(set) var activeSession: FfiOtaSessionInfo?
+    @Published fileprivate(set) var phase: OtaInstallPhase = .idle
+}
+
 @MainActor
 final class OtaInstallManager: ObservableObject {
-    @Published var isTrollStoreAvailable: Bool = false
-    @Published var activeSession: FfiOtaSessionInfo?
-    @Published var phase: OtaInstallPhase = .idle
+    private static let progressPublishInterval: TimeInterval = 0.2
+
+    let sessionState = OtaSessionState()
+
+    @Published private(set) var isTrollStoreAvailable: Bool = false
+    @Published private(set) var hasActiveSession: Bool = false
     @Published var showCaGuideSheet: Bool = false
-    @Published var isCheckingTrust: Bool = false
+    @Published private(set) var isCheckingTrust: Bool = false
 
     private var serverHandle: FfiOtaServerHandle?
     private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
     private var autoShutdownTask: Task<Void, Never>?
     private var sessionGeneration: UInt64 = 0
+    private var lastProgressPublishUptime: TimeInterval = 0
     private var pendingModeIsTrollStore: Bool = false
     /// What the loopback session serves, to restart its server after iOS suspended the app
     /// while the user was trusting the CA in Settings.
@@ -46,11 +59,23 @@ final class OtaInstallManager: ObservableObject {
         refreshCapabilities()
     }
 
+    var activeSession: FfiOtaSessionInfo? {
+        sessionState.activeSession
+    }
+
+    var phase: OtaInstallPhase {
+        sessionState.phase
+    }
+
     func refreshCapabilities() {
+        let available: Bool
         if let url = URL(string: "apple-magnifier://") {
-            isTrollStoreAvailable = UIApplication.shared.canOpenURL(url)
+            available = UIApplication.shared.canOpenURL(url)
         } else {
-            isTrollStoreAvailable = false
+            available = false
+        }
+        if isTrollStoreAvailable != available {
+            isTrollStoreAvailable = available
         }
     }
 
@@ -59,11 +84,11 @@ final class OtaInstallManager: ObservableObject {
     /// one-time CA trust if untrusted, and launches `itms-services://` with background keep-alive.
     func startLoopbackOtaInstall(ipa: FfiDownloadedIpa, core: IpatoolCore?) {
         guard ipa.supportsLocalIosInstall && ipa.packageFormat == .ipa else {
-            phase = .failed(L10n.tr("ota.error.unsupported_platform"))
+            setPhase(.failed(L10n.tr("ota.error.unsupported_platform")))
             return
         }
         guard let core else {
-            phase = .failed(L10n.tr("ota.error.core_uninitialized"))
+            setPhase(.failed(L10n.tr("ota.error.core_uninitialized")))
             return
         }
         pendingModeIsTrollStore = false
@@ -77,11 +102,15 @@ final class OtaInstallManager: ObservableObject {
             let trusted = await checkHttpsCaTrusted(pingUrl: info.pingUrl)
             guard gen == sessionGeneration else { return }
             if trusted {
-                showCaGuideSheet = false
+                if showCaGuideSheet {
+                    showCaGuideSheet = false
+                }
                 triggerItmsInstall(info: info)
             } else {
-                phase = .awaitingCaTrust
-                showCaGuideSheet = true
+                setPhase(.awaitingCaTrust)
+                if !showCaGuideSheet {
+                    showCaGuideSheet = true
+                }
             }
         }
     }
@@ -89,11 +118,11 @@ final class OtaInstallManager: ObservableObject {
     /// One-tap zero-CA direct installation via TrollStore (`apple-magnifier://install?url=http://127.0.0.1...`).
     func installViaTrollStore(ipa: FfiDownloadedIpa, core: IpatoolCore?) {
         guard ipa.supportsLocalIosInstall && ipa.packageFormat == .ipa else {
-            phase = .failed(L10n.tr("ota.error.unsupported_platform"))
+            setPhase(.failed(L10n.tr("ota.error.unsupported_platform")))
             return
         }
         guard let core else {
-            phase = .failed(L10n.tr("ota.error.core_uninitialized"))
+            setPhase(.failed(L10n.tr("ota.error.core_uninitialized")))
             return
         }
         pendingModeIsTrollStore = true
@@ -123,7 +152,9 @@ final class OtaInstallManager: ObservableObject {
         guard gen == sessionGeneration, activeSession?.token == info.token else { return }
 
         if trusted {
-            showCaGuideSheet = false
+            if showCaGuideSheet {
+                showCaGuideSheet = false
+            }
             triggerItmsInstall(info: info)
         }
     }
@@ -138,7 +169,7 @@ final class OtaInstallManager: ObservableObject {
             guard await prepareSession(ipaPath: ipaPath, core: core) != nil,
                   activeSession != nil
             else { return }
-            phase = .awaitingCaTrust
+            setPhase(.awaitingCaTrust)
         }
         await verifyCaTrustAndProceed()
     }
@@ -159,18 +190,37 @@ final class OtaInstallManager: ObservableObject {
         sessionGeneration &+= 1
         autoShutdownTask?.cancel()
         autoShutdownTask = nil
-        showCaGuideSheet = false
+        if showCaGuideSheet {
+            showCaGuideSheet = false
+        }
         pendingIpaPath = nil
         shutDownServer()
-        phase = .idle
+        setPhase(.idle)
         endKeepAliveBackgroundTask()
     }
 
     // MARK: - Private Helpers
 
+    private func setPhase(_ newPhase: OtaInstallPhase) {
+        if sessionState.phase != newPhase {
+            sessionState.phase = newPhase
+        }
+        let active = (newPhase != .idle)
+        if hasActiveSession != active {
+            hasActiveSession = active
+        }
+    }
+
+    private func setActiveSession(_ info: FfiOtaSessionInfo?) {
+        if sessionState.activeSession != info {
+            sessionState.activeSession = info
+        }
+    }
+
     private func prepareSession(ipaPath: String, core: IpatoolCore) async -> UInt64? {
         sessionGeneration &+= 1
         let gen = sessionGeneration
+        lastProgressPublishUptime = 0
         autoShutdownTask?.cancel()
         autoShutdownTask = nil
         if let prev = serverHandle {
@@ -179,7 +229,7 @@ final class OtaInstallManager: ObservableObject {
         }
         guard gen == sessionGeneration else { return nil }
 
-        phase = .startingServer
+        setPhase(.startingServer)
         beginKeepAliveBackgroundTask()
 
         let bridge = OtaEventBridge { [weak self] event in
@@ -197,12 +247,12 @@ final class OtaInstallManager: ObservableObject {
                 return nil
             }
             self.serverHandle = handle
-            self.activeSession = handle.info()
+            setActiveSession(handle.info())
             return gen
         } catch {
             guard gen == sessionGeneration else { return nil }
-            self.activeSession = nil
-            self.phase = .failed(Formatters.friendlyError(error))
+            setActiveSession(nil)
+            setPhase(.failed(Formatters.friendlyError(error)))
             endKeepAliveBackgroundTask()
             return nil
         }
@@ -210,11 +260,11 @@ final class OtaInstallManager: ObservableObject {
 
     private func triggerItmsInstall(info: FfiOtaSessionInfo) {
         guard let itmsUrl = URL(string: info.itmsUrl) else {
-            phase = .failed(L10n.tr("ota.error.invalid_itms_url"))
+            setPhase(.failed(L10n.tr("ota.error.invalid_itms_url")))
             return
         }
         beginKeepAliveBackgroundTask()
-        phase = .promptingSystemInstall
+        setPhase(.promptingSystemInstall)
         UIApplication.shared.open(itmsUrl)
     }
 
@@ -227,15 +277,15 @@ final class OtaInstallManager: ObservableObject {
               let url = URL(string: "apple-magnifier://install?url=\(encoded)")
         else {
             stopSession()
-            phase = .failed(L10n.tr("ota.error.trollstore_url_failed"))
+            setPhase(.failed(L10n.tr("ota.error.trollstore_url_failed")))
             return
         }
-        phase = .promptingSystemInstall
+        setPhase(.promptingSystemInstall)
         let opened = await UIApplication.shared.open(url)
         guard generation == sessionGeneration else { return }
         if !opened {
             stopSession()
-            phase = .failed(L10n.tr("ota.error.trollstore_open_failed"))
+            setPhase(.failed(L10n.tr("ota.error.trollstore_open_failed")))
         }
     }
 
@@ -243,7 +293,7 @@ final class OtaInstallManager: ObservableObject {
     private func shutDownServer() {
         let handle = serverHandle
         serverHandle = nil
-        activeSession = nil
+        setActiveSession(nil)
         if let handle {
             Task {
                 await handle.shutdown()
@@ -283,13 +333,18 @@ final class OtaInstallManager: ObservableObject {
                 showCaGuideSheet = false
             }
         case .manifestRequested:
-            phase = .promptingSystemInstall
+            setPhase(.promptingSystemInstall)
         case let .transferStarted(totalBytes):
-            phase = .transferring(sent: 0, total: totalBytes, speed: 0)
+            lastProgressPublishUptime = 0
+            setPhase(.transferring(sent: 0, total: totalBytes, speed: 0))
         case let .transferProgress(sentBytes, totalBytes, bytesPerSec):
-            phase = .transferring(sent: sentBytes, total: totalBytes, speed: bytesPerSec)
+            let now = ProcessInfo.processInfo.systemUptime
+            if sentBytes >= totalBytes || (now - lastProgressPublishUptime) >= Self.progressPublishInterval {
+                lastProgressPublishUptime = now
+                setPhase(.transferring(sent: sentBytes, total: totalBytes, speed: bytesPerSec))
+            }
         case .transferComplete:
-            phase = .completed
+            setPhase(.completed)
             scheduleGracefulPostInstallShutdown(generation: generation)
         }
     }
@@ -302,7 +357,7 @@ final class OtaInstallManager: ObservableObject {
             guard !Task.isCancelled, let self, self.sessionGeneration == generation else { return }
             let handle = self.serverHandle
             self.serverHandle = nil
-            self.activeSession = nil
+            self.setActiveSession(nil)
             self.endKeepAliveBackgroundTask()
             if let handle {
                 await handle.shutdown()

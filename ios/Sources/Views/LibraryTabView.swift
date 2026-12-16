@@ -34,16 +34,24 @@ struct LibraryTabView: View {
         .iphone, .ipad, .macos, .visionos,
     ]
 
-    private var filteredApps: [FfiPurchasedApp] {
-        let trimmed = filterQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return store.purchasedApps.filter { app in
+    private func computeFilteredApps() -> [FfiPurchasedApp] {
+        let trimmed = filterQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let allApps = store.purchasedApps
+        if trimmed.isEmpty && selectedPlatformFilter == nil {
+            return allApps
+        }
+        let queryIsNumeric = !trimmed.isEmpty && trimmed.utf8.allSatisfy { $0 >= 0x30 && $0 <= 0x39 }
+        return allApps.filter { app in
             if let plat = selectedPlatformFilter, !app.platforms.contains(plat) {
                 return false
             }
             guard !trimmed.isEmpty else { return true }
-            return app.name.lowercased().contains(trimmed)
-                || app.bundleId.lowercased().contains(trimmed)
-                || String(app.id).contains(trimmed)
+            if app.name.localizedCaseInsensitiveContains(trimmed)
+                || app.bundleId.localizedCaseInsensitiveContains(trimmed)
+            {
+                return true
+            }
+            return queryIsNumeric && String(app.id).contains(trimmed)
         }
     }
 
@@ -200,56 +208,57 @@ struct LibraryTabView: View {
                 .buttonStyle(.bordered)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if filteredApps.isEmpty {
-            VStack(spacing: 12) {
-                Image(systemName: "line.3.horizontal.decrease.circle")
-                    .font(.system(size: 40))
-                    .foregroundColor(.secondary)
-                Text(L10n.tr("library.no_filter_matches_title"))
-                    .font(.headline)
-                Text(L10n.tr("library.no_filter_matches_subtitle"))
-                    .font(.subheadline)
-                    .foregroundColor(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 32)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            List {
-                Section(
-                    header: Text(
-                        L10n.fmt(
-                            "library.count_header",
-                            filteredApps.count,
-                            store.purchasedApps.count
-                        )
-                    )
-                ) {
-                    ForEach(filteredApps, id: \.id) { purchased in
-                        let targetPlatform = selectedPlatformFilter ?? purchased.defaultPlatform
-                        NavigationLink(
-                            destination: AppDetailView(
-                                purchasedApp: purchased,
-                                initialPlatform: targetPlatform
+            let matchingApps = computeFilteredApps()
+            if matchingApps.isEmpty {
+                VStack(spacing: 12) {
+                    Image(systemName: "line.3.horizontal.decrease.circle")
+                        .font(.system(size: 40))
+                        .foregroundColor(.secondary)
+                    Text(L10n.tr("library.no_filter_matches_title"))
+                        .font(.headline)
+                    Text(L10n.tr("library.no_filter_matches_subtitle"))
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 32)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List {
+                    Section(
+                        header: Text(
+                            L10n.fmt(
+                                "library.count_header",
+                                matchingApps.count,
+                                store.purchasedApps.count
                             )
-                        ) {
-                            PurchasedAppRow(
-                                app: purchased,
-                                targetPlatform: targetPlatform
-                            ) {
-                                store.startDownload(
-                                    app: purchased.toFfiApp(platform: targetPlatform),
-                                    externalVersionId: nil,
-                                    versionLabel: purchased.version
+                        )
+                    ) {
+                        ForEach(matchingApps, id: \.id) { purchased in
+                            let targetPlatform = selectedPlatformFilter ?? purchased.defaultPlatform
+                            NavigationLink {
+                                LazyView(
+                                    AppDetailView(
+                                        purchasedApp: purchased,
+                                        initialPlatform: targetPlatform
+                                    )
                                 )
+                            } label: {
+                                PurchasedAppRow(
+                                    app: purchased,
+                                    targetPlatform: targetPlatform,
+                                    store: store
+                                )
+                                .equatable()
                             }
                         }
                     }
                 }
-            }
-            .listStyle(.plain)
-            .refreshable {
-                await store.reloadPurchasedAppsAsync()
+                .listStyle(.plain)
+                .refreshable {
+                    await store.reloadPurchasedAppsAsync()
+                }
             }
         }
     }
@@ -275,14 +284,22 @@ struct LibraryTabView: View {
     }
 }
 
-private struct PurchasedAppRow: View {
+private struct PurchasedAppRow: View, Equatable {
     let app: FfiPurchasedApp
     let targetPlatform: FfiPlatform
-    let onQuickDownload: () -> Void
+    /// Plain reference (not `@ObservedObject`) so rows stay `Equatable` without Combine subscriptions.
+    let store: AppStoreModel
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.app == rhs.app
+            && lhs.targetPlatform == rhs.targetPlatform
+            && lhs.store === rhs.store
+    }
 
     var body: some View {
         HStack(spacing: 12) {
             AppArtworkView(urlString: app.artworkUrl, size: 52)
+                .equatable()
 
             VStack(alignment: .leading, spacing: 4) {
                 Text(app.name)
@@ -302,12 +319,14 @@ private struct PurchasedAppRow: View {
                             platform: targetPlatform,
                             packageFormat: targetPlatform == .macos ? .pkg : .ipa
                         )
+                        .equatable()
                     } else {
                         ForEach(app.platforms, id: \.self) { plat in
                             PlatformBadgePill(
                                 platform: plat,
                                 packageFormat: plat == .macos ? .pkg : .ipa
                             )
+                            .equatable()
                         }
                     }
                 }
@@ -329,7 +348,11 @@ private struct PurchasedAppRow: View {
             Spacer(minLength: 4)
 
             Button {
-                onQuickDownload()
+                store.startDownload(
+                    app: app.toFfiApp(platform: targetPlatform),
+                    externalVersionId: nil,
+                    versionLabel: app.version
+                )
             } label: {
                 Image(systemName: "arrow.down.circle.fill")
                     .font(.system(size: 24))

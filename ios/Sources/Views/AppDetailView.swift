@@ -75,6 +75,7 @@ struct AppDetailView: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .top, spacing: 14) {
                 AppArtworkView(urlString: app.artworkUrl, size: 84)
+                    .equatable()
 
                 VStack(alignment: .leading, spacing: 6) {
                     Text(app.name)
@@ -85,6 +86,7 @@ struct AppDetailView: View {
                         platform: app.platform,
                         packageFormat: app.platform == .macos ? .pkg : .ipa
                     )
+                    .equatable()
 
                     if isPurchasedLibraryItem {
                         HStack(spacing: 6) {

@@ -16,6 +16,7 @@ struct IpatoolIOSApp: App {
         WindowGroup {
             RootTabView()
                 .environmentObject(store)
+                .environmentObject(store.downloads)
                 .environmentObject(otaManager)
                 .onChange(of: scenePhase) { newPhase in
                     if newPhase == .active {

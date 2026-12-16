@@ -210,6 +210,7 @@ private final class AccountSignInController: ObservableObject {
 
 struct AccountTabView: View {
     @EnvironmentObject private var store: AppStoreModel
+    @EnvironmentObject private var downloads: DownloadManager
     @EnvironmentObject private var otaManager: OtaInstallManager
 
     @StateObject private var initialSignIn = AccountSignInController()
@@ -436,7 +437,7 @@ struct AccountTabView: View {
             HStack {
                 Text(L10n.tr("account.environment.purgeable_cache"))
                 Spacer()
-                Text(Formatters.bytes(store.cacheBytes))
+                Text(Formatters.bytes(downloads.cacheBytes))
                     .foregroundColor(.secondary)
                     .font(.subheadline.monospacedDigit())
             }
@@ -447,9 +448,9 @@ struct AccountTabView: View {
             } label: {
                 Label(L10n.tr("account.environment.clear_cache_button"), systemImage: "trash.slash")
             }
-            .disabled(store.hasRunningDownloads)
+            .disabled(downloads.hasRunningDownloads)
 
-            if store.hasRunningDownloads {
+            if downloads.hasRunningDownloads {
                 Text(L10n.tr("account.environment.clear_cache_busy_hint"))
                     .font(.caption)
                     .foregroundColor(.secondary)

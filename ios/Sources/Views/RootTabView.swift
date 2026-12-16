@@ -2,6 +2,7 @@ import SwiftUI
 
 struct RootTabView: View {
     @EnvironmentObject private var store: AppStoreModel
+    @EnvironmentObject private var downloads: DownloadManager
     @EnvironmentObject private var otaManager: OtaInstallManager
 
     var body: some View {
@@ -22,7 +23,7 @@ struct RootTabView: View {
                 .tabItem {
                     Label(L10n.tr("tab.downloads"), systemImage: "arrow.down.circle.fill")
                 }
-                .badge(store.activeDownloads.count)
+                .badge(downloads.activeDownloads.count)
                 .tag(RootTab.downloads)
 
             AccountTabView()
@@ -32,7 +33,7 @@ struct RootTabView: View {
                 .tag(RootTab.account)
         }
         .sheet(isPresented: $otaManager.showCaGuideSheet) {
-            CaTrustGuideSheet()
+            CaTrustGuideSheet(sessionState: otaManager.sessionState)
                 .environmentObject(otaManager)
         }
         .alert(

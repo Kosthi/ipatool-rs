@@ -40,14 +40,17 @@ pub use types::{
 uniffi::setup_scaffolding!();
 
 const PENDING_SAP_TTL: Duration = Duration::from_secs(300);
-const DOWNLOAD_PROGRESS_INTERVAL: Duration = Duration::from_millis(80);
+const DOWNLOAD_PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_COMMERCE_RETRIES: u32 = 3;
 
 fn tokio_runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {
+        let worker_threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 4))
+            .unwrap_or(2);
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(worker_threads)
             .thread_name("ipatool-ffi-worker")
             .enable_all()
             .build()

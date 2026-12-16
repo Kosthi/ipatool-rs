@@ -2,6 +2,7 @@ import SwiftUI
 import UIKit
 
 struct CaTrustGuideSheet: View {
+    @ObservedObject var sessionState: OtaSessionState
     @EnvironmentObject private var otaManager: OtaInstallManager
     @Environment(\.dismiss) private var dismiss
 
@@ -19,7 +20,7 @@ struct CaTrustGuideSheet: View {
                             .foregroundColor(.secondary)
                     }
 
-                    if let fp = otaManager.activeSession?.caFingerprint, !fp.isEmpty {
+                    if let fp = sessionState.activeSession?.caFingerprint, !fp.isEmpty {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(L10n.tr("ca_guide.fingerprint_label"))
                                 .font(.caption)

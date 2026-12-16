@@ -1,64 +1,67 @@
 import SwiftUI
 
+@MainActor
+private final class ShareSheetPresenter: ObservableObject {
+    @Published var item: ShareItem?
+
+    func present(filePath: String) {
+        item = ShareItem(url: URL(fileURLWithPath: filePath))
+    }
+}
+
 struct DownloadsTabView: View {
     @EnvironmentObject private var store: AppStoreModel
+    @EnvironmentObject private var downloads: DownloadManager
     @EnvironmentObject private var otaManager: OtaInstallManager
 
-    @State private var shareItem: ShareItem?
+    @StateObject private var sharePresenter = ShareSheetPresenter()
 
     var body: some View {
         NavigationView {
             Group {
-                if store.activeDownloads.isEmpty && store.completedDownloads.isEmpty && otaManager.phase == .idle {
+                if downloads.activeDownloads.isEmpty
+                    && downloads.completedDownloads.isEmpty
+                    && !otaManager.hasActiveSession
+                {
                     emptyView
                 } else {
                     List {
-                        if otaManager.phase != .idle {
+                        if otaManager.hasActiveSession {
                             Section(L10n.tr("downloads.ota.section")) {
-                                OtaSessionStatusCard()
+                                OtaSessionStatusCard(
+                                    sessionState: otaManager.sessionState,
+                                    otaManager: otaManager
+                                )
                             }
                         }
 
-                        if !store.activeDownloads.isEmpty {
-                            Section(L10n.fmt("downloads.active.section", store.activeDownloads.count)) {
-                                ForEach(store.activeDownloads) { task in
+                        if !downloads.activeDownloads.isEmpty {
+                            Section(L10n.fmt("downloads.active.section", downloads.activeDownloads.count)) {
+                                ForEach(downloads.activeDownloads) { task in
                                     ActiveDownloadRow(
                                         task: task,
                                         isDifferentFromActiveAccount: store.account?.id != task.accountId,
-                                        onPause: {
-                                            store.pauseActiveDownload(id: task.id)
-                                        },
-                                        onResume: {
-                                            store.resumeDownload(id: task.id)
-                                        },
-                                        onCancelOrRemove: {
-                                            store.cancelAndRemoveActiveDownload(id: task.id)
-                                        }
+                                        store: store
                                     )
                                 }
                             }
                         }
 
-                        Section(L10n.fmt("downloads.completed.section_packages", store.completedDownloads.count)) {
-                            if store.completedDownloads.isEmpty {
+                        Section(L10n.fmt("downloads.completed.section_packages", downloads.completedDownloads.count)) {
+                            if downloads.completedDownloads.isEmpty {
                                 Text(L10n.tr("downloads.completed.empty_row"))
                                     .font(.subheadline)
                                     .foregroundColor(.secondary)
                             } else {
-                                ForEach(store.completedDownloads, id: \.id) { item in
+                                ForEach(downloads.completedDownloads, id: \.id) { item in
                                     CompletedIpaRow(
                                         item: item,
                                         isTrollStoreAvailable: otaManager.isTrollStoreAvailable,
-                                        onInstallOta: {
-                                            otaManager.startLoopbackOtaInstall(ipa: item, core: store.core)
-                                        },
-                                        onInstallTrollStore: {
-                                            otaManager.installViaTrollStore(ipa: item, core: store.core)
-                                        },
-                                        onShare: {
-                                            shareItem = ShareItem(url: URL(fileURLWithPath: item.filePath))
-                                        }
+                                        store: store,
+                                        otaManager: otaManager,
+                                        sharePresenter: sharePresenter
                                     )
+                                    .equatable()
                                     .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                                         Button(role: .destructive) {
                                             store.deleteCompletedDownload(item)
@@ -72,7 +75,7 @@ struct DownloadsTabView: View {
                     }
                     .listStyle(.insetGrouped)
                     .refreshable {
-                        store.refreshDownloadsAndCache()
+                        await store.refreshDownloadsAndCacheAsync()
                         otaManager.refreshCapabilities()
                     }
                 }
@@ -88,8 +91,16 @@ struct DownloadsTabView: View {
                     }
                 }
             }
-            .sheet(item: $shareItem) { item in
+            .sheet(item: $sharePresenter.item) { item in
                 ActivityShareSheet(items: [item.url])
+            }
+            .onAppear {
+                downloads.setDownloadsTabVisible(true)
+            }
+            .onDisappear {
+                if store.selectedTab != .downloads {
+                    downloads.setDownloadsTabVisible(false)
+                }
             }
         }
         .navigationViewStyle(.stack)
@@ -113,16 +124,16 @@ struct DownloadsTabView: View {
 }
 
 private struct ActiveDownloadRow: View {
-    let task: ActiveDownloadTask
+    @ObservedObject var task: ActiveDownloadTask
     let isDifferentFromActiveAccount: Bool
-    let onPause: () -> Void
-    let onResume: () -> Void
-    let onCancelOrRemove: () -> Void
+    /// Plain reference (not `@ObservedObject`) so row actions do not subscribe to `AppStoreModel`.
+    let store: AppStoreModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
                 AppArtworkView(urlString: task.artworkUrl, size: 46)
+                    .equatable()
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
@@ -133,6 +144,7 @@ private struct ActiveDownloadRow: View {
                             platform: task.platform,
                             packageFormat: task.platform == .macos ? .pkg : .ipa
                         )
+                        .equatable()
                     }
                     HStack(spacing: 5) {
                         if !task.accountLabel.isEmpty {
@@ -167,7 +179,7 @@ private struct ActiveDownloadRow: View {
 
                 if !task.isResumable {
                     Button {
-                        onPause()
+                        store.pauseActiveDownload(id: task.id)
                     } label: {
                         Image(systemName: "pause.circle.fill")
                             .font(.title3)
@@ -177,7 +189,7 @@ private struct ActiveDownloadRow: View {
                     .accessibilityLabel(L10n.tr("downloads.active.pause_accessibility"))
 
                     Button(role: .destructive) {
-                        onCancelOrRemove()
+                        store.cancelAndRemoveActiveDownload(id: task.id)
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.title3)
@@ -225,7 +237,7 @@ private struct ActiveDownloadRow: View {
             if task.isResumable {
                 HStack(spacing: 8) {
                     Button {
-                        onResume()
+                        store.resumeDownload(id: task.id)
                     } label: {
                         Label(L10n.tr("common.resume"), systemImage: "arrow.clockwise.circle.fill")
                             .font(.caption.weight(.semibold))
@@ -234,7 +246,7 @@ private struct ActiveDownloadRow: View {
                     .buttonStyle(.borderedProminent)
 
                     Button(role: .destructive) {
-                        onCancelOrRemove()
+                        store.cancelAndRemoveActiveDownload(id: task.id)
                     } label: {
                         Label(L10n.tr("common.remove"), systemImage: "trash")
                             .font(.caption)
@@ -249,7 +261,9 @@ private struct ActiveDownloadRow: View {
 }
 
 private struct OtaSessionStatusCard: View {
-    @EnvironmentObject private var otaManager: OtaInstallManager
+    @ObservedObject var sessionState: OtaSessionState
+    /// Plain reference for actions so only `sessionState` triggers redraws here.
+    let otaManager: OtaInstallManager
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -257,7 +271,7 @@ private struct OtaSessionStatusCard: View {
                 Image(systemName: statusIcon)
                     .foregroundColor(statusColor)
                 Text(
-                    otaManager.activeSession.map { "\($0.displayName) (v\($0.bundleVersion))" }
+                    sessionState.activeSession.map { "\($0.displayName) (v\($0.bundleVersion))" }
                         ?? L10n.tr("downloads.ota.default_title")
                 )
                 .font(.subheadline.weight(.semibold))
@@ -269,7 +283,7 @@ private struct OtaSessionStatusCard: View {
                 .buttonStyle(.bordered)
             }
 
-            switch otaManager.phase {
+            switch sessionState.phase {
             case .idle:
                 EmptyView()
             case .startingServer:
@@ -322,7 +336,7 @@ private struct OtaSessionStatusCard: View {
     }
 
     private var statusIcon: String {
-        switch otaManager.phase {
+        switch sessionState.phase {
         case .completed:
             return "checkmark.circle.fill"
         case .failed:
@@ -335,7 +349,7 @@ private struct OtaSessionStatusCard: View {
     }
 
     private var statusColor: Color {
-        switch otaManager.phase {
+        switch sessionState.phase {
         case .completed:
             return .green
         case .failed:
@@ -348,12 +362,20 @@ private struct OtaSessionStatusCard: View {
     }
 }
 
-private struct CompletedIpaRow: View {
+private struct CompletedIpaRow: View, Equatable {
     let item: FfiDownloadedIpa
     let isTrollStoreAvailable: Bool
-    let onInstallOta: () -> Void
-    let onInstallTrollStore: () -> Void
-    let onShare: () -> Void
+    let store: AppStoreModel
+    let otaManager: OtaInstallManager
+    let sharePresenter: ShareSheetPresenter
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.item == rhs.item
+            && lhs.isTrollStoreAvailable == rhs.isTrollStoreAvailable
+            && lhs.store === rhs.store
+            && lhs.otaManager === rhs.otaManager
+            && lhs.sharePresenter === rhs.sharePresenter
+    }
 
     private var canInstallLocally: Bool {
         item.supportsLocalIosInstall && item.packageFormat == .ipa
@@ -371,6 +393,7 @@ private struct CompletedIpaRow: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 12) {
                 AppArtworkView(urlString: item.artworkUrl, size: 52)
+                    .equatable()
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
@@ -382,6 +405,7 @@ private struct CompletedIpaRow: View {
                             platform: item.platform,
                             packageFormat: item.packageFormat
                         )
+                        .equatable()
 
                         if item.hasSinf {
                             Text("SINF")
@@ -422,7 +446,7 @@ private struct CompletedIpaRow: View {
             HStack(spacing: 8) {
                 if canInstallLocally {
                     Button {
-                        onInstallOta()
+                        otaManager.startLoopbackOtaInstall(ipa: item, core: store.core)
                     } label: {
                         Label(L10n.tr("downloads.row.install_ota"), systemImage: "iphone.and.arrow.forward")
                             .font(.caption.weight(.semibold))
@@ -432,7 +456,7 @@ private struct CompletedIpaRow: View {
 
                     if isTrollStoreAvailable {
                         Button {
-                            onInstallTrollStore()
+                            otaManager.installViaTrollStore(ipa: item, core: store.core)
                         } label: {
                             Label("TrollStore", systemImage: "bolt.shield.fill")
                                 .font(.caption.weight(.semibold))
@@ -442,7 +466,7 @@ private struct CompletedIpaRow: View {
                     }
 
                     Button {
-                        onShare()
+                        sharePresenter.present(filePath: item.filePath)
                     } label: {
                         Label(L10n.tr("downloads.row.export"), systemImage: "square.and.arrow.up")
                             .font(.caption)
@@ -457,7 +481,7 @@ private struct CompletedIpaRow: View {
                     .disabled(true)
 
                     Button {
-                        onShare()
+                        sharePresenter.present(filePath: item.filePath)
                     } label: {
                         Label(L10n.tr("downloads.row.export_share"), systemImage: "square.and.arrow.up")
                             .font(.caption.weight(.semibold))
