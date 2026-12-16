@@ -118,7 +118,7 @@ enum Formatters {
 
     static func speed(_ bytesPerSec: UInt64) -> String {
         guard bytesPerSec > 0 else { return "—" }
-        return "\(bytes(bytesPerSec))/s"
+        return L10n.fmt("common.speed_per_sec", bytes(bytesPerSec))
     }
 
     /// Apple's `formattedPrice` when given, else `price` in the app's `currency`.
@@ -276,6 +276,195 @@ enum Formatters {
     }
 }
 
+/// Uses `NavigationStack` on iOS 16+ (avoiding deprecated `NavigationView` search-bar collapse bugs
+/// on iOS 18 / iOS 26) while falling back to stack-styled `NavigationView` on iOS 15.
+struct AdaptiveNavigationContainer<Content: View>: View {
+    private let content: () -> Content
+
+    init(@ViewBuilder content: @escaping () -> Content) {
+        self.content = content
+    }
+
+    var body: some View {
+        if #available(iOS 16.0, *) {
+            NavigationStack {
+                content()
+            }
+        } else {
+            NavigationView {
+                content()
+            }
+            .navigationViewStyle(.stack)
+        }
+    }
+}
+
+/// Centers scrollable card layouts within a comfortable reading column on wide iPad screens
+/// while using the full width on iPhones and narrow iPad Split View / Slide Over windows.
+struct ReadableContentWidthModifier: ViewModifier {
+    var maxWidth: CGFloat = 760
+
+    func body(content: Content) -> some View {
+        content
+            .frame(maxWidth: maxWidth)
+            .frame(maxWidth: .infinity)
+    }
+}
+
+extension View {
+    func readableContentWidth(maxWidth: CGFloat = 760) -> some View {
+        modifier(ReadableContentWidthModifier(maxWidth: maxWidth))
+    }
+}
+
+/// Dynamic-Type-aware hero icon used in empty, loading, and error placeholder views.
+struct PlaceholderHeroIcon: View {
+    let systemName: String
+    var color: Color = .secondary
+
+    @ScaledMetric(relativeTo: .largeTitle) private var iconSize: CGFloat = 44
+
+    var body: some View {
+        Image(systemName: systemName)
+            .font(.system(size: min(iconSize, 62)))
+            .foregroundColor(color)
+    }
+}
+
+/// Vertically centers empty, loading, and error states on tall viewports while remaining
+/// scrollable in iPhone landscape or short iPad Stage Manager windows so content never clips.
+struct ScrollableCenteredPlaceholder<Content: View>: View {
+    private let content: () -> Content
+
+    init(@ViewBuilder content: @escaping () -> Content) {
+        self.content = content
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            ScrollView(.vertical, showsIndicators: false) {
+                content()
+                    .readableContentWidth(maxWidth: 560)
+                    .frame(maxWidth: .infinity, minHeight: max(proxy.size.height, 180))
+            }
+        }
+    }
+}
+
+/// Lays out two controls side-by-side when horizontal room permits, automatically stacking
+/// them vertically at large Accessibility Dynamic Type sizes or narrow Slide Over widths.
+struct AdaptivePairStack<First: View, Second: View>: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    var spacing: CGFloat = 8
+    var expandBetweenInHorizontal: Bool = false
+    var horizontalAlignment: VerticalAlignment = .center
+    var verticalAlignment: HorizontalAlignment = .leading
+    private let first: () -> First
+    private let second: () -> Second
+
+    init(
+        spacing: CGFloat = 8,
+        expandBetweenInHorizontal: Bool = false,
+        horizontalAlignment: VerticalAlignment = .center,
+        verticalAlignment: HorizontalAlignment = .leading,
+        @ViewBuilder first: @escaping () -> First,
+        @ViewBuilder second: @escaping () -> Second
+    ) {
+        self.spacing = spacing
+        self.expandBetweenInHorizontal = expandBetweenInHorizontal
+        self.horizontalAlignment = horizontalAlignment
+        self.verticalAlignment = verticalAlignment
+        self.first = first
+        self.second = second
+    }
+
+    var body: some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            verticalStack
+        } else if #available(iOS 16.0, *) {
+            ViewThatFits(in: .horizontal) {
+                horizontalStack
+                verticalStack
+            }
+        } else {
+            horizontalStack
+        }
+    }
+
+    private var horizontalStack: some View {
+        HStack(alignment: horizontalAlignment, spacing: spacing) {
+            first()
+            if expandBetweenInHorizontal {
+                Spacer(minLength: spacing)
+            }
+            second()
+        }
+    }
+
+    private var verticalStack: some View {
+        VStack(alignment: verticalAlignment, spacing: spacing) {
+            first()
+            second()
+        }
+        .frame(
+            maxWidth: expandBetweenInHorizontal ? .infinity : nil,
+            alignment: Alignment(horizontal: verticalAlignment, vertical: .center)
+        )
+    }
+}
+
+/// Key-value row that stays on a single horizontal line when both labels fit, and stacks
+/// cleanly into two lines on narrow windows, long values, or enlarged Dynamic Type sizes.
+struct AdaptiveKeyValueRow: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    let title: String
+    let value: String
+    var monospaced: Bool = false
+
+    private var valueFont: Font {
+        monospaced ? .system(.caption, design: .monospaced) : .subheadline
+    }
+
+    var body: some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            stackedLayout
+        } else if #available(iOS 16.0, *) {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    Text(title)
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    Text(value)
+                        .font(valueFont)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+                stackedLayout
+            }
+        } else {
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Text(title)
+                Spacer(minLength: 8)
+                Text(value)
+                    .font(valueFont)
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.trailing)
+            }
+        }
+    }
+
+    private var stackedLayout: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+            Text(value)
+                .font(valueFont)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.vertical, 1)
+    }
+}
+
 /// Defers constructing heavy destination views inside iOS 15 `NavigationLink` rows until pushed.
 struct LazyView<Content: View>: View {
     private let build: () -> Content
@@ -293,14 +482,23 @@ struct PlatformBadgePill: View, Equatable {
     let platform: FfiPlatform
     var packageFormat: FfiPackageFormat = .ipa
 
+    @ScaledMetric(relativeTo: .caption2) private var iconSize: CGFloat = 8.5
+    @ScaledMetric(relativeTo: .caption2) private var labelSize: CGFloat = 9.5
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.platform == rhs.platform && lhs.packageFormat == rhs.packageFormat
+    }
+
     var body: some View {
         let color = platform.badgeTintColor
         HStack(spacing: 3) {
             Image(systemName: platform.systemImageName)
-                .font(.system(size: 8.5, weight: .semibold))
+                .font(.system(size: min(iconSize, 13), weight: .semibold))
             Text(Formatters.packageBadgeLabel(platform: platform, format: packageFormat))
-                .font(.system(size: 9.5, weight: .bold))
+                .font(.system(size: min(labelSize, 14), weight: .bold))
+                .lineLimit(1)
         }
+        .fixedSize()
         .padding(.horizontal, 6)
         .padding(.vertical, 2)
         .background(color.opacity(0.16))
@@ -381,8 +579,8 @@ private actor ArtworkFetchCoordinator {
         let pixelWidth = image.size.width * image.scale
         let pixelHeight = image.size.height * image.scale
         let maxDimension = max(pixelWidth, pixelHeight)
-        // Covers 84pt detail icons at 3x Retina (252px) while downsampling oversized 512/1024px icons.
-        let maxTargetPixels: CGFloat = 256
+        // Covers scaled detail icons (~110pt at 3x Retina = 330px) while downsampling 512/1024px icons.
+        let maxTargetPixels: CGFloat = 330
         if maxDimension > maxTargetPixels, maxDimension > 0 {
             let ratio = maxTargetPixels / maxDimension
             let targetPixels = CGSize(
@@ -437,6 +635,8 @@ struct AppArtworkView: View, Equatable {
     let urlString: String?
     let size: CGFloat
 
+    @ScaledMetric(relativeTo: .body) private var dynamicScale: CGFloat = 1.0
+
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.urlString == rhs.urlString && lhs.size == rhs.size
     }
@@ -444,7 +644,12 @@ struct AppArtworkView: View, Equatable {
     @State private var loadedImage: UIImage?
     @State private var loadedUrl: String?
 
+    private var effectiveSize: CGFloat {
+        min(max(size * 0.9, size * dynamicScale), size * 1.3)
+    }
+
     var body: some View {
+        let currentSize = effectiveSize
         let resolvedImage: UIImage? = {
             guard let raw = urlString, !raw.isEmpty else { return nil }
             if let cached = ArtworkImageCache.shared.cachedImage(for: raw) {
@@ -459,13 +664,13 @@ struct AppArtworkView: View, Equatable {
                     .resizable()
                     .scaledToFill()
             } else {
-                placeholder
+                placeholder(for: currentSize)
             }
         }
-        .frame(width: size, height: size)
-        .clipShape(RoundedRectangle(cornerRadius: size * 0.225, style: .continuous))
+        .frame(width: currentSize, height: currentSize)
+        .clipShape(RoundedRectangle(cornerRadius: currentSize * 0.225, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: size * 0.225, style: .continuous)
+            RoundedRectangle(cornerRadius: currentSize * 0.225, style: .continuous)
                 .stroke(Color.primary.opacity(0.08), lineWidth: 0.5)
         )
         .task(id: urlString) {
@@ -488,7 +693,7 @@ struct AppArtworkView: View, Equatable {
         }
     }
 
-    private var placeholder: some View {
+    private func placeholder(for dimension: CGFloat) -> some View {
         ZStack {
             LinearGradient(
                 colors: [Color.blue.opacity(0.22), Color.indigo.opacity(0.16)],
@@ -496,7 +701,7 @@ struct AppArtworkView: View, Equatable {
                 endPoint: .bottomTrailing
             )
             Image(systemName: "app.badge.checkmark")
-                .font(.system(size: size * 0.42, weight: .medium))
+                .font(.system(size: dimension * 0.42, weight: .medium))
                 .foregroundColor(.accentColor)
         }
     }

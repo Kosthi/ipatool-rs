@@ -18,12 +18,20 @@ struct IpatoolIOSApp: App {
                 .environmentObject(store)
                 .environmentObject(store.downloads)
                 .environmentObject(otaManager)
+                .task {
+                    await otaManager.restoreInterruptedSessionIfNeeded(core: store.core)
+                }
                 .onChange(of: scenePhase) { newPhase in
-                    if newPhase == .active {
+                    switch newPhase {
+                    case .active:
                         store.refreshDownloadsAndCache()
                         Task {
-                            await otaManager.handleAppDidBecomeActive()
+                            await otaManager.handleAppDidBecomeActive(core: store.core)
                         }
+                    case .inactive, .background:
+                        store.persistActiveDownloadsNow()
+                    @unknown default:
+                        break
                     }
                 }
         }

@@ -12,7 +12,7 @@ struct SearchTabView: View {
     @State private var searchTask: Task<Void, Never>?
 
     var body: some View {
-        NavigationView {
+        AdaptiveNavigationContainer {
             VStack(spacing: 0) {
                 platformSelectorBar
 
@@ -20,38 +20,43 @@ struct SearchTabView: View {
 
                 Group {
                     if isSearching {
-                        VStack(spacing: 14) {
-                            ProgressView()
-                                .scaleEffect(1.2)
-                            Text(
-                                L10n.fmt(
-                                    "search.loading_platform",
-                                    store.selectedCountry,
-                                    store.selectedPlatform.localizedTitle
+                        ScrollableCenteredPlaceholder {
+                            VStack(spacing: 14) {
+                                ProgressView()
+                                    .scaleEffect(1.2)
+                                Text(
+                                    L10n.fmt(
+                                        "search.loading_platform",
+                                        store.selectedCountry,
+                                        store.selectedPlatform.localizedTitle
+                                    )
                                 )
-                            )
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else if let err = errorMessage {
-                        VStack(spacing: 14) {
-                            Image(systemName: "wifi.exclamationmark")
-                                .font(.system(size: 40))
-                                .foregroundColor(.orange)
-                            Text(L10n.tr("search.failed_title"))
-                                .font(.headline)
-                            Text(err)
                                 .font(.subheadline)
                                 .foregroundColor(.secondary)
                                 .multilineTextAlignment(.center)
-                                .padding(.horizontal, 28)
-                            Button(L10n.tr("common.retry")) {
-                                performSearch()
+                                .padding(.horizontal, 24)
                             }
-                            .buttonStyle(.borderedProminent)
+                            .padding(.vertical, 20)
                         }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if let err = errorMessage {
+                        ScrollableCenteredPlaceholder {
+                            VStack(spacing: 14) {
+                                PlaceholderHeroIcon(systemName: "wifi.exclamationmark", color: .orange)
+                                Text(L10n.tr("search.failed_title"))
+                                    .font(.headline)
+                                    .multilineTextAlignment(.center)
+                                Text(err)
+                                    .font(.subheadline)
+                                    .foregroundColor(.secondary)
+                                    .multilineTextAlignment(.center)
+                                    .padding(.horizontal, 28)
+                                Button(L10n.tr("common.retry")) {
+                                    performSearch()
+                                }
+                                .buttonStyle(.borderedProminent)
+                            }
+                            .padding(.vertical, 20)
+                        }
                     } else if results.isEmpty {
                         emptyPlaceholder
                     } else {
@@ -68,7 +73,11 @@ struct SearchTabView: View {
                 }
             }
             .navigationTitle(L10n.tr("search.nav_title"))
-            .searchable(text: $query, prompt: L10n.tr("search.prompt"))
+            .searchable(
+                text: $query,
+                placement: .navigationBarDrawer(displayMode: .always),
+                prompt: L10n.tr("search.prompt")
+            )
             .onSubmit(of: .search) {
                 performSearch()
             }
@@ -77,17 +86,7 @@ struct SearchTabView: View {
                     Button {
                         showStorefrontPicker = true
                     } label: {
-                        HStack(spacing: 4) {
-                            Text(Formatters.flagEmoji(for: store.selectedCountry))
-                            Text(store.selectedCountry)
-                                .font(.subheadline.weight(.semibold))
-                            Image(systemName: "chevron.down")
-                                .font(.caption2)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(Color.secondary.opacity(0.14))
-                        .clipShape(Capsule())
+                        storefrontToolbarLabel
                     }
                 }
             }
@@ -109,7 +108,29 @@ struct SearchTabView: View {
                 }
             }
         }
-        .navigationViewStyle(.stack)
+    }
+
+    @ViewBuilder
+    private var storefrontToolbarLabel: some View {
+        let inner = HStack(spacing: 4) {
+            Text(Formatters.flagEmoji(for: store.selectedCountry))
+            Text(store.selectedCountry)
+                .font(.subheadline.weight(.semibold))
+            Image(systemName: "chevron.down")
+                .font(.caption2)
+        }
+        .fixedSize()
+
+        if #available(iOS 26.0, *) {
+            // iOS 26 wraps navigation-bar toolbar items in a native Liquid Glass capsule.
+            inner
+        } else {
+            inner
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color.secondary.opacity(0.14))
+                .clipShape(Capsule())
+        }
     }
 
     private var platformSelectorBar: some View {
@@ -151,30 +172,34 @@ struct SearchTabView: View {
     }
 
     private var emptyPlaceholder: some View {
-        VStack(spacing: 16) {
-            Image(systemName: hasSearched ? "magnifyingglass.circle" : "sparkles.rectangle.stack")
-                .font(.system(size: 46))
+        ScrollableCenteredPlaceholder {
+            VStack(spacing: 16) {
+                PlaceholderHeroIcon(
+                    systemName: hasSearched ? "magnifyingglass.circle" : "sparkles.rectangle.stack"
+                )
+                Text(
+                    hasSearched
+                        ? L10n.tr("search.empty.no_results_title")
+                        : L10n.tr("search.empty.initial_title")
+                )
+                .font(.headline)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 24)
+                Text(
+                    hasSearched
+                        ? L10n.fmt(
+                            "search.empty.no_results_subtitle",
+                            "\(store.selectedPlatform.localizedTitle) · \(store.selectedCountry)"
+                        )
+                        : L10n.tr("search.empty.initial_subtitle")
+                )
+                .font(.subheadline)
                 .foregroundColor(.secondary)
-            Text(
-                hasSearched
-                    ? L10n.tr("search.empty.no_results_title")
-                    : L10n.tr("search.empty.initial_title")
-            )
-            .font(.headline)
-            Text(
-                hasSearched
-                    ? L10n.fmt(
-                        "search.empty.no_results_subtitle",
-                        "\(store.selectedPlatform.localizedTitle) · \(store.selectedCountry)"
-                    )
-                    : L10n.tr("search.empty.initial_subtitle")
-            )
-            .font(.subheadline)
-            .foregroundColor(.secondary)
-            .multilineTextAlignment(.center)
-            .padding(.horizontal, 32)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 32)
+            }
+            .padding(.vertical, 20)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func performSearch() {
@@ -265,17 +290,18 @@ private struct SearchAppRow: View, Equatable {
                         .lineLimit(1)
                 }
 
-                HStack(spacing: 8) {
-                    if let ver = app.version {
-                        Text("v\(ver)")
-                    }
-                    if let size = app.fileSizeBytes {
-                        Text(Formatters.bytes(size))
+                HStack(spacing: 6) {
+                    if let metaPrefix = versionAndSizeSummary {
+                        Text(verbatim: metaPrefix)
+                            .lineLimit(1)
+                        Text(verbatim: "·")
                     }
                     Text(Formatters.price(of: app))
                         .foregroundColor(priceColor)
+                        .lineLimit(1)
+                        .layoutPriority(1)
                 }
-                .font(.caption2)
+                .font(.caption2.monospacedDigit())
                 .foregroundColor(.secondary)
             }
 
@@ -285,13 +311,24 @@ private struct SearchAppRow: View, Equatable {
                 store.startDownload(app: app, externalVersionId: nil, versionLabel: app.version)
             } label: {
                 Image(systemName: "arrow.down.circle.fill")
-                    .font(.system(size: 24))
+                    .font(.title2)
                     .foregroundColor(.accentColor)
             }
             .buttonStyle(.borderless)
             .accessibilityLabel(L10n.fmt("search.row.download_accessibility", app.name))
         }
         .padding(.vertical, 4)
+    }
+
+    private var versionAndSizeSummary: String? {
+        var parts: [String] = []
+        if let ver = app.version, !ver.isEmpty {
+            parts.append("v\(ver)")
+        }
+        if let size = app.fileSizeBytes {
+            parts.append(Formatters.bytes(size))
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     /// Green for free, orange for paid, plain for an unknown (negative) price.
@@ -321,7 +358,7 @@ private struct StorefrontPickerSheet: View {
 
     var body: some View {
         let matchingStorefronts = computeFilteredStorefronts()
-        NavigationView {
+        AdaptiveNavigationContainer {
             List {
                 if filterText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Section(L10n.tr("storefront.popular_section")) {
@@ -337,7 +374,11 @@ private struct StorefrontPickerSheet: View {
                     }
                 }
             }
-            .searchable(text: $filterText, prompt: L10n.tr("storefront.search_prompt"))
+            .searchable(
+                text: $filterText,
+                placement: .navigationBarDrawer(displayMode: .always),
+                prompt: L10n.tr("storefront.search_prompt")
+            )
             .navigationTitle(L10n.tr("storefront.nav_title"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -346,7 +387,6 @@ private struct StorefrontPickerSheet: View {
                 }
             }
         }
-        .navigationViewStyle(.stack)
     }
 
     private func row(code: String) -> some View {

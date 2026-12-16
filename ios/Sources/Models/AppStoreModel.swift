@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import SwiftUI
+import UIKit
 
 enum RootTab: Hashable {
     case search
@@ -71,6 +72,7 @@ final class ActiveDownloadTask: ObservableObject, Identifiable {
     var resolvedPartialPath: String?
     var resolvedExternalVersionId: String?
     var didPurchaseLicense: Bool = false
+    let createdAtUnix: Int64
 
     // UI-visible fields observed exclusively by `ActiveDownloadRow`.
     private(set) var accountLabel: String
@@ -101,7 +103,14 @@ final class ActiveDownloadTask: ObservableObject, Identifiable {
         accountLabel: String,
         accountCountryCode: String,
         cancelToken: FfiCancelToken,
-        totalBytes: UInt64?
+        totalBytes: UInt64?,
+        createdAtUnix: Int64 = Int64(Date().timeIntervalSince1970),
+        resolvedPartialPath: String? = nil,
+        resolvedExternalVersionId: String? = nil,
+        initialStageKind: StageKind = .initializing,
+        initialReceivedBytes: UInt64 = 0,
+        initialIsPaused: Bool = false,
+        initialFailureMessage: String? = nil
     ) {
         self.id = id
         self.appId = appId
@@ -116,16 +125,19 @@ final class ActiveDownloadTask: ObservableObject, Identifiable {
         self.accountLabel = accountLabel
         self.accountCountryCode = accountCountryCode
         self.cancelToken = cancelToken
-        self.stageKind = .initializing
-        self.stageText = StageKind.initializing.localizedText
-        self.receivedBytes = 0
+        self.createdAtUnix = createdAtUnix
+        self.resolvedPartialPath = resolvedPartialPath
+        self.resolvedExternalVersionId = resolvedExternalVersionId
+        self.stageKind = initialStageKind
+        self.stageText = initialStageKind.localizedText
+        self.receivedBytes = initialReceivedBytes
         self.totalBytes = totalBytes
         self.decryptProgressBytes = nil
         self.decryptTotalBytes = nil
         self.bytesPerSec = 0
         self.isRetrying = false
-        self.isPaused = false
-        self.failureMessage = nil
+        self.isPaused = initialIsPaused
+        self.failureMessage = initialFailureMessage
     }
 
     /// Stopped (paused or failed) with its partial data kept for Resume.
@@ -418,9 +430,15 @@ final class DownloadManager: ObservableObject {
 
     private(set) var isDownloadsTabVisible: Bool = false
 
-    init(initialCompleted: [FfiDownloadedIpa] = [], initialCacheBytes: UInt64 = 0) {
+    init(
+        initialActive: [ActiveDownloadTask] = [],
+        initialCompleted: [FfiDownloadedIpa] = [],
+        initialCacheBytes: UInt64 = 0
+    ) {
+        self.activeDownloads = initialActive
         self.completedDownloads = initialCompleted
         self.cacheBytes = initialCacheBytes
+        self.hasRunningDownloads = initialActive.contains { !$0.isResumable }
     }
 
     func setDownloadsTabVisible(_ visible: Bool) {
@@ -496,12 +514,82 @@ private final class DownloadProgressBridge: FfiDownloadProgressCallback {
     }
 }
 
+/// Lightweight toast banner state observed exclusively by `ToastBannerOverlay` in `RootTabView`,
+/// so showing feedback when queuing a download never re-renders any tab content.
+@MainActor
+final class ToastBannerState: ObservableObject {
+    @Published private(set) var message: String?
+    @Published private(set) var systemImage: String = "arrow.down.circle.fill"
+    private var dismissTask: Task<Void, Never>?
+
+    func show(
+        _ text: String,
+        systemImage: String = "arrow.down.circle.fill",
+        durationNs: UInt64 = 1_800_000_000
+    ) {
+        dismissTask?.cancel()
+        self.systemImage = systemImage
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+            self.message = text
+        }
+        dismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: durationNs)
+            guard !Task.isCancelled, let self else { return }
+            withAnimation(.easeOut(duration: 0.22)) {
+                self.message = nil
+            }
+        }
+    }
+}
+
+private struct PersistedActiveDownload: Codable {
+    let id: String
+    let appId: Int64
+    let appName: String
+    let bundleId: String
+    let externalVersionId: String?
+    let resolvedExternalVersionId: String?
+    let partialFilename: String?
+    let versionLabel: String
+    let artworkUrl: String?
+    let platformKey: String
+    let autoPurchase: Bool
+    let accountId: String
+    let accountLabel: String
+    let accountCountryCode: String
+    let receivedBytes: UInt64
+    let totalBytes: UInt64?
+    let failureMessage: String?
+    let createdAtUnix: Int64
+
+    static func platformKey(for platform: FfiPlatform) -> String {
+        switch platform {
+        case .iphone: return "iphone"
+        case .ipad: return "ipad"
+        case .appletv: return "appletv"
+        case .macos: return "macos"
+        case .visionos: return "visionos"
+        }
+    }
+
+    static func platform(from key: String) -> FfiPlatform {
+        switch key {
+        case "ipad": return .ipad
+        case "appletv": return .appletv
+        case "macos": return .macos
+        case "visionos": return .visionos
+        default: return .iphone
+        }
+    }
+}
+
 // MARK: - App Store Catalog, Account & Orchestration Model
 
 @MainActor
 final class AppStoreModel: ObservableObject {
     let core: IpatoolCore?
     let downloads: DownloadManager
+    let toast = ToastBannerState()
     @Published var startupError: String?
 
     @Published var selectedTab: RootTab = .search {
@@ -531,6 +619,7 @@ final class AppStoreModel: ObservableObject {
     private var purchasesSeq: UInt64 = 0
     private var cacheRefreshSeq: UInt64 = 0
     private var downloadsRefreshSeq: UInt64 = 0
+    private var lastPersistedProgressUptime: TimeInterval = 0
 
     static let popularCountryCodes: [String] = [
         "US", "CN", "HK", "TW", "JP", "KR", "SG", "GB", "DE", "FR", "CA", "AU",
@@ -543,26 +632,31 @@ final class AppStoreModel: ObservableObject {
             self.startupError = nil
 
             let current = initialized.currentAccount()
+            let listedAccounts = initialized.listAccounts()
             let supportedStorefronts = initialized.supportedStorefronts()
             let initialCompleted = (try? initialized.listDownloads()) ?? []
             let initialCache = initialized.cacheSizeBytes()
+            let restoredActive = Self.loadPersistedActiveDownloads(
+                accounts: listedAccounts,
+                completedDownloads: initialCompleted
+            )
             self.downloads = DownloadManager(
+                initialActive: restoredActive,
                 initialCompleted: initialCompleted,
                 initialCacheBytes: initialCache
             )
             self.account = current
-            self.accounts = initialized.listAccounts()
+            self.accounts = listedAccounts
             self.deviceGuid = initialized.deviceGuid()
             self.storefronts = supportedStorefronts
             if let acctCountry = current?.countryCode, !acctCountry.isEmpty {
                 self.selectedCountry = acctCountry
-            } else if let region = Locale.current.regionCode?.uppercased(),
-                      supportedStorefronts.contains(where: { $0.countryCode == region })
-            {
-                self.selectedCountry = region
+            } else if let detectedRegion = Self.detectPreferredStorefrontCountry(in: supportedStorefronts) {
+                self.selectedCountry = detectedRegion
             }
             self.otaCaFingerprint = (try? initialized.otaCaFingerprint()) ?? ""
             Self.excludeDownloadsFromBackup()
+            persistActiveDownloadsNow()
         } catch {
             self.core = nil
             self.downloads = DownloadManager()
@@ -578,15 +672,170 @@ final class AppStoreModel: ObservableObject {
         downloads.hasRunningDownloads
     }
 
+    private static func detectPreferredStorefrontCountry(in storefronts: [FfiStorefront]) -> String? {
+        let validCodes = Set(storefronts.map(\.countryCode))
+        if let region = Locale.current.regionCode?.uppercased(), validCodes.contains(region) {
+            return region
+        }
+        for tag in Locale.preferredLanguages {
+            let parsed = Locale(identifier: tag)
+            if let region = parsed.regionCode?.uppercased(), validCodes.contains(region) {
+                return region
+            }
+            let lower = tag.lowercased()
+            if lower.hasPrefix("zh-hans") && validCodes.contains("CN") {
+                return "CN"
+            }
+            if lower.hasPrefix("zh-hant") && validCodes.contains("TW") {
+                return "TW"
+            }
+            if lower.hasPrefix("ja") && validCodes.contains("JP") {
+                return "JP"
+            }
+        }
+        return nil
+    }
+
+    private static func ipatoolDataDirUrl() -> URL? {
+        FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("ipatool", isDirectory: true)
+    }
+
+    private static func activeDownloadsStoreUrl() -> URL? {
+        ipatoolDataDirUrl()?.appendingPathComponent("active_downloads.json", isDirectory: false)
+    }
+
+    private static func downloadsDirUrl() -> URL? {
+        ipatoolDataDirUrl()?.appendingPathComponent("downloads", isDirectory: true)
+    }
+
     /// Keeps downloaded packages (large, and downloadable again) out of iCloud and Finder backups.
     private static func excludeDownloadsFromBackup() {
-        guard var downloadsUrl = FileManager.default
-            .urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
-            .appendingPathComponent("ipatool/downloads", isDirectory: true)
-        else { return }
+        guard var downloadsUrl = downloadsDirUrl() else { return }
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try? downloadsUrl.setResourceValues(values)
+    }
+
+    /// Restores active/paused downloads saved before a previous app termination, reconciling
+    /// on-disk `.partial` byte counts so Resume continues seamlessly from the exact saved offset.
+    private static func loadPersistedActiveDownloads(
+        accounts: [FfiAccountInfo],
+        completedDownloads: [FfiDownloadedIpa]
+    ) -> [ActiveDownloadTask] {
+        guard let storeUrl = activeDownloadsStoreUrl(),
+              let data = try? Data(contentsOf: storeUrl),
+              let records = try? JSONDecoder().decode([PersistedActiveDownload].self, from: data)
+        else { return [] }
+
+        let fm = FileManager.default
+        let downloadsDir = downloadsDirUrl()
+        let accountLabelById: [String: String] = Dictionary(
+            uniqueKeysWithValues: accounts.map { ($0.id, accountDisplayLabel(for: $0)) }
+        )
+        let completedByFilename: [String: FfiDownloadedIpa] = Dictionary(
+            completedDownloads.map { (($0.filePath as NSString).lastPathComponent, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        var restored: [ActiveDownloadTask] = []
+        var seenIds = Set<String>()
+        for rec in records {
+            guard seenIds.insert(rec.id).inserted else { continue }
+
+            var resolvedPath: String?
+            var effectiveReceived: UInt64 = 0
+
+            if let filename = rec.partialFilename, !filename.isEmpty, let downloadsDir {
+                let candidateUrl = downloadsDir.appendingPathComponent(filename, isDirectory: false)
+                if let attrs = try? fm.attributesOfItem(atPath: candidateUrl.path),
+                   let sizeNum = attrs[.size] as? NSNumber
+                {
+                    resolvedPath = candidateUrl.path
+                    effectiveReceived = sizeNum.uint64Value
+                } else if filename.hasSuffix(".partial") {
+                    let finalFilename = String(filename.dropLast(".partial".count))
+                    if let completed = completedByFilename[finalFilename],
+                       completed.downloadedAtUnix >= rec.createdAtUnix
+                    {
+                        // The package finalized and registered right before the app was killed.
+                        continue
+                    }
+                }
+            }
+
+            let stageKind: ActiveDownloadTask.StageKind =
+                (rec.failureMessage != nil) ? .pausedFailed : .paused
+            let label = accountLabelById[rec.accountId] ?? rec.accountLabel
+            let task = ActiveDownloadTask(
+                id: rec.id,
+                appId: rec.appId,
+                appName: rec.appName,
+                bundleId: rec.bundleId,
+                externalVersionId: rec.externalVersionId,
+                versionLabel: rec.versionLabel,
+                artworkUrl: rec.artworkUrl,
+                platform: PersistedActiveDownload.platform(from: rec.platformKey),
+                autoPurchase: rec.autoPurchase,
+                accountId: rec.accountId,
+                accountLabel: label,
+                accountCountryCode: rec.accountCountryCode,
+                cancelToken: FfiCancelToken(),
+                totalBytes: rec.totalBytes,
+                createdAtUnix: rec.createdAtUnix,
+                resolvedPartialPath: resolvedPath,
+                resolvedExternalVersionId: rec.resolvedExternalVersionId,
+                initialStageKind: stageKind,
+                initialReceivedBytes: effectiveReceived,
+                initialIsPaused: rec.failureMessage == nil,
+                initialFailureMessage: rec.failureMessage
+            )
+            restored.append(task)
+        }
+        return restored
+    }
+
+    /// Atomically persists the active/paused download queue so tasks survive force-kills.
+    func persistActiveDownloadsNow() {
+        guard let storeUrl = Self.activeDownloadsStoreUrl() else { return }
+        lastPersistedProgressUptime = ProcessInfo.processInfo.systemUptime
+
+        let records: [PersistedActiveDownload] = downloads.activeDownloads.map { task in
+            let partialFilename = task.resolvedPartialPath.map {
+                ($0 as NSString).lastPathComponent
+            }
+            return PersistedActiveDownload(
+                id: task.id,
+                appId: task.appId,
+                appName: task.appName,
+                bundleId: task.bundleId,
+                externalVersionId: task.externalVersionId,
+                resolvedExternalVersionId: task.resolvedExternalVersionId,
+                partialFilename: partialFilename,
+                versionLabel: task.versionLabel,
+                artworkUrl: task.artworkUrl,
+                platformKey: PersistedActiveDownload.platformKey(for: task.platform),
+                autoPurchase: task.autoPurchase,
+                accountId: task.accountId,
+                accountLabel: task.accountLabel,
+                accountCountryCode: task.accountCountryCode,
+                receivedBytes: task.receivedBytes,
+                totalBytes: task.totalBytes,
+                failureMessage: task.failureMessage,
+                createdAtUnix: task.createdAtUnix
+            )
+        }
+
+        if records.isEmpty {
+            try? FileManager.default.removeItem(at: storeUrl)
+            return
+        }
+        guard let data = try? JSONEncoder().encode(records) else { return }
+        if let dir = Self.ipatoolDataDirUrl() {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        try? data.write(to: storeUrl, options: .atomic)
     }
 
     static func accountDisplayLabel(for info: FfiAccountInfo) -> String {
@@ -711,8 +960,13 @@ final class AppStoreModel: ObservableObject {
         account = core.currentAccount()
         accounts = core.listAccounts()
         let updatedLabel = Self.accountDisplayLabel(for: updated)
+        var touchedActive = false
         for task in downloads.activeDownloads where task.accountId == updated.id {
             task.updateAccountLabel(updatedLabel)
+            touchedActive = true
+        }
+        if touchedActive {
+            persistActiveDownloadsNow()
         }
         return updated
     }
@@ -848,8 +1102,13 @@ final class AppStoreModel: ObservableObject {
         do {
             let freed = try core.clearCache()
             // Idle `.partial` files of paused/failed tasks were removed; reset their displayed progress.
+            var resetAny = false
             for task in downloads.activeDownloads where task.isResumable {
                 task.resetPartialProgressAfterCacheClear()
+                resetAny = true
+            }
+            if resetAny {
+                persistActiveDownloadsNow()
             }
             refreshCacheBytesInBackground()
             alertMessage = L10n.fmt("account.cache.cleared_message", Formatters.bytes(freed))
@@ -876,9 +1135,18 @@ final class AppStoreModel: ObservableObject {
         let platform = app.platform
         let taskKey = "\(activeAccount.id)-\(app.id)-\(platform)-\(externalVersionId ?? "latest")"
         if let existingTask = downloads.activeDownloads.first(where: { $0.id == taskKey }) {
-            selectedTab = .downloads
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
             if existingTask.isResumable {
                 resumeDownload(id: taskKey)
+                toast.show(
+                    L10n.fmt("download.toast.resumed", app.name),
+                    systemImage: "arrow.clockwise.circle.fill"
+                )
+            } else {
+                toast.show(
+                    L10n.fmt("download.toast.already_downloading", app.name),
+                    systemImage: "arrow.down.circle.fill"
+                )
             }
             return
         }
@@ -902,8 +1170,9 @@ final class AppStoreModel: ObservableObject {
             totalBytes: app.fileSizeBytes
         )
         downloads.insertActiveTask(taskItem)
-        selectedTab = .downloads
-        downloads.setDownloadsTabVisible(true)
+        persistActiveDownloadsNow()
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        toast.show(L10n.fmt("download.toast.started", app.name))
 
         launchDownloadExecution(taskId: taskKey, cancelToken: token)
     }
@@ -934,6 +1203,7 @@ final class AppStoreModel: ObservableObject {
         let freshToken = FfiCancelToken()
         task.markResuming(freshToken: freshToken)
         downloads.syncHasRunningDownloads()
+        persistActiveDownloadsNow()
 
         launchDownloadExecution(taskId: id, cancelToken: freshToken)
     }
@@ -945,6 +1215,7 @@ final class AppStoreModel: ObservableObject {
         else { return }
         task.markPaused()
         downloads.syncHasRunningDownloads()
+        persistActiveDownloadsNow()
     }
 
     /// Cancels an active download or removes a paused/failed task, and deletes its `.partial` file.
@@ -952,6 +1223,7 @@ final class AppStoreModel: ObservableObject {
         guard let item = downloads.activeDownloads.first(where: { $0.id == id }) else { return }
         item.cancelToken.cancel()
         downloads.removeActiveTask(id: id)
+        persistActiveDownloadsNow()
         guard let core else { return }
         if let partialPath = item.resolvedPartialPath {
             // A download still writing the file deletes it once it has stopped.
@@ -1026,10 +1298,12 @@ final class AppStoreModel: ObservableObject {
                 downloadsRefreshSeq &+= 1
                 downloads.removeActiveTask(id: taskId)
                 downloads.upsertCompletedRecord(record)
+                persistActiveDownloadsNow()
                 reconcileCompletedDownloadsInBackground()
                 refreshCacheBytesInBackground()
             } catch FfiError.Cancelled {
                 // Paused (the task stays for Resume) or removed (the task is gone already).
+                persistActiveDownloadsNow()
                 refreshCacheBytesInBackground()
             } catch {
                 // Keep the task in `activeDownloads` with its persisted progress so the user can tap
@@ -1039,6 +1313,7 @@ final class AppStoreModel: ObservableObject {
                 }) {
                     failedTask.markFailed(message: Formatters.friendlyError(error))
                     downloads.syncHasRunningDownloads()
+                    persistActiveDownloadsNow()
                 }
                 refreshCacheBytesInBackground()
             }
@@ -1055,6 +1330,7 @@ final class AppStoreModel: ObservableObject {
         if case let .resolved(externalVersionId, partialPath) = stage {
             task.resolvedExternalVersionId = externalVersionId
             task.resolvedPartialPath = partialPath
+            persistActiveDownloadsNow()
             if task.didPurchaseLicense {
                 task.didPurchaseLicense = false
                 if task.accountId == account?.id {
@@ -1070,6 +1346,13 @@ final class AppStoreModel: ObservableObject {
             }
             return
         }
+        let previousTotal = task.totalBytes
         task.applyProgressStage(stage, publishImmediately: downloads.isDownloadsTabVisible)
+        let now = ProcessInfo.processInfo.systemUptime
+        if (previousTotal == nil && task.totalBytes != nil)
+            || (now - lastPersistedProgressUptime) >= 2.0
+        {
+            persistActiveDownloadsNow()
+        }
     }
 }

@@ -17,7 +17,7 @@ struct DownloadsTabView: View {
     @StateObject private var sharePresenter = ShareSheetPresenter()
 
     var body: some View {
-        NavigationView {
+        AdaptiveNavigationContainer {
             Group {
                 if downloads.activeDownloads.isEmpty
                     && downloads.completedDownloads.isEmpty
@@ -103,23 +103,23 @@ struct DownloadsTabView: View {
                 }
             }
         }
-        .navigationViewStyle(.stack)
     }
 
     private var emptyView: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "tray.and.arrow.down")
-                .font(.system(size: 46))
-                .foregroundColor(.secondary)
-            Text(L10n.tr("downloads.empty.title"))
-                .font(.headline)
-            Text(L10n.tr("downloads.empty.subtitle"))
-                .font(.subheadline)
-                .foregroundColor(.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 32)
+        ScrollableCenteredPlaceholder {
+            VStack(spacing: 16) {
+                PlaceholderHeroIcon(systemName: "tray.and.arrow.down")
+                Text(L10n.tr("downloads.empty.title"))
+                    .font(.headline)
+                    .multilineTextAlignment(.center)
+                Text(L10n.tr("downloads.empty.subtitle"))
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 32)
+            }
+            .padding(.vertical, 20)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -151,10 +151,10 @@ private struct ActiveDownloadRow: View {
                             HStack(spacing: 3) {
                                 if !task.accountCountryCode.isEmpty {
                                     Text(Formatters.flagEmoji(for: task.accountCountryCode))
-                                        .font(.system(size: 9))
+                                        .font(.caption2)
                                 }
                                 Text(task.accountLabel)
-                                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                    .font(.system(.caption2, design: .monospaced).weight(.semibold))
                                     .lineLimit(1)
                             }
                             .padding(.horizontal, 5)
@@ -207,21 +207,16 @@ private struct ActiveDownloadRow: View {
                 ProgressView()
             }
 
-            HStack {
+            AdaptivePairStack(spacing: 6, expandBetweenInHorizontal: true) {
                 Text(task.stageText)
                     .foregroundColor(task.isRetrying ? .orange : .secondary)
                     .lineLimit(1)
-                Spacer()
-                if let total = task.displayedTotalBytes, total > 0 {
-                    Text("\(Formatters.bytes(task.displayedBytes)) / \(Formatters.bytes(total))")
+            } second: {
+                if let progressSummary = activeProgressSummary {
+                    Text(verbatim: progressSummary)
                         .font(.caption2.monospacedDigit())
-                } else if task.displayedBytes > 0 {
-                    Text(Formatters.bytes(task.displayedBytes))
-                        .font(.caption2.monospacedDigit())
-                }
-                if task.bytesPerSec > 0 && !task.isResumable {
-                    Text("· \(Formatters.speed(task.bytesPerSec))")
-                        .font(.caption2.monospacedDigit())
+                        .lineLimit(1)
+                        .layoutPriority(1)
                 }
             }
             .font(.caption2)
@@ -235,28 +230,53 @@ private struct ActiveDownloadRow: View {
             }
 
             if task.isResumable {
-                HStack(spacing: 8) {
+                AdaptivePairStack(spacing: 8) {
                     Button {
                         store.resumeDownload(id: task.id)
                     } label: {
-                        Label(L10n.tr("common.resume"), systemImage: "arrow.clockwise.circle.fill")
-                            .font(.caption.weight(.semibold))
-                            .frame(maxWidth: .infinity)
+                        HStack(spacing: 5) {
+                            Image(systemName: "arrow.clockwise.circle.fill")
+                            Text(L10n.tr("common.resume"))
+                                .lineLimit(1)
+                        }
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
-
+                    .controlSize(.small)
+                } second: {
                     Button(role: .destructive) {
                         store.cancelAndRemoveActiveDownload(id: task.id)
                     } label: {
-                        Label(L10n.tr("common.remove"), systemImage: "trash")
-                            .font(.caption)
+                        HStack(spacing: 4) {
+                            Image(systemName: "trash")
+                            Text(L10n.tr("common.remove"))
+                                .lineLimit(1)
+                        }
+                        .font(.caption)
                     }
                     .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize(horizontal: true, vertical: false)
                 }
                 .padding(.top, 2)
             }
         }
         .padding(.vertical, 4)
+    }
+
+    private var activeProgressSummary: String? {
+        var base: String?
+        if let total = task.displayedTotalBytes, total > 0 {
+            base = "\(Formatters.bytes(task.displayedBytes)) / \(Formatters.bytes(total))"
+        } else if task.displayedBytes > 0 {
+            base = Formatters.bytes(task.displayedBytes)
+        }
+        if task.bytesPerSec > 0 && !task.isResumable {
+            let speedStr = Formatters.speed(task.bytesPerSec)
+            return base.map { "\($0) · \(speedStr)" } ?? speedStr
+        }
+        return base
     }
 }
 
@@ -306,19 +326,34 @@ private struct OtaSessionStatusCard: View {
                 Text(L10n.tr("downloads.ota.prompting_install"))
                     .font(.caption)
                     .foregroundColor(.secondary)
-                Button(L10n.tr("downloads.ota.retrigger_button")) {
-                    otaManager.retriggerSystemPrompt()
+                AdaptivePairStack(spacing: 8) {
+                    Button(L10n.tr("downloads.ota.retrigger_button")) {
+                        otaManager.retriggerSystemPrompt()
+                    }
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                } second: {
+                    Button(L10n.tr("downloads.ota.ca_guide_short_button")) {
+                        otaManager.showCaGuideSheet = true
+                    }
+                    .font(.caption)
+                    .lineLimit(1)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
-                .font(.caption)
-                .buttonStyle(.bordered)
             case let .transferring(sent, total, speed):
                 let fraction = total > 0 ? min(1.0, Double(sent) / Double(total)) : 0
                 ProgressView(value: fraction, total: 1.0)
-                HStack {
+                AdaptivePairStack(spacing: 6, expandBetweenInHorizontal: true) {
                     Text(L10n.tr("downloads.ota.transferring"))
-                    Spacer()
-                    Text("\(Formatters.bytes(sent)) / \(Formatters.bytes(total)) · \(Formatters.speed(speed))")
+                        .lineLimit(1)
+                } second: {
+                    Text(verbatim: "\(Formatters.bytes(sent)) / \(Formatters.bytes(total)) · \(Formatters.speed(speed))")
                         .font(.caption2.monospacedDigit())
+                        .lineLimit(1)
+                        .layoutPriority(1)
                 }
                 .font(.caption2)
                 .foregroundColor(.secondary)
@@ -330,6 +365,15 @@ private struct OtaSessionStatusCard: View {
                 Text(L10n.fmt("downloads.ota.failed", msg))
                     .font(.caption)
                     .foregroundColor(.red)
+                if sessionState.activeSession != nil {
+                    Button(L10n.tr("downloads.ota.ca_guide_short_button")) {
+                        otaManager.showCaGuideSheet = true
+                    }
+                    .font(.caption)
+                    .lineLimit(1)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
             }
         }
         .padding(.vertical, 4)
@@ -389,6 +433,17 @@ private struct CompletedIpaRow: View, Equatable {
         return L10n.fmt("downloads.row.non_ios_hint_ipa", platTitle, platTitle)
     }
 
+    private var completedMetadataSummary: String {
+        var parts = [
+            "v\(item.version)",
+            Formatters.bytes(item.fileSize),
+        ]
+        if let appleId = item.appleId, !appleId.isEmpty {
+            parts.append(appleId)
+        }
+        return parts.joined(separator: " · ")
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 12) {
@@ -408,8 +463,10 @@ private struct CompletedIpaRow: View, Equatable {
                         .equatable()
 
                         if item.hasSinf {
-                            Text("SINF")
-                                .font(.system(size: 9, weight: .bold))
+                            Text(L10n.tr("downloads.badge.sinf"))
+                                .font(.caption2.weight(.bold))
+                                .lineLimit(1)
+                                .fixedSize()
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 1.5)
                                 .background(Color.blue.opacity(0.16))
@@ -423,17 +480,10 @@ private struct CompletedIpaRow: View, Equatable {
                         .foregroundColor(.secondary)
                         .lineLimit(1)
 
-                    HStack(spacing: 8) {
-                        Text("v\(item.version)")
-                        Text("·")
-                        Text(Formatters.bytes(item.fileSize))
-                        if let appleId = item.appleId {
-                            Text("· \(appleId)")
-                                .lineLimit(1)
-                        }
-                    }
-                    .font(.caption2)
-                    .foregroundColor(.secondary)
+                    Text(verbatim: completedMetadataSummary)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
                 }
             }
 
@@ -443,54 +493,100 @@ private struct CompletedIpaRow: View, Equatable {
                     .foregroundColor(.secondary)
             }
 
-            HStack(spacing: 8) {
-                if canInstallLocally {
-                    Button {
-                        otaManager.startLoopbackOtaInstall(ipa: item, core: store.core)
-                    } label: {
-                        Label(L10n.tr("downloads.row.install_ota"), systemImage: "iphone.and.arrow.forward")
+            if canInstallLocally {
+                VStack(spacing: 8) {
+                    AdaptivePairStack(spacing: 8) {
+                        Button {
+                            otaManager.startLoopbackOtaInstall(ipa: item, core: store.core)
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "arrow.down.app.fill")
+                                Text(L10n.tr("downloads.row.install_ota"))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                            }
                             .font(.caption.weight(.semibold))
                             .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    } second: {
+                        if isTrollStoreAvailable {
+                            Button {
+                                otaManager.installViaTrollStore(ipa: item, core: store.core)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "bolt.shield.fill")
+                                    Text(L10n.tr("downloads.row.install_trollstore"))
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.85)
+                                }
+                                .font(.caption.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .tint(.purple)
+                        } else {
+                            exportButton(fullWidth: false)
+                        }
                     }
-                    .buttonStyle(.borderedProminent)
 
                     if isTrollStoreAvailable {
-                        Button {
-                            otaManager.installViaTrollStore(ipa: item, core: store.core)
-                        } label: {
-                            Label("TrollStore", systemImage: "bolt.shield.fill")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(.purple)
+                        exportButton(fullWidth: true)
                     }
-
-                    Button {
-                        sharePresenter.present(filePath: item.filePath)
-                    } label: {
-                        Label(L10n.tr("downloads.row.export"), systemImage: "square.and.arrow.up")
-                            .font(.caption)
-                    }
-                    .buttonStyle(.bordered)
-                } else {
+                }
+            } else {
+                AdaptivePairStack(spacing: 8) {
                     Button {} label: {
-                        Label(L10n.tr("downloads.row.install_disabled"), systemImage: "iphone.slash")
-                            .font(.caption)
+                        HStack(spacing: 5) {
+                            Image(systemName: "iphone.slash")
+                            Text(L10n.tr("downloads.row.install_disabled"))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                        }
+                        .font(.caption)
                     }
                     .buttonStyle(.bordered)
+                    .controlSize(.small)
                     .disabled(true)
-
+                } second: {
                     Button {
                         sharePresenter.present(filePath: item.filePath)
                     } label: {
-                        Label(L10n.tr("downloads.row.export_share"), systemImage: "square.and.arrow.up")
-                            .font(.caption.weight(.semibold))
-                            .frame(maxWidth: .infinity)
+                        HStack(spacing: 5) {
+                            Image(systemName: "square.and.arrow.up")
+                            Text(L10n.tr("downloads.row.export_share"))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                        }
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
                 }
             }
         }
         .padding(.vertical, 4)
+    }
+
+    private func exportButton(fullWidth: Bool) -> some View {
+        Button {
+            sharePresenter.present(filePath: item.filePath)
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "square.and.arrow.up")
+                Text(L10n.tr(fullWidth ? "downloads.row.export_share" : "downloads.row.export"))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+            }
+            .font(.caption.weight(.medium))
+            .frame(maxWidth: fullWidth ? .infinity : nil)
+            .padding(.horizontal, fullWidth ? 0 : 4)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .fixedSize(horizontal: !fullWidth, vertical: false)
     }
 }

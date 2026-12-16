@@ -217,7 +217,7 @@ struct AccountTabView: View {
     @State private var activeSheet: AccountSheetModal?
 
     var body: some View {
-        NavigationView {
+        AdaptiveNavigationContainer {
             List {
                 if initialSignIn.isAwaitingAliasRetry {
                     AccountSignInSectionView(
@@ -256,7 +256,6 @@ struct AccountTabView: View {
                 }
             }
         }
-        .navigationViewStyle(.stack)
     }
 
     private func signedInSection(_ account: FfiAccountInfo) -> some View {
@@ -272,7 +271,9 @@ struct AccountTabView: View {
                                 .font(.headline)
                                 .lineLimit(1)
                             Text(L10n.tr("account.signed_in.active_badge"))
-                                .font(.system(size: 9.5, weight: .bold))
+                                .font(.caption2.weight(.bold))
+                                .lineLimit(1)
+                                .fixedSize()
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
                                 .background(Color.green.opacity(0.18))
@@ -350,7 +351,9 @@ struct AccountTabView: View {
                                 }
 
                                 Text(item.countryCode)
-                                    .font(.system(size: 10, weight: .semibold))
+                                    .font(.caption2.weight(.semibold))
+                                    .lineLimit(1)
+                                    .fixedSize()
                                     .padding(.horizontal, 5)
                                     .padding(.vertical, 1.5)
                                     .background(Color.secondary.opacity(0.14))
@@ -427,20 +430,33 @@ struct AccountTabView: View {
                 )
             }
 
-            infoRow(
-                title: L10n.tr("account.environment.trollstore_status"),
-                value: otaManager.isTrollStoreAvailable
-                    ? L10n.tr("account.environment.trollstore_ready")
-                    : L10n.tr("account.environment.trollstore_not_detected")
-            )
-
-            HStack {
-                Text(L10n.tr("account.environment.purgeable_cache"))
-                Spacer()
-                Text(Formatters.bytes(downloads.cacheBytes))
-                    .foregroundColor(.secondary)
-                    .font(.subheadline.monospacedDigit())
+            if otaManager.canEnableTrollStoreSchemeManually {
+                Toggle(
+                    isOn: Binding(
+                        get: { otaManager.manualTrollStoreSchemeEnabled },
+                        set: { otaManager.setManualTrollStoreSchemeEnabled($0) }
+                    )
+                ) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L10n.tr("account.environment.trollstore_status"))
+                        Text(L10n.tr("account.environment.trollstore_manual_hint"))
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                }
+            } else {
+                infoRow(
+                    title: L10n.tr("account.environment.trollstore_status"),
+                    value: otaManager.isTrollStoreAvailable
+                        ? L10n.tr("account.environment.trollstore_ready")
+                        : L10n.tr("account.environment.trollstore_not_detected")
+                )
             }
+
+            infoRow(
+                title: L10n.tr("account.environment.purgeable_cache"),
+                value: Formatters.bytes(downloads.cacheBytes)
+            )
 
             // Clearing the cache deletes `.partial` files, so it waits for running downloads.
             Button {
@@ -466,19 +482,15 @@ struct AccountTabView: View {
     private var aboutSection: some View {
         Section(L10n.tr("account.about.section")) {
             infoRow(title: L10n.tr("account.about.version"), value: appVersion)
-            infoRow(title: L10n.tr("account.about.engine"), value: "Unicorn 2.1.4 + QEMU TCI (32 MiB TB)")
+            infoRow(
+                title: L10n.tr("account.about.engine"),
+                value: L10n.tr("account.about.engine_value")
+            )
         }
     }
 
     private func infoRow(title: String, value: String, monospaced: Bool = false) -> some View {
-        HStack {
-            Text(title)
-            Spacer()
-            Text(value)
-                .font(monospaced ? .system(.caption, design: .monospaced) : .subheadline)
-                .foregroundColor(.secondary)
-                .multilineTextAlignment(.trailing)
-        }
+        AdaptiveKeyValueRow(title: title, value: value, monospaced: monospaced)
     }
 }
 
@@ -680,7 +692,7 @@ private struct AddAccountSheetView: View {
     }
 
     var body: some View {
-        NavigationView {
+        AdaptiveNavigationContainer {
             Form {
                 AccountSignInSectionView(
                     controller: controller,
@@ -711,7 +723,6 @@ private struct AddAccountSheetView: View {
                 }
             }
         }
-        .navigationViewStyle(.stack)
     }
 }
 
@@ -730,7 +741,7 @@ private struct EditAliasSheetView: View {
     }
 
     var body: some View {
-        NavigationView {
+        AdaptiveNavigationContainer {
             Form {
                 Section {
                     TextField(L10n.tr("account.alias.placeholder"), text: $aliasText)
@@ -774,7 +785,6 @@ private struct EditAliasSheetView: View {
                 }
             }
         }
-        .navigationViewStyle(.stack)
     }
 
     private func saveAlias(_ value: String?) {

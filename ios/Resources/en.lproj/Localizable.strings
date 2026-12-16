@@ -10,6 +10,7 @@
 "common.delete" = "Delete";
 "common.save" = "Save";
 "common.free" = "Free";
+"common.speed_per_sec" = "%@/s";
 
 /* Platforms */
 "platform.iphone" = "iPhone";
@@ -96,6 +97,7 @@
 "account.environment.trollstore_status" = "TrollStore Direct Install";
 "account.environment.trollstore_ready" = "Available (apple-magnifier://)";
 "account.environment.trollstore_not_detected" = "Not Detected";
+"account.environment.trollstore_manual_hint" = "Enable if TrollStore (iOS 14.0–17.0) is installed with URL Scheme enabled";
 "account.environment.purgeable_cache" = "Purgeable Signing & Temp Cache";
 "account.environment.clear_cache_button" = "Clear Cache (Keep Account & IPAs)";
 "account.environment.clear_cache_busy_hint" = "Wait for running downloads to finish before clearing cache (clearing also removes paused partial downloads).";
@@ -104,6 +106,7 @@
 "account.about.section" = "About ipatool iOS";
 "account.about.version" = "Version";
 "account.about.engine" = "Execution Engine";
+"account.about.engine_value" = "Unicorn 2.1.4 + QEMU TCI (32 MiB TB)";
 
 "account.2fa.nav_title" = "Two-Factor Auth (2FA)";
 "account.2fa.section" = "Apple ID Two-Factor Authentication";
@@ -153,6 +156,8 @@
 "detail.description" = "Description";
 "detail.expand_description" = "Read More";
 "detail.copied_bundle_id" = "Copied Bundle ID: %@";
+"detail.stat.app_id" = "App ID";
+"detail.copied_app_id" = "Copied App ID: %@";
 "detail.stat.version" = "Version";
 "detail.stat.size" = "Size";
 "detail.stat.min_os" = "Min OS";
@@ -169,6 +174,7 @@
 "detail.versions.count_hint" = "%@ archived versions found (tap \"Resolve\" to inspect exact version & release date):";
 "detail.versions.login_hint" = "Requires a signed-in Apple ID. Tap \"Fetch Versions\" to retrieve all archived App Store version IDs and download any older build.";
 "detail.versions.build_id" = "Build ID %@";
+"detail.versions.id_label" = "ID: %@";
 "detail.versions.latest_badge" = "LATEST";
 "detail.versions.resolve_button" = "Resolve";
 "detail.versions.download_button" = "Download";
@@ -191,29 +197,35 @@
 "download.stage.patching" = "Finalizing package in place…";
 "download.stage.decrypting" = "Decrypting macOS package…";
 "download.stage.completed" = "Completed";
+"download.toast.started" = "Added \"%@\" to Downloads";
+"download.toast.resumed" = "Resumed \"%@\"";
+"download.toast.already_downloading" = "Already downloading \"%@\"";
 
 "downloads.nav_title" = "Downloads & Install";
-"downloads.ota.section" = "Local Loopback OTA Session (127.0.0.1)";
+"downloads.ota.section" = "Local Loopback OTA Session (ipatool.localhost)";
 "downloads.active.section" = "Downloads Queue (%@)";
 "downloads.active.cancel_accessibility" = "Cancel Download";
 "downloads.active.pause_accessibility" = "Pause Download";
 "downloads.completed.section_packages" = "Ready Packages (%@)";
 "downloads.completed.empty_row" = "No downloaded packages yet";
 "downloads.empty.title" = "No Downloads Yet";
-"downloads.empty.subtitle" = "iPhone & iPad IPAs can be installed directly via 127.0.0.1 loopback OTA, while tvOS, macOS (.pkg), and visionOS packages can be exported or AirDropped.";
+"downloads.empty.subtitle" = "iPhone & iPad IPAs can be installed directly via local loopback OTA, while tvOS, macOS (.pkg), and visionOS packages can be exported or AirDropped.";
 "downloads.row.install_ota" = "Install";
+"downloads.row.install_trollstore" = "TrollStore";
 "downloads.row.install_disabled" = "Install Unavailable";
 "downloads.row.export" = "Export";
 "downloads.row.export_share" = "Export / Share";
+"downloads.badge.sinf" = "SINF";
 "downloads.row.non_ios_hint_pkg" = "macOS .pkg installer — AirDrop or export to install on a Mac.";
 "downloads.row.non_ios_hint_ipa" = "%@ .ipa package — AirDrop or export to install on %@.";
 
 "downloads.ota.default_title" = "Local OTA Server";
-"downloads.ota.starting_server" = "Starting 127.0.0.1 local HTTPS OTA server…";
+"downloads.ota.starting_server" = "Starting local HTTPS OTA server (ipatool.localhost)…";
 "downloads.ota.awaiting_ca_trust" = "First-time install requires trusting the local self-signed OTA Root CA.";
 "downloads.ota.open_ca_guide_button" = "Open CA Certificate Setup Guide";
 "downloads.ota.prompting_install" = "System install prompt triggered (background keep-alive active). Tap \"Install\" in the iOS dialog.";
 "downloads.ota.retrigger_button" = "Re-open Install Prompt";
+"downloads.ota.ca_guide_short_button" = "CA Setup Guide";
 "downloads.ota.transferring" = "iOS installd is pulling IPA…";
 "downloads.ota.completed" = "Loopback IPA transfer complete! iOS is finishing installation on your Home Screen; server will shut down automatically.";
 "downloads.ota.failed" = "Install failed: %@";
@@ -231,7 +243,7 @@
 "ca_guide.header_subtitle" = "iOS requires a trusted HTTPS connection for itms-services:// local loopback installation. ipatool has generated a dedicated self-signed Root CA locally on your device (its private key never leaves your app sandbox). Complete these three steps once for permanent PC-free installation:";
 "ca_guide.fingerprint_label" = "Local Root CA SHA-256 Fingerprint (for verification)";
 "ca_guide.step1.title" = "Download Local CA Profile";
-"ca_guide.step1.detail" = "Tap the button below to open http://localhost/ca.cer in Safari, then tap \"Allow\" when iOS asks to download the configuration profile.";
+"ca_guide.step1.detail" = "Tap the button below to open %@ in Safari, then tap \"Allow\" when iOS asks to download the configuration profile.";
 "ca_guide.step1.button" = "Download Local CA Certificate in Safari";
 "ca_guide.step2.title" = "Install Profile in Settings";
 "ca_guide.step2.detail" = "Open the iOS Settings app → tap \"Profile Downloaded\" near the top (or General → VPN & Device Management) → select \"ipatool Local OTA Root CA\" and tap \"Install\".";

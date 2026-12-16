@@ -30,6 +30,8 @@ struct LibraryTabView: View {
     @State private var filterQuery: String = ""
     @State private var selectedPlatformFilter: FfiPlatform?
 
+    // Apple's DAAP purchase-history `aeSS` device mask never tags tvOS separately, so filtering
+    // by `.appletv` here would always match 0 items (tvOS builds are chosen in AppDetailView).
     private static let filterablePlatforms: [FfiPlatform] = [
         .iphone, .ipad, .macos, .visionos,
     ]
@@ -56,7 +58,7 @@ struct LibraryTabView: View {
     }
 
     var body: some View {
-        NavigationView {
+        AdaptiveNavigationContainer {
             Group {
                 if store.account == nil {
                     signedOutPlaceholder
@@ -69,7 +71,11 @@ struct LibraryTabView: View {
                 }
             }
             .navigationTitle(L10n.tr("library.nav_title"))
-            .searchable(text: $filterQuery, prompt: L10n.tr("library.search_prompt"))
+            .searchable(
+                text: $filterQuery,
+                placement: .navigationBarDrawer(displayMode: .always),
+                prompt: L10n.tr("library.search_prompt")
+            )
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     if store.account != nil {
@@ -101,7 +107,6 @@ struct LibraryTabView: View {
                 }
             }
         }
-        .navigationViewStyle(.stack)
     }
 
     private func maybeAutoLoadPurchases() {
@@ -160,98 +165,106 @@ struct LibraryTabView: View {
     @ViewBuilder
     private var libraryContent: some View {
         if store.isLoadingPurchases && store.purchasedApps.isEmpty {
-            VStack(spacing: 14) {
-                ProgressView()
-                    .scaleEffect(1.2)
-                Text(L10n.tr("library.loading_title"))
-                    .font(.subheadline.weight(.medium))
-                Text(L10n.tr("library.loading_subtitle"))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 32)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if let err = store.purchasesError, store.purchasedApps.isEmpty {
-            VStack(spacing: 14) {
-                Image(systemName: "exclamationmark.triangle")
-                    .font(.system(size: 40))
-                    .foregroundColor(.orange)
-                Text(L10n.tr("library.failed_title"))
-                    .font(.headline)
-                Text(err)
-                    .font(.subheadline)
-                    .foregroundColor(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 28)
-                Button(L10n.tr("common.retry")) {
-                    store.loadPurchasedApps(forceRefresh: true)
-                }
-                .buttonStyle(.borderedProminent)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if store.purchasedApps.isEmpty {
-            VStack(spacing: 14) {
-                Image(systemName: "books.vertical")
-                    .font(.system(size: 44))
-                    .foregroundColor(.secondary)
-                Text(L10n.tr("library.empty_title"))
-                    .font(.headline)
-                Text(L10n.tr("library.empty_subtitle"))
-                    .font(.subheadline)
-                    .foregroundColor(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 32)
-                Button(L10n.tr("common.refresh")) {
-                    store.loadPurchasedApps(forceRefresh: true)
-                }
-                .buttonStyle(.bordered)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-            let matchingApps = computeFilteredApps()
-            if matchingApps.isEmpty {
-                VStack(spacing: 12) {
-                    Image(systemName: "line.3.horizontal.decrease.circle")
-                        .font(.system(size: 40))
-                        .foregroundColor(.secondary)
-                    Text(L10n.tr("library.no_filter_matches_title"))
-                        .font(.headline)
-                    Text(L10n.tr("library.no_filter_matches_subtitle"))
-                        .font(.subheadline)
+            ScrollableCenteredPlaceholder {
+                VStack(spacing: 14) {
+                    ProgressView()
+                        .scaleEffect(1.2)
+                    Text(L10n.tr("library.loading_title"))
+                        .font(.subheadline.weight(.medium))
+                        .multilineTextAlignment(.center)
+                    Text(L10n.tr("library.loading_subtitle"))
+                        .font(.caption)
                         .foregroundColor(.secondary)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 32)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(.vertical, 20)
+            }
+        } else if let err = store.purchasesError, store.purchasedApps.isEmpty {
+            ScrollableCenteredPlaceholder {
+                VStack(spacing: 14) {
+                    PlaceholderHeroIcon(systemName: "exclamationmark.triangle", color: .orange)
+                    Text(L10n.tr("library.failed_title"))
+                        .font(.headline)
+                        .multilineTextAlignment(.center)
+                    Text(err)
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 28)
+                    Button(L10n.tr("common.retry")) {
+                        store.loadPurchasedApps(forceRefresh: true)
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                .padding(.vertical, 20)
+            }
+        } else if store.purchasedApps.isEmpty {
+            ScrollableCenteredPlaceholder {
+                VStack(spacing: 14) {
+                    PlaceholderHeroIcon(systemName: "books.vertical")
+                    Text(L10n.tr("library.empty_title"))
+                        .font(.headline)
+                        .multilineTextAlignment(.center)
+                    Text(L10n.tr("library.empty_subtitle"))
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 32)
+                    Button(L10n.tr("common.refresh")) {
+                        store.loadPurchasedApps(forceRefresh: true)
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .padding(.vertical, 20)
+            }
+        } else {
+            let matchingApps = computeFilteredApps()
+            if matchingApps.isEmpty {
+                ScrollableCenteredPlaceholder {
+                    VStack(spacing: 12) {
+                        PlaceholderHeroIcon(systemName: "line.3.horizontal.decrease.circle")
+                        Text(L10n.tr("library.no_filter_matches_title"))
+                            .font(.headline)
+                            .multilineTextAlignment(.center)
+                        Text(L10n.tr("library.no_filter_matches_subtitle"))
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 32)
+                    }
+                    .padding(.vertical, 20)
+                }
             } else {
                 List {
-                    Section(
-                        header: Text(
-                            L10n.fmt(
-                                "library.count_header",
-                                matchingApps.count,
-                                store.purchasedApps.count
-                            )
+                    Text(
+                        L10n.fmt(
+                            "library.count_header",
+                            matchingApps.count,
+                            store.purchasedApps.count
                         )
-                    ) {
-                        ForEach(matchingApps, id: \.id) { purchased in
-                            let targetPlatform = selectedPlatformFilter ?? purchased.defaultPlatform
-                            NavigationLink {
-                                LazyView(
-                                    AppDetailView(
-                                        purchasedApp: purchased,
-                                        initialPlatform: targetPlatform
-                                    )
+                    )
+                    .font(.footnote.weight(.medium))
+                    .foregroundColor(.secondary)
+                    .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 4, trailing: 16))
+                    .listRowSeparator(.hidden)
+
+                    ForEach(matchingApps, id: \.id) { purchased in
+                        let targetPlatform = selectedPlatformFilter ?? purchased.defaultPlatform
+                        NavigationLink {
+                            LazyView(
+                                AppDetailView(
+                                    purchasedApp: purchased,
+                                    initialPlatform: targetPlatform
                                 )
-                            } label: {
-                                PurchasedAppRow(
-                                    app: purchased,
-                                    targetPlatform: targetPlatform,
-                                    store: store
-                                )
-                                .equatable()
-                            }
+                            )
+                        } label: {
+                            PurchasedAppRow(
+                                app: purchased,
+                                targetPlatform: targetPlatform,
+                                store: store
+                            )
+                            .equatable()
                         }
                     }
                 }
@@ -264,23 +277,24 @@ struct LibraryTabView: View {
     }
 
     private var signedOutPlaceholder: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "person.crop.circle.badge.checkmark")
-                .font(.system(size: 46))
-                .foregroundColor(.secondary)
-            Text(L10n.tr("library.signed_out_title"))
-                .font(.headline)
-            Text(L10n.tr("library.signed_out_subtitle"))
-                .font(.subheadline)
-                .foregroundColor(.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 32)
-            Button(L10n.tr("library.go_to_account_button")) {
-                store.selectedTab = .account
+        ScrollableCenteredPlaceholder {
+            VStack(spacing: 16) {
+                PlaceholderHeroIcon(systemName: "person.crop.circle.badge.checkmark")
+                Text(L10n.tr("library.signed_out_title"))
+                    .font(.headline)
+                    .multilineTextAlignment(.center)
+                Text(L10n.tr("library.signed_out_subtitle"))
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 32)
+                Button(L10n.tr("library.go_to_account_button")) {
+                    store.selectedTab = .account
+                }
+                .buttonStyle(.borderedProminent)
             }
-            .buttonStyle(.borderedProminent)
+            .padding(.vertical, 20)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -294,6 +308,20 @@ private struct PurchasedAppRow: View, Equatable {
         lhs.app == rhs.app
             && lhs.targetPlatform == rhs.targetPlatform
             && lhs.store === rhs.store
+    }
+
+    private var metadataSummary: String {
+        var parts: [String] = []
+        if let ver = app.version, !ver.isEmpty {
+            parts.append("v\(ver)")
+        }
+        if let rawDate = app.purchaseDate, !rawDate.isEmpty {
+            parts.append(String(rawDate.prefix(10)))
+        }
+        if parts.isEmpty {
+            parts.append("\(L10n.tr("detail.stat.app_id")) \(String(app.id))")
+        }
+        return parts.joined(separator: " · ")
     }
 
     var body: some View {
@@ -313,36 +341,12 @@ private struct PurchasedAppRow: View, Equatable {
                         .lineLimit(1)
                 }
 
-                HStack(spacing: 6) {
-                    if app.platforms.isEmpty {
-                        PlatformBadgePill(
-                            platform: targetPlatform,
-                            packageFormat: targetPlatform == .macos ? .pkg : .ipa
-                        )
-                        .equatable()
-                    } else {
-                        ForEach(app.platforms, id: \.self) { plat in
-                            PlatformBadgePill(
-                                platform: plat,
-                                packageFormat: plat == .macos ? .pkg : .ipa
-                            )
-                            .equatable()
-                        }
-                    }
-                }
+                platformBadgesView
 
-                HStack(spacing: 8) {
-                    if let ver = app.version {
-                        Text("v\(ver)")
-                    }
-                    Text("ID \(app.id)")
-                        .font(.system(.caption2, design: .monospaced))
-                    if let rawDate = app.purchaseDate {
-                        Text(String(rawDate.prefix(10)))
-                    }
-                }
-                .font(.caption2)
-                .foregroundColor(.secondary)
+                Text(verbatim: metadataSummary)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
             }
 
             Spacer(minLength: 4)
@@ -355,12 +359,54 @@ private struct PurchasedAppRow: View, Equatable {
                 )
             } label: {
                 Image(systemName: "arrow.down.circle.fill")
-                    .font(.system(size: 24))
+                    .font(.title2)
                     .foregroundColor(.accentColor)
             }
             .buttonStyle(.borderless)
             .accessibilityLabel(L10n.fmt("search.row.download_accessibility", app.name))
         }
         .padding(.vertical, 4)
+    }
+
+    @ViewBuilder
+    private var platformBadgesView: some View {
+        let platforms = app.platforms.isEmpty ? [targetPlatform] : app.platforms
+        let singleRow = HStack(spacing: 6) {
+            ForEach(platforms, id: \.self) { plat in
+                PlatformBadgePill(
+                    platform: plat,
+                    packageFormat: plat == .macos ? .pkg : .ipa
+                )
+                .equatable()
+            }
+        }
+
+        if platforms.count > 2, #available(iOS 16.0, *) {
+            ViewThatFits(in: .horizontal) {
+                singleRow
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        ForEach(Array(platforms.prefix(2)), id: \.self) { plat in
+                            PlatformBadgePill(
+                                platform: plat,
+                                packageFormat: plat == .macos ? .pkg : .ipa
+                            )
+                            .equatable()
+                        }
+                    }
+                    HStack(spacing: 6) {
+                        ForEach(Array(platforms.dropFirst(2)), id: \.self) { plat in
+                            PlatformBadgePill(
+                                platform: plat,
+                                packageFormat: plat == .macos ? .pkg : .ipa
+                            )
+                            .equatable()
+                        }
+                    }
+                }
+            }
+        } else {
+            singleRow
+        }
     }
 }

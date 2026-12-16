@@ -32,6 +32,9 @@ struct RootTabView: View {
                 }
                 .tag(RootTab.account)
         }
+        .overlay(alignment: .top) {
+            ToastBannerOverlay(toast: store.toast)
+        }
         .sheet(isPresented: $otaManager.showCaGuideSheet) {
             CaTrustGuideSheet(sessionState: otaManager.sessionState)
                 .environmentObject(otaManager)
@@ -51,5 +54,35 @@ struct RootTabView: View {
                 Text(store.alertMessage ?? "")
             }
         )
+    }
+}
+
+private struct ToastBannerOverlay: View {
+    @ObservedObject var toast: ToastBannerState
+
+    var body: some View {
+        if let message = toast.message {
+            HStack(spacing: 8) {
+                Image(systemName: toast.systemImage)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(.accentColor)
+                Text(message)
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+            )
+            .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .transition(.move(edge: .top).combined(with: .opacity))
+            .allowsHitTesting(false)
+        }
     }
 }

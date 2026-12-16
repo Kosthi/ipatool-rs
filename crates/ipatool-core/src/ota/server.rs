@@ -63,6 +63,9 @@ pub struct OtaServerConfig {
     pub host: Option<String>,
     pub bind_ip: IpAddr,
     pub port: Option<u16>,
+    /// When `true`, derives a stable session token from the persistent Root CA fingerprint and
+    /// IPA `bundle_id` so iOS `appstored` retries can reconnect after the app is force-killed.
+    pub deterministic_token: bool,
 }
 
 impl OtaServerConfig {
@@ -73,6 +76,7 @@ impl OtaServerConfig {
             host: None,
             bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             port: None,
+            deterministic_token: false,
         }
     }
 }
@@ -152,10 +156,14 @@ impl OtaServer {
         } else {
             config.bind_ip
         };
-        let listener = bind_listener(bind_ip, config.port).await?;
+        let (listener, v6_loopback_listener) = bind_listeners(bind_ip, config.port).await?;
         let local_port = listener.local_addr()?.port();
 
-        let token = generate_session_token()?;
+        let token = if config.deterministic_token {
+            deterministic_session_token(ca.fingerprint_sha256(), &metadata.bundle_id)
+        } else {
+            generate_session_token()?
+        };
         let default_authority = format_authority(&host, local_port);
 
         let landing_url = format!("http://{default_authority}/{token}");
@@ -201,6 +209,7 @@ impl OtaServer {
         let stopped = CancellationToken::new();
         tokio::spawn(run_accept_loop(
             listener,
+            v6_loopback_listener,
             tls_acceptor,
             shared,
             stop.clone(),
@@ -293,20 +302,78 @@ impl TransferTracker {
     }
 }
 
-async fn bind_listener(bind_ip: IpAddr, port: Option<u16>) -> Result<TcpListener, IpaError> {
-    match port {
-        Some(explicit_port) => {
-            Ok(TcpListener::bind(SocketAddr::new(bind_ip, explicit_port)).await?)
+async fn bind_listeners(
+    bind_ip: IpAddr,
+    port: Option<u16>,
+) -> Result<(TcpListener, Option<TcpListener>), IpaError> {
+    if bind_ip == IpAddr::V4(Ipv4Addr::LOCALHOST) {
+        // For local loopback OTA, also listen on `[::1]:port` so clients resolving `localhost`
+        // over IPv6 reach the exact same session instead of hitting ECONNREFUSED.
+        let fixed_port = port.filter(|&p| p != 0);
+        if let Some(explicit_port) = fixed_port {
+            let v4 = TcpListener::bind(SocketAddr::new(bind_ip, explicit_port)).await?;
+            let v6 = TcpListener::bind(SocketAddr::new(
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+                explicit_port,
+            ))
+            .await
+            .ok();
+            return Ok((v4, v6));
         }
+
+        if port.is_none()
+            && let Ok(v4) =
+                TcpListener::bind(SocketAddr::new(bind_ip, DEFAULT_PREFERRED_PORT)).await
+        {
+            let p = v4.local_addr()?.port();
+            if let Ok(v6) =
+                TcpListener::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), p)).await
+            {
+                return Ok((v4, Some(v6)));
+            }
+            drop(v4);
+        }
+
+        let mut last_v4 = None;
+        for _ in 0..4 {
+            let v4 = TcpListener::bind(SocketAddr::new(bind_ip, 0)).await?;
+            let p = v4.local_addr()?.port();
+            match TcpListener::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), p)).await {
+                Ok(v6) => return Ok((v4, Some(v6))),
+                Err(_) => last_v4 = Some(v4),
+            }
+        }
+        return Ok((last_v4.expect("at least one v4 bind succeeded"), None));
+    }
+
+    let primary = match port {
+        Some(explicit_port) => TcpListener::bind(SocketAddr::new(bind_ip, explicit_port)).await?,
         None => match TcpListener::bind(SocketAddr::new(bind_ip, DEFAULT_PREFERRED_PORT)).await {
-            Ok(listener) => Ok(listener),
-            Err(_) => Ok(TcpListener::bind(SocketAddr::new(bind_ip, 0)).await?),
+            Ok(listener) => listener,
+            Err(_) => TcpListener::bind(SocketAddr::new(bind_ip, 0)).await?,
         },
+    };
+    Ok((primary, None))
+}
+
+async fn accept_next(
+    primary: &TcpListener,
+    secondary: Option<&TcpListener>,
+) -> std::io::Result<(TcpStream, SocketAddr)> {
+    match secondary {
+        Some(sec) => {
+            tokio::select! {
+                res = primary.accept() => res,
+                res = sec.accept() => res,
+            }
+        }
+        None => primary.accept().await,
     }
 }
 
 async fn run_accept_loop(
     listener: TcpListener,
+    secondary_listener: Option<TcpListener>,
     tls_acceptor: TlsAcceptor,
     state: Arc<ServerState>,
     stop: CancellationToken,
@@ -316,7 +383,7 @@ async fn run_accept_loop(
     loop {
         tokio::select! {
             _ = stop.cancelled() => break,
-            accepted = listener.accept() => {
+            accepted = accept_next(&listener, secondary_listener.as_ref()) => {
                 let Ok((stream, _peer)) = accepted else {
                     continue;
                 };
@@ -336,6 +403,7 @@ async fn run_accept_loop(
         }
     }
 
+    drop(secondary_listener);
     drop(listener);
     let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, graceful.shutdown()).await;
     stopped.cancel();
@@ -409,9 +477,13 @@ async fn handle_http_request(
         return Ok(not_found_response());
     };
 
-    match (method, subpath) {
-        (Method::GET, "" | "/") => {
-            let _ = state.event_tx.send(OtaEvent::LandingVisited);
+    let is_head = method == Method::HEAD;
+
+    match (&method, subpath) {
+        (&Method::GET | &Method::HEAD, "" | "/") => {
+            if !is_head {
+                let _ = state.event_tx.send(OtaEvent::LandingVisited);
+            }
 
             let accept_lang = req
                 .headers()
@@ -432,17 +504,25 @@ async fn handle_http_request(
                 ca_fingerprint: &state.ca_fingerprint,
                 lang,
             });
+            let html_bytes = Bytes::from(html);
 
             Ok(Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "text/html; charset=utf-8")
+                .header(CONTENT_LENGTH, html_bytes.len())
                 .header(CACHE_CONTROL, "no-store")
                 .header(VARY, "Accept-Language")
-                .body(full_body(Bytes::from(html)))
+                .body(if is_head {
+                    empty_body()
+                } else {
+                    full_body(html_bytes)
+                })
                 .unwrap())
         }
-        (Method::GET, "/ca.cer") => {
-            let _ = state.event_tx.send(OtaEvent::CaDownloaded);
+        (&Method::GET | &Method::HEAD, "/ca.cer") => {
+            if !is_head {
+                let _ = state.event_tx.send(OtaEvent::CaDownloaded);
+            }
             Ok(Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "application/x-x509-ca-cert")
@@ -452,29 +532,38 @@ async fn handle_http_request(
                 )
                 .header(CONTENT_LENGTH, state.ca_der.len())
                 .header(CACHE_CONTROL, "no-store")
-                .body(full_body(state.ca_der.clone()))
+                .body(if is_head {
+                    empty_body()
+                } else {
+                    full_body(state.ca_der.clone())
+                })
                 .unwrap())
         }
-        (Method::OPTIONS, "/ping") => Ok(Response::builder()
+        (&Method::OPTIONS, "/ping") => Ok(Response::builder()
             .status(StatusCode::NO_CONTENT)
             .header(ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-            .header(ACCESS_CONTROL_ALLOW_METHODS, "GET, OPTIONS")
+            .header(ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
             .header(CACHE_CONTROL, "no-store")
             .body(empty_body())
             .unwrap()),
-        (Method::GET, "/ping") => {
-            if is_tls {
+        (&Method::GET | &Method::HEAD, "/ping") => {
+            if is_tls && !is_head {
                 let _ = state.event_tx.send(OtaEvent::HttpsVerified);
             }
             Ok(Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+                .header(CONTENT_LENGTH, 2)
                 .header(ACCESS_CONTROL_ALLOW_ORIGIN, "*")
                 .header(CACHE_CONTROL, "no-store")
-                .body(full_body(Bytes::from_static(b"ok")))
+                .body(if is_head {
+                    empty_body()
+                } else {
+                    full_body(Bytes::from_static(b"ok"))
+                })
                 .unwrap())
         }
-        (Method::GET, "/manifest.plist") => {
+        (&Method::GET | &Method::HEAD, "/manifest.plist") => {
             let _ = state.event_tx.send(OtaEvent::ManifestRequested);
             let authority = resolve_request_authority(&req, &state);
             let ipa_url = format!("https://{authority}/{}/app.ipa", state.token);
@@ -486,20 +575,24 @@ async fn handle_http_request(
             };
             Ok(Response::builder()
                 .status(StatusCode::OK)
-                .header(CONTENT_TYPE, "text/xml; charset=utf-8")
+                .header(CONTENT_TYPE, "text/xml")
                 .header(CONTENT_LENGTH, xml.len())
                 .header(CACHE_CONTROL, "no-store")
-                .body(full_body(Bytes::from(xml)))
+                .body(if is_head {
+                    empty_body()
+                } else {
+                    full_body(Bytes::from(xml))
+                })
                 .unwrap())
         }
-        (Method::HEAD, "/app.ipa") => Ok(Response::builder()
+        (&Method::HEAD, "/app.ipa") => Ok(Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "application/octet-stream")
             .header(ACCEPT_RANGES, "bytes")
             .header(CONTENT_LENGTH, state.file_size)
             .body(empty_body())
             .unwrap()),
-        (Method::GET, "/app.ipa") => Ok(serve_ipa_stream(&req, state).await),
+        (&Method::GET, "/app.ipa") => Ok(serve_ipa_stream(&req, state).await),
         _ => Ok(not_found_response()),
     }
 }
@@ -507,9 +600,19 @@ async fn handle_http_request(
 async fn serve_ipa_stream(req: &Request<Incoming>, state: Arc<ServerState>) -> Response<OtaBody> {
     let total = state.file_size;
     let range_header = req.headers().get(RANGE).and_then(|v| v.to_str().ok());
-    let (status, start, end, is_partial) =
+    let (status, start, end, is_partial, is_resume_to_eof) =
         match range_header.and_then(|h| parse_byte_range(h, total)) {
-            Some(RangeParse::Satisfiable(s, e)) => (StatusCode::PARTIAL_CONTENT, s, e, true),
+            Some(RangeParse::Satisfiable {
+                start: s,
+                end: e,
+                is_suffix,
+            }) => (
+                StatusCode::PARTIAL_CONTENT,
+                s,
+                e,
+                true,
+                !is_suffix && s > 0 && e + 1 == total,
+            ),
             Some(RangeParse::Unsatisfiable) => {
                 return Response::builder()
                     .status(StatusCode::RANGE_NOT_SATISFIABLE)
@@ -517,7 +620,7 @@ async fn serve_ipa_stream(req: &Request<Incoming>, state: Arc<ServerState>) -> R
                     .body(empty_body())
                     .unwrap();
             }
-            None => (StatusCode::OK, 0, total - 1, false),
+            None => (StatusCode::OK, 0, total - 1, false, false),
         };
 
     let mut file = match tokio::fs::File::open(&state.ipa_path).await {
@@ -543,6 +646,15 @@ async fn serve_ipa_stream(req: &Request<Incoming>, state: Arc<ServerState>) -> R
         let mut tracker = state.tracker.lock().unwrap();
         if tracker.completed && start == 0 {
             *tracker = TransferTracker::default();
+        }
+        // A non-suffix `Range: bytes=<start>-` or `bytes=<start>-<total-1>` (with `start > 0`)
+        // means the client (e.g. iOS `appstored` resuming after a mid-install force-kill, which
+        // sends explicit `bytes=<start>-<total-1>`) already holds `0..start`. Credit that prefix
+        // so progress starts at the resumed offset and reaches `TransferComplete` at EOF.
+        // Suffix probes (`bytes=-64`) and mid-file slices (`end < total - 1`) leave
+        // `is_resume_to_eof` false, so ZIP EOCD tail reads still never trigger premature completion.
+        if is_resume_to_eof {
+            tracker.cover(0, start);
         }
         if tracker.started_at.is_none() {
             tracker.started_at = Some(Instant::now());
@@ -648,7 +760,13 @@ fn record_chunk_progress(
 }
 
 enum RangeParse {
-    Satisfiable(u64, u64),
+    Satisfiable {
+        start: u64,
+        end: u64,
+        /// `true` for suffix byte-range specs (`bytes=-N`), `false` for explicit-start ranges
+        /// (`bytes=<start>-` and `bytes=<start>-<end>`).
+        is_suffix: bool,
+    },
     Unsatisfiable,
 }
 
@@ -669,7 +787,11 @@ fn parse_byte_range(header: &str, total: u64) -> Option<RangeParse> {
             return Some(RangeParse::Unsatisfiable);
         }
         let start = total.saturating_sub(suffix_len);
-        Some(RangeParse::Satisfiable(start, total - 1))
+        Some(RangeParse::Satisfiable {
+            start,
+            end: total - 1,
+            is_suffix: true,
+        })
     } else {
         let start: u64 = start_str.parse().ok()?;
         if start >= total {
@@ -684,7 +806,11 @@ fn parse_byte_range(header: &str, total: u64) -> Option<RangeParse> {
             }
             parsed_end.min(total - 1)
         };
-        Some(RangeParse::Satisfiable(start, end))
+        Some(RangeParse::Satisfiable {
+            start,
+            end,
+            is_suffix: false,
+        })
     }
 }
 
@@ -920,6 +1046,22 @@ fn generate_session_token() -> Result<String, IpaError> {
         .collect())
 }
 
+fn deterministic_session_token(ca_fingerprint: &str, bundle_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+
+    let mut hasher = Sha256::new();
+    hasher.update(ca_fingerprint.as_bytes());
+    hasher.update(b":");
+    hasher.update(bundle_id.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(12);
+    for b in &digest[..6] {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
 fn format_authority(host: &str, port: u16) -> String {
     if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]:{port}")
@@ -1118,6 +1260,37 @@ mod tests {
         assert!(events.contains(&OtaEvent::TransferComplete {
             total: expected_ipa_bytes.len() as u64,
         }));
+
+        // 3. Simulate a restarted server where `appstored` resumes from a non-zero offset via an
+        // explicit-end `Range: bytes=<offset>-<total-1>` request (as iOS `BackgroundDataTask` does)
+        // without re-requesting `0..offset`.
+        let mut cfg2 = OtaServerConfig::new(ipa_path.clone(), base_dir.join("ca"));
+        cfg2.host = Some("127.0.0.1".into());
+        cfg2.bind_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        cfg2.port = Some(0);
+        cfg2.deterministic_token = true;
+        let (server2, mut rx2) = OtaServer::start(cfg2).await.unwrap();
+        let closed_resume_range = format!("bytes=4096-{}", expected_ipa_bytes.len() - 1);
+        let resume_resp = tls_client
+            .get(&server2.info().ipa_url)
+            .header("Range", closed_resume_range)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resume_resp.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+        let resume_bytes = resume_resp.bytes().await.unwrap();
+        assert_eq!(&resume_bytes[..], &expected_ipa_bytes[4096..]);
+        let mut events2 = Vec::new();
+        while let Ok(ev) = rx2.try_recv() {
+            events2.push(ev);
+        }
+        assert!(events2.contains(&OtaEvent::TransferComplete {
+            total: expected_ipa_bytes.len() as u64,
+        }));
+        server2.shutdown();
+        tokio::time::timeout(Duration::from_secs(2), server2.stopped())
+            .await
+            .expect("restarted server should stop cleanly");
 
         // Both clients still hold idle keep-alive connections; a graceful stop closes them.
         server.shutdown();
