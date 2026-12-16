@@ -181,11 +181,8 @@ async fn download_inner(
         })
         .unwrap_or("app");
     let ext = package_format.extension();
-    let filename = if platform == Platform::IPhone {
-        format!("{bid}_{filename_version}_{version}.{ext}")
-    } else {
-        format!("{bid}_{platform}_{filename_version}_{version}.{ext}")
-    };
+    let filename =
+        default_output_filename(bid, account_id, filename_version, version, platform, ext);
     let partial_path = staging_path(output.as_deref(), &filename, account_id, filename_version);
     let dest = output.unwrap_or_else(|| PathBuf::from(&filename));
 
@@ -273,6 +270,22 @@ async fn download_inner(
     Ok(())
 }
 
+pub(crate) fn default_output_filename(
+    bundle_id: &str,
+    account_id: &AccountId,
+    version_id: &str,
+    version: &str,
+    platform: Platform,
+    ext: &str,
+) -> String {
+    let acc = account_id.as_str();
+    if platform == Platform::IPhone {
+        format!("{bundle_id}_{acc}_{version_id}_{version}.{ext}")
+    } else {
+        format!("{bundle_id}_{platform}_{acc}_{version_id}_{version}.{ext}")
+    }
+}
+
 /// The `.partial` file a download to `output` (or to `filename`) is staged in, isolated by
 /// immutable `account_id` (and `version_id` for `-o`) so concurrent multi-account CLI downloads
 /// never corrupt each other's `.partial` files.
@@ -282,16 +295,68 @@ fn staging_path(
     account_id: &AccountId,
     version_id: &str,
 ) -> PathBuf {
-    let acc = account_id.as_str();
     match output {
-        Some(dest) => PathBuf::from(format!("{}.{acc}.{version_id}.partial", dest.display())),
-        None => PathBuf::from(format!("{filename}.{acc}.partial")),
+        Some(dest) => PathBuf::from(format!(
+            "{}.{}.{version_id}.partial",
+            dest.display(),
+            account_id.as_str()
+        )),
+        None => PathBuf::from(format!("{filename}.partial")),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_output_filename_includes_immutable_account_id_across_platforms() {
+        let acc_us = AccountId::new("1001").unwrap();
+        let acc_jp = AccountId::new("2002").unwrap();
+
+        let iphone_us = default_output_filename(
+            "com.example.app",
+            &acc_us,
+            "865432100",
+            "1.2.3",
+            Platform::IPhone,
+            "ipa",
+        );
+        let iphone_jp = default_output_filename(
+            "com.example.app",
+            &acc_jp,
+            "865432100",
+            "1.2.3",
+            Platform::IPhone,
+            "ipa",
+        );
+        assert_eq!(iphone_us, "com.example.app_1001_865432100_1.2.3.ipa");
+        assert_eq!(iphone_jp, "com.example.app_2002_865432100_1.2.3.ipa");
+        assert_ne!(iphone_us, iphone_jp);
+
+        assert_eq!(
+            default_output_filename(
+                "com.example.app",
+                &acc_us,
+                "865432100",
+                "1.2.3",
+                Platform::IPad,
+                "ipa"
+            ),
+            "com.example.app_ipad_1001_865432100_1.2.3.ipa"
+        );
+        assert_eq!(
+            default_output_filename(
+                "com.apple.dt.Xcode",
+                &acc_us,
+                "893468794",
+                "16.2",
+                Platform::MacOS,
+                "pkg"
+            ),
+            "com.apple.dt.Xcode_macos_1001_893468794_16.2.pkg"
+        );
+    }
 
     #[test]
     fn staging_path_keeps_builds_and_accounts_apart() {
@@ -310,13 +375,17 @@ mod tests {
             staging_path(Some(Path::new("out/app.ipa")), "unused", &acc1, "123"),
             staging_path(Some(Path::new("out/app.ipa")), "unused", &acc2, "123")
         );
+        let f1 =
+            default_output_filename("com.example", &acc1, "123", "1.0", Platform::IPhone, "ipa");
+        let f2 =
+            default_output_filename("com.example", &acc2, "123", "1.0", Platform::IPhone, "ipa");
         assert_eq!(
-            staging_path(None, "com.example_123_1.0.ipa", &acc1, "123"),
-            PathBuf::from("com.example_123_1.0.ipa.1001.partial")
+            staging_path(None, &f1, &acc1, "123"),
+            PathBuf::from("com.example_1001_123_1.0.ipa.partial")
         );
         assert_ne!(
-            staging_path(None, "com.example_123_1.0.ipa", &acc1, "123"),
-            staging_path(None, "com.example_123_1.0.ipa", &acc2, "123")
+            staging_path(None, &f1, &acc1, "123"),
+            staging_path(None, &f2, &acc2, "123")
         );
     }
 }

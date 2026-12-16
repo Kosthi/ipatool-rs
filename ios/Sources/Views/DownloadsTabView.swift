@@ -24,8 +24,7 @@ struct DownloadsTabView: View {
                                 ForEach(store.activeDownloads) { task in
                                     ActiveDownloadRow(
                                         task: task,
-                                        isDifferentFromActiveAccount: !task.accountId.isEmpty
-                                            && store.account?.id != task.accountId,
+                                        isDifferentFromActiveAccount: store.account?.id != task.accountId,
                                         onPause: {
                                             store.pauseActiveDownload(id: task.id)
                                         },

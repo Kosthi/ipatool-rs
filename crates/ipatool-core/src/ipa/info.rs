@@ -140,15 +140,6 @@ pub fn read_ipa_apple_id(path: &Path) -> Option<String> {
 fn apple_id_from_itunes_dict(dict: &plist::Dictionary) -> Option<String> {
     non_empty_str(dict, "apple-id")
         .or_else(|| non_empty_str(dict, "userName"))
-        .or_else(|| {
-            dict.iter()
-                .find(|(k, _)| {
-                    k.eq_ignore_ascii_case("apple-id") || k.eq_ignore_ascii_case("userName")
-                })
-                .and_then(|(_, v)| v.as_string())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
         .map(String::from)
 }
 
@@ -156,12 +147,9 @@ fn read_plist_dict(
     zip: &mut zip::ZipArchive<std::fs::File>,
     entry_name: &str,
 ) -> Result<plist::Dictionary, String> {
-    let entry = zip.by_name(entry_name).map_err(|e| e.to_string())?;
+    let mut entry = zip.by_name(entry_name).map_err(|e| e.to_string())?;
     let mut buf = Vec::new();
-    entry
-        .take(8 * 1024 * 1024)
-        .read_to_end(&mut buf)
-        .map_err(|e| e.to_string())?;
+    entry.read_to_end(&mut buf).map_err(|e| e.to_string())?;
     plist::from_bytes(&buf).map_err(|e| e.to_string())
 }
 
@@ -277,7 +265,7 @@ mod tests {
         let opts = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Stored);
 
-        // 1. Valid IPA with trimmed whitespace and mixed-case `apple-id` key/value.
+        // 1. Valid IPA with trimmed whitespace and mixed-case `apple-id` value.
         let valid_ipa = base.join("valid.ipa");
         {
             let mut zip_buf = std::io::Cursor::new(Vec::new());
@@ -285,7 +273,7 @@ mod tests {
                 let mut zip = zip::ZipWriter::new(&mut zip_buf);
                 let mut meta = plist::Dictionary::new();
                 meta.insert(
-                    "Apple-ID".into(),
+                    "apple-id".into(),
                     plist::Value::String("  Alice@Example.COM \n".into()),
                 );
                 let mut plist_bytes = Vec::new();

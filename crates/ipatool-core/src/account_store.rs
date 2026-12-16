@@ -382,8 +382,12 @@ impl AccountStore {
 
         let next_used = next_monotonic_timestamp(&index.accounts, now_unix());
         if let Some(existing) = index.accounts.iter_mut().find(|a| a.id == *id) {
-            existing.email = account.email.clone();
-            existing.name = account.name.clone();
+            if !account.email.trim().is_empty() {
+                existing.email = account.email.clone();
+            }
+            if !account.name.trim().is_empty() {
+                existing.name = account.name.clone();
+            }
             if !account.directory_services_id.trim().is_empty() {
                 existing.directory_services_id = account.directory_services_id.clone();
             }
@@ -485,10 +489,10 @@ impl AccountStore {
 
     /// Revokes all accounts, cleaning all per-account secrets, cookies, and legacy v0.4.0 residue.
     ///
-    /// Deletes each registered account's secret before removing it from `accounts.json`; if any
-    /// account's native keyring entry cannot be deleted (e.g. locked keyring), that account stays
-    /// in `accounts.json` so a later `revoke_all` after unlocking can still clean it, and the
-    /// error is returned.
+    /// Deletes each registered account's secret before removing it from `accounts.json`. When an
+    /// account has no fallback credentials file on disk and deleting its native keyring entry
+    /// fails (e.g. locked keyring), that account stays in `accounts.json` so a later `revoke_all`
+    /// after unlocking can still clean it, and the error is returned.
     pub fn revoke_all(&self) -> Result<usize, IpaError> {
         let _lock = self.acquire_lock()?;
         let mut index = self.read_disk_index_or_default()?;
@@ -623,18 +627,6 @@ impl AccountStore {
             ))
         })?;
 
-        let legacy_cookies = self.data_dir.join(COOKIES_FILE_NAME);
-        let legacy_cookie_bytes = if legacy_cookies.is_file() {
-            Some(std::fs::read(&legacy_cookies).map_err(|e| {
-                IpaError::Credential(format!(
-                    "failed to read legacy cookies {}: {e}",
-                    legacy_cookies.display()
-                ))
-            })?)
-        } else {
-            None
-        };
-
         // Step 1: Write secret into the new multi-account slot (`account:<id>` or `accounts/<id>/credentials.json`).
         store_account_secret_with(
             self.native.as_ref(),
@@ -644,15 +636,40 @@ impl AccountStore {
             &legacy_account,
         )?;
 
-        // Step 2: Copy legacy `<data_dir>/cookies.json` to `<data_dir>/accounts/<id>/cookies.json` (`0600`) if present.
-        if let Some(cookie_bytes) = legacy_cookie_bytes {
-            let new_cookies = self.cookie_path_for(&id);
-            write_private_atomic(&new_cookies, &cookie_bytes).map_err(|e| {
-                IpaError::Credential(format!(
-                    "failed to migrate cookies to {}: {e}",
-                    new_cookies.display()
-                ))
-            })?;
+        // Step 2: Best-effort migration of legacy `<data_dir>/cookies.json` to
+        // `<data_dir>/accounts/<id>/cookies.json` (`0600`) after verifying valid cookie JSON.
+        let legacy_cookies = self.data_dir.join(COOKIES_FILE_NAME);
+        match std::fs::read(&legacy_cookies) {
+            Ok(cookie_bytes) => {
+                #[allow(deprecated)]
+                let parsed = cookie_store::CookieStore::load_json(std::io::BufReader::new(
+                    std::io::Cursor::new(&cookie_bytes),
+                ));
+                match parsed {
+                    Ok(_) => {
+                        let new_cookies = self.cookie_path_for(&id);
+                        if let Err(e) = write_private_atomic(&new_cookies, &cookie_bytes) {
+                            tracing::warn!(
+                                "skipping legacy cookies migration to {}: {e}",
+                                new_cookies.display()
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "skipping legacy cookies migration from {}: invalid cookie JSON ({e})",
+                            legacy_cookies.display()
+                        );
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!(
+                    "skipping legacy cookies migration from {}: {e}",
+                    legacy_cookies.display()
+                );
+            }
         }
 
         // Step 3 (Commit Point): Atomically write `<data_dir>/accounts.json`.
@@ -869,11 +886,6 @@ pub fn resolve_in_slice(
                 }
             }
 
-            // Fallback for deterministic `email_<hash>` legacy AccountIds.
-            if let Some(by_id) = accounts.iter().find(|a| a.id.as_str() == token) {
-                return Ok(by_id.clone());
-            }
-
             Err(IpaError::Credential(format!(
                 "no account matching '{token}'"
             )))
@@ -962,6 +974,17 @@ mod tests {
         }
     }
 
+    fn sample_cookie_json_bytes(name: &str, value: &str) -> Vec<u8> {
+        let url = reqwest::Url::parse("https://buy.itunes.apple.com/").unwrap();
+        let mut jar = cookie_store::CookieStore::default();
+        jar.parse(&format!("{name}={value}; Path=/; Domain=apple.com"), &url)
+            .unwrap();
+        let mut buf = Vec::new();
+        #[allow(deprecated)]
+        jar.save_json(&mut buf).unwrap();
+        buf
+    }
+
     #[test]
     fn empty_open_does_not_create_accounts_json_on_disk() {
         let dir = TempDir::new("empty");
@@ -981,7 +1004,8 @@ mod tests {
         let native = Arc::new(MockNative::holding(LEGACY_ACCOUNT_KEY, &legacy));
 
         let legacy_cookies = dir.0.join("cookies.json");
-        std::fs::write(&legacy_cookies, b"[{\"cookie\":\"legacy\"}]").unwrap();
+        let expected_cookies = sample_cookie_json_bytes("mz_at0", "legacy");
+        std::fs::write(&legacy_cookies, &expected_cookies).unwrap();
 
         let store =
             AccountStore::open_with_native(&dir.0, StoreMode::Auto, Arc::clone(&native)).unwrap();
@@ -997,10 +1021,7 @@ mod tests {
 
         // Cookies copied to `accounts/111222333/cookies.json` with 0600 permissions, root removed.
         let migrated_cookies = store.cookie_path_for(&id);
-        assert_eq!(
-            std::fs::read(&migrated_cookies).unwrap(),
-            b"[{\"cookie\":\"legacy\"}]"
-        );
+        assert_eq!(std::fs::read(&migrated_cookies).unwrap(), expected_cookies);
         assert!(!legacy_cookies.exists());
         #[cfg(unix)]
         {
@@ -1028,7 +1049,8 @@ mod tests {
         )
         .unwrap();
         let legacy_cookies = dir.0.join("cookies.json");
-        std::fs::write(&legacy_cookies, b"jp-cookies").unwrap();
+        let expected_cookies = sample_cookie_json_bytes("mz_at0_jp", "jp-session");
+        std::fs::write(&legacy_cookies, &expected_cookies).unwrap();
 
         let native = Arc::new(MockNative::default());
         let store = AccountStore::open_with_native(&dir.0, StoreMode::File, native).unwrap();
@@ -1040,7 +1062,7 @@ mod tests {
         assert!(account_credentials_file(&dir.0, &id).exists());
         assert_eq!(
             std::fs::read(store.cookie_path_for(&id)).unwrap(),
-            b"jp-cookies"
+            expected_cookies
         );
         assert_eq!(
             store.load_account(&id).unwrap().unwrap().email,
@@ -1100,9 +1122,13 @@ mod tests {
             "refreshed-login-tok"
         );
 
-        // Background token refresh on `2002` must NOT alter `active_account_id` (`1001`) or `2002`'s alias (`"jp"`).
+        // Background token refresh on `2002` must NOT alter `active_account_id` (`1001`) or `2002`'s alias (`"jp"`),
+        // and must preserve existing `name` / `store_front` / `pod` when omitted.
         let mut jp_refreshed = jp_acc.clone();
         jp_refreshed.password_token = "jp-new-tok".to_string();
+        jp_refreshed.name = String::new();
+        jp_refreshed.store_front = String::new();
+        jp_refreshed.pod = None;
         store
             .update_refreshed_account(&AccountId::new("2002").unwrap(), &jp_refreshed)
             .unwrap();
@@ -1112,6 +1138,9 @@ mod tests {
         );
         let jp_meta = store.resolve(Some("jp")).unwrap();
         assert_eq!(jp_meta.alias.as_deref(), Some("jp"));
+        assert_eq!(jp_meta.name, "Bob JP");
+        assert_eq!(jp_meta.store_front, "143462-9,29");
+        assert_eq!(jp_meta.pod.as_deref(), Some("14"));
         assert_eq!(
             store
                 .load_account(&AccountId::new("2002").unwrap())
@@ -1348,7 +1377,7 @@ mod tests {
     }
 
     #[test]
-    fn account_selector_parse_classifies_boundaries_and_legacy_empty_dsid_migrates() {
+    fn account_selector_parse_classifies_boundaries_and_rejects_legacy_empty_dsid() {
         assert_eq!(
             AccountSelector::parse("  User@Example.COM ").unwrap(),
             AccountSelector::Email("user@example.com".into())
@@ -1363,27 +1392,67 @@ mod tests {
         );
         assert!(AccountSelector::parse("   ").is_err());
 
-        // Legacy account with empty DSID migrates via deterministic `email_<hash>` id.
+        // Legacy account with empty DSID is rejected gracefully without writing empty `accounts.json`.
         let dir = TempDir::new("empty-dsid");
         let legacy = make_account("", "Legacy.User@Example.com", "Legacy", "143441");
         let native = Arc::new(MockNative::holding(LEGACY_ACCOUNT_KEY, &legacy));
         let store = AccountStore::open_with_native(&dir.0, StoreMode::Auto, native).unwrap();
-
-        let active = store.active_account_id().unwrap();
-        assert!(active.as_str().starts_with("email_"));
-        assert_eq!(
-            store.resolve(Some("legacy.user@example.com")).unwrap().id,
-            active
-        );
-        assert_eq!(store.resolve(Some(active.as_str())).unwrap().id, active);
+        assert!(store.list().is_empty());
+        assert!(store.active_account_id().is_none());
+        assert!(!store.accounts_file().exists());
 
         // Revoking a non-active account keeps `active_account_id` unchanged.
+        let first = make_account("1010", "first@example.com", "First", "143441");
         let second = make_account("4242", "second@example.jp", "Second", "143462");
+        let out_first = store.upsert_login(&first, None, true).unwrap();
         store.upsert_login(&second, None, false).unwrap();
         let rev = store.revoke(&AccountId::new("4242").unwrap()).unwrap();
         assert!(!rev.was_active);
         assert!(rev.new_active.is_none());
-        assert_eq!(store.active_account_id(), Some(active));
+        assert_eq!(store.active_account_id(), Some(out_first.metadata.id));
+    }
+
+    #[test]
+    fn corrupt_or_unreadable_legacy_v040_cookies_do_not_abort_credential_migration() {
+        // 1. Corrupt `cookies.json` content: credentials and `accounts.json` still migrate cleanly,
+        //    and no corrupt `accounts/<id>/cookies.json` is written.
+        let dir = TempDir::new("corrupt-legacy-cookies");
+        let legacy = make_account("777888999", "cookietest@example.com", "Cookie", "143441");
+        write_private_atomic(
+            &legacy_credentials_file(&dir.0),
+            serde_json::to_string(&legacy).unwrap().as_bytes(),
+        )
+        .unwrap();
+        let legacy_cookies = dir.0.join("cookies.json");
+        std::fs::write(&legacy_cookies, b"{corrupt-not-cookie-store-json").unwrap();
+
+        let native = Arc::new(MockNative::default());
+        let store = AccountStore::open_with_native(&dir.0, StoreMode::File, native).unwrap();
+        let id = AccountId::new("777888999").unwrap();
+        assert_eq!(store.active_account_id(), Some(id.clone()));
+        assert!(store.accounts_file().is_file());
+        assert!(account_credentials_file(&dir.0, &id).is_file());
+        assert!(
+            !store.cookie_path_for(&id).exists(),
+            "corrupt legacy cookies.json must not be copied into per-account cookies.json"
+        );
+        assert!(!legacy_cookies.exists());
+
+        // 2. Unreadable `cookies.json` (directory in place of file, so `std::fs::read` fails with I/O error):
+        //    migration still commits credentials and `accounts.json`.
+        let dir2 = TempDir::new("unreadable-legacy-cookies");
+        write_private_atomic(
+            &legacy_credentials_file(&dir2.0),
+            serde_json::to_string(&legacy).unwrap().as_bytes(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir2.0.join("cookies.json")).unwrap();
+
+        let native2 = Arc::new(MockNative::default());
+        let store2 = AccountStore::open_with_native(&dir2.0, StoreMode::File, native2).unwrap();
+        assert_eq!(store2.active_account_id(), Some(id.clone()));
+        assert!(store2.accounts_file().is_file());
+        assert!(!store2.cookie_path_for(&id).exists());
     }
 
     #[test]

@@ -143,6 +143,10 @@ pub enum Action {
     LoginError(String),
     SwitchAccount(AccountId),
     RevokeAccount(AccountId),
+    SaveAccountAlias {
+        account_id: AccountId,
+        alias: String,
+    },
     AccountRefreshed {
         account_id: AccountId,
         account: Account,

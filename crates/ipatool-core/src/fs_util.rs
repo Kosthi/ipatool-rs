@@ -52,44 +52,11 @@ fn env_dir_override(raw: Option<OsString>) -> Option<PathBuf> {
     raw.filter(|s| !s.is_empty()).map(PathBuf::from)
 }
 
-/// Creates `dir` and any missing parent directories with `0700` permissions on Unix
-/// (without altering permissions of already-existing ancestor directories).
-pub fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-
-        if dir.is_dir() {
-            return Ok(());
-        }
-        let mut missing = Vec::new();
-        let mut cur = Some(dir);
-        while let Some(p) = cur {
-            if p.as_os_str().is_empty() || p.exists() {
-                break;
-            }
-            missing.push(p.to_path_buf());
-            cur = p.parent();
-        }
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true).mode(0o700);
-        builder.create(dir)?;
-        for created in &missing {
-            std::fs::set_permissions(created, std::fs::Permissions::from_mode(0o700))?;
-        }
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir_all(dir)
-    }
-}
-
 /// Atomically writes `bytes` to `path` with private permissions (`0600` on Unix).
 ///
-/// Creates parent directories (`0700` on Unix) if missing, writes to `.{filename}.{pid}.{seq}.tmp`
-/// in the same directory, flushes with `sync_all`, and renames into place. Cleans up the temporary
-/// file if any step fails.
+/// Creates parent directories if missing, writes to a fresh `.{filename}.{pid}.{seq}.tmp`
+/// in the same directory, flushes userspace buffers, and renames into place. Cleans up the
+/// temporary file if any step fails.
 pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let file_name = path.file_name().ok_or_else(|| {
         std::io::Error::new(
@@ -100,7 +67,7 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(parent_dir) = parent {
-        create_private_dir_all(parent_dir)?;
+        std::fs::create_dir_all(parent_dir)?;
     }
 
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -115,17 +82,12 @@ pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
     let write_res = (|| -> std::io::Result<()> {
         let mut opts = OpenOptions::new();
-        opts.create(true).write(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
         let mut f = opts.open(&tmp_path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
         f.write_all(bytes)?;
-        f.sync_all()?;
+        f.flush()?;
         Ok(())
     })();
 
@@ -155,7 +117,7 @@ impl FileLockGuard {
         if let Some(parent) = lock_path.parent()
             && !parent.as_os_str().is_empty()
         {
-            create_private_dir_all(parent)?;
+            std::fs::create_dir_all(parent)?;
         }
         let mut opts = OpenOptions::new();
         opts.read(true).write(true).create(true).truncate(false);
@@ -263,19 +225,26 @@ mod tests {
         write_private_atomic(&target, b"first-payload").expect("initial atomic write");
         assert_eq!(std::fs::read(&target).unwrap(), b"first-payload");
 
-        write_private_atomic(&target, b"second-payload").expect("overwrite atomic write");
-        assert_eq!(std::fs::read(&target).unwrap(), b"second-payload");
-
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&target).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600);
-            let parent_mode = std::fs::metadata(dir.join("nested"))
-                .unwrap()
-                .permissions()
-                .mode();
-            assert_eq!(parent_mode & 0o777, 0o700);
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let meta1 = std::fs::metadata(&target).unwrap();
+            assert_eq!(meta1.permissions().mode() & 0o777, 0o600);
+            // Widen permissions on the old inode to prove atomic rename installs a fresh 0600 inode.
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let ino1 = meta1.ino();
+
+            write_private_atomic(&target, b"second-payload").expect("overwrite atomic write");
+            assert_eq!(std::fs::read(&target).unwrap(), b"second-payload");
+
+            let meta2 = std::fs::metadata(&target).unwrap();
+            assert_eq!(meta2.permissions().mode() & 0o777, 0o600);
+            assert_ne!(meta2.ino(), ino1, "atomic rename must replace target inode");
+        }
+        #[cfg(not(unix))]
+        {
+            write_private_atomic(&target, b"second-payload").expect("overwrite atomic write");
+            assert_eq!(std::fs::read(&target).unwrap(), b"second-payload");
         }
 
         let entries: Vec<_> = std::fs::read_dir(dir.join("nested")).unwrap().collect();

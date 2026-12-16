@@ -225,26 +225,8 @@ final class AppStoreModel: ObservableObject {
     }
 
     func signOut() {
-        if let activeId = account?.id {
-            removeAccount(id: activeId)
-            return
-        }
-        guard let core else { return }
-        do {
-            try core.logout()
-            resetPurchasedApps()
-            account = core.currentAccount()
-            accounts = core.listAccounts()
-            if let nextActive = account, !nextActive.countryCode.isEmpty {
-                selectedCountry = nextActive.countryCode
-            }
-            // Running downloads use the ended session: stop them, keeping their data for Resume.
-            for task in activeDownloads where !task.isResumable {
-                pauseActiveDownload(id: task.id)
-            }
-        } catch {
-            alertMessage = Formatters.friendlyError(error)
-        }
+        guard let activeId = account?.id else { return }
+        removeAccount(id: activeId)
     }
 
     private func resetPurchasedApps() {
@@ -417,8 +399,7 @@ final class AppStoreModel: ObservableObject {
             return
         }
         let targetAccountId = activeDownloads[idx].accountId
-        if !targetAccountId.isEmpty,
-           !accounts.contains(where: { $0.id == targetAccountId }),
+        if !accounts.contains(where: { $0.id == targetAccountId }),
            account?.id != targetAccountId
         {
             selectedTab = .account
@@ -500,7 +481,7 @@ final class AppStoreModel: ObservableObject {
 
             do {
                 let record = try await core.downloadIpaForAccount(
-                    accountId: snapshot.accountId.isEmpty ? nil : snapshot.accountId,
+                    accountId: snapshot.accountId,
                     appId: snapshot.appId,
                     bundleId: snapshot.bundleId,
                     appName: snapshot.appName,

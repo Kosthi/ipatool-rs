@@ -303,9 +303,6 @@ async fn main() -> Result<()> {
                 no_switch,
             } => {
                 let parsed_alias = alias.as_deref().map(ProfileAlias::new).transpose()?;
-                if let Some(ref wanted_alias) = parsed_alias {
-                    commands::auth::ensure_login_alias_available(&store, &email, wanted_alias)?;
-                }
                 // Isolate session cookies during login: only preload an existing cookie jar if
                 // this email is already registered; otherwise start with an empty in-memory jar
                 // so signing into a new account never pollutes another active account's cookies.
@@ -404,6 +401,7 @@ async fn main() -> Result<()> {
                 limit.get(),
                 all,
                 &account,
+                account_from_cli,
                 cli.format,
             )
             .await?;

@@ -2,7 +2,6 @@ use std::fmt;
 use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use sha2::{Digest, Sha256};
 
 use crate::error::IpaError;
 use crate::model::storefront::country_code_from_store_front;
@@ -57,28 +56,16 @@ impl AccountId {
         Ok(Self(s))
     }
 
-    /// Derives the canonical [`AccountId`] from an [`Account`], preferring
-    /// `directory_services_id` and falling back to a deterministic hash prefix of
-    /// the lowercased email if DSID is empty in legacy records.
+    /// Derives the canonical [`AccountId`] from an [`Account`]'s `directory_services_id`.
     pub fn from_account(account: &Account) -> Result<Self, IpaError> {
         let dsid = account.directory_services_id.trim();
-        if !dsid.is_empty() {
-            return Self::new(dsid);
-        }
-        let email = account.email.trim().to_ascii_lowercase();
-        if email.is_empty() {
+        if dsid.is_empty() {
             return Err(IpaError::Credential(
-                "cannot derive account id: both directory_services_id and email are empty".into(),
+                "cannot derive account id: missing directory_services_id; please sign in again"
+                    .into(),
             ));
         }
-        let digest = Sha256::digest(email.as_bytes());
-        let mut hex = String::with_capacity(22);
-        hex.push_str("email_");
-        for b in &digest[..8] {
-            use std::fmt::Write as _;
-            let _ = write!(hex, "{b:02x}");
-        }
-        Self::new(hex)
+        Self::new(dsid)
     }
 
     pub fn as_str(&self) -> &str {
@@ -346,8 +333,8 @@ mod tests {
     fn account_id_validates_ascii_and_blocks_path_traversal() {
         assert_eq!(AccountId::new("123456789").unwrap().as_str(), "123456789");
         assert_eq!(
-            AccountId::new("email_a1b2c3d4-5").unwrap().as_str(),
-            "email_a1b2c3d4-5"
+            AccountId::new("acct_a1b2c3d4-5").unwrap().as_str(),
+            "acct_a1b2c3d4-5"
         );
         assert!(AccountId::new("a".repeat(64)).is_ok());
 
@@ -372,22 +359,14 @@ mod tests {
     }
 
     #[test]
-    fn account_id_from_account_prefers_dsid_and_falls_back_to_email_hash() {
+    fn account_id_from_account_requires_non_empty_dsid() {
         let acc = sample_account();
         assert_eq!(AccountId::from_account(&acc).unwrap().as_str(), "123456789");
 
-        let mut legacy = sample_account();
-        legacy.directory_services_id = "   ".to_string();
-        let id1 = AccountId::from_account(&legacy).unwrap();
-        assert!(id1.as_str().starts_with("email_"));
-        assert_eq!(id1.as_str().len(), 22);
-
-        legacy.email = "alice@example.com".to_string();
-        let id2 = AccountId::from_account(&legacy).unwrap();
-        assert_eq!(id1, id2, "email fallback hash must be case-insensitive");
-
-        legacy.email = String::new();
-        assert!(AccountId::from_account(&legacy).is_err());
+        let mut missing_dsid = sample_account();
+        missing_dsid.directory_services_id = "   ".to_string();
+        let err = AccountId::from_account(&missing_dsid).unwrap_err();
+        assert!(err.to_string().contains("missing directory_services_id"));
     }
 
     #[test]

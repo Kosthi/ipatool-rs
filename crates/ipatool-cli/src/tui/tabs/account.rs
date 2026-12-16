@@ -164,11 +164,28 @@ fn render_account_detail(f: &mut Frame, app: &App_, area: Rect, border: Borders)
         .fg(theme::ACCENT)
         .add_modifier(Modifier::BOLD);
 
+    const ALIAS_EDIT_PREFIX: &str = "Alias: [";
+
+    let editing_alias = app.input_mode == InputMode::EditAccountAlias
+        && app.alias_edit_target.as_ref() == Some(&summary.id);
+    let alias_line = if editing_alias {
+        Line::from(vec![
+            Span::styled("Alias: ", theme::border_active()),
+            Span::styled(
+                format!("[{}]", app.alias_edit_input.value()),
+                theme::input_active(),
+            ),
+            Span::styled("  (Enter save · empty clear · Esc cancel)", theme::label()),
+        ])
+    } else {
+        detail_line("  Alias", summary.alias.as_deref().unwrap_or("—"))
+    };
+
     let mut lines = vec![
         Line::from(""),
         status_line,
         Line::from(""),
-        detail_line("  Alias", summary.alias.as_deref().unwrap_or("—")),
+        alias_line,
         detail_line("  Email", &summary.email),
         detail_line("  Name", name_val),
         detail_line("  Region", &region),
@@ -188,16 +205,42 @@ fn render_account_detail(f: &mut Frame, app: &App_, area: Rect, border: Borders)
     lines.push(Line::from(vec![
         Span::styled("  Enter", accent),
         Span::styled(" switch  ", theme::label()),
+        Span::styled("e", accent),
+        Span::styled(" alias  ", theme::label()),
         Span::styled("a/l", accent),
         Span::styled(" add account  ", theme::label()),
-        Span::styled("r/x", accent),
+        Span::styled("r", accent),
         Span::styled(" revoke  ", theme::label()),
         Span::styled("j/k", accent),
         Span::styled(" navigate", theme::label()),
     ]));
 
+    let inner = block.inner(area);
     let paragraph = Paragraph::new(lines).block(block).wrap(Wrap { trim: true });
     f.render_widget(paragraph, area);
+
+    if editing_alias && inner.width > 0 {
+        let right = inner.x.saturating_add(inner.width);
+        let bottom = inner.y.saturating_add(inner.height);
+        let buf = f.buffer_mut();
+        let alias_y = (inner.y..bottom).find(|&y| {
+            ALIAS_EDIT_PREFIX.bytes().enumerate().all(|(i, b)| {
+                let x = inner.x.saturating_add(i as u16);
+                x < right
+                    && buf
+                        .cell((x, y))
+                        .is_some_and(|c| c.symbol().as_bytes() == [b])
+            })
+        });
+        if let Some(cy) = alias_y {
+            let cx = inner
+                .x
+                .saturating_add(ALIAS_EDIT_PREFIX.len() as u16)
+                .saturating_add(app.alias_edit_input.visual_cursor() as u16)
+                .min(right.saturating_sub(1));
+            f.set_cursor_position((cx, cy));
+        }
+    }
 }
 
 fn render_login_form(f: &mut Frame, app: &App_, area: Rect) {
@@ -275,10 +318,11 @@ fn render_login_form(f: &mut Frame, app: &App_, area: Rect) {
         chunks[3],
     );
 
+    let char_count = app.login_password.chars().count();
     let masked: String = if app.login_password.is_empty() && !pass_active {
         String::new()
     } else {
-        "*".repeat(app.login_password.len())
+        "*".repeat(char_count)
     };
     let pass_display = if masked.is_empty() && !pass_active {
         Line::from(Span::styled("  ••••••••", theme::input_placeholder()))
@@ -298,7 +342,11 @@ fn render_login_form(f: &mut Frame, app: &App_, area: Rect) {
     f.render_widget(password, chunks[4]);
 
     if pass_active {
-        let cx = chunks[4].x + app.login_password.len() as u16 + 3;
+        let cx = chunks[4]
+            .x
+            .saturating_add(char_count as u16)
+            .saturating_add(3)
+            .min(chunks[4].x + chunks[4].width.saturating_sub(1));
         let cy = chunks[4].y;
         f.set_cursor_position((cx, cy));
     }

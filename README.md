@@ -245,8 +245,9 @@ Built with [ratatui](https://ratatui.rs/) and [crossterm](https://github.com/cro
 | | `x` | Pause a running download; remove a paused or failed one along with its `.partial` file |
 | | `c` | Clear finished downloads |
 | **Account tab** | `Enter` | Switch active account to the selected saved profile |
+| | `e` | Set, edit, or clear the profile alias for the selected account |
 | | `a` / `l` | Add or log in to an Apple ID (`Esc` returns to account list) |
-| | `r` / `x` | Revoke credentials for the selected account |
+| | `r` | Revoke credentials for the selected account (press `r` again to confirm) |
 
 ### CLI Usage
 
@@ -307,7 +308,7 @@ ipatool search "Telegram" --limit 5 --country US
 
 #### 3. Obtain a Free License & Download IPAs
 
-By default, IPAs are saved in the current directory as `{bundle_id}_{version_id}_{version}.ipa` (other platforms add the platform: `{bundle_id}_{platform}_{version_id}_{version}.ipa`, or `.pkg` for macOS). Pass `--purchase` to automatically claim a free license if your account does not own the app yet.
+By default, IPAs are saved in the current directory as `{bundle_id}_{account_id}_{version_id}_{version}.ipa` (other platforms add the platform: `{bundle_id}_{platform}_{account_id}_{version_id}_{version}.ipa`, or `.pkg` for macOS). Pass `--purchase` to automatically claim a free license if your account does not own the app yet.
 
 Bytes are written to a `.partial` file first. If a download is interrupted, run the same command again to continue from the saved bytes instead of starting over.
 
@@ -370,7 +371,7 @@ Install any patched `.ipa` directly onto an iPhone or iPad on the same Wi-Fi net
 
 ```bash
 # Start local OTA server and render QR code in terminal
-ipatool install ./com.example.app_865432100_1.2.3.ipa
+ipatool install ./com.example.app_123456789_865432100_1.2.3.ipa
 
 # Auto-exit after the first completed transfer, or override advertised LAN IP / port
 ipatool install ./app.ipa --once
@@ -381,7 +382,7 @@ Scan the terminal QR code with the iPhone Camera app. On first use, the bilingua
 
 To remove the CA from the iPhone later: **Settings → General → VPN & Device Management → ipatool Local OTA Root CA → Remove Profile**.
 
-#### 6. Dynamic Shell Completions
+#### 7. Dynamic Shell Completions
 
 Generate tab-completion scripts for **Bash**, **Zsh**, or **Fish** — including zero-latency dynamic completion of saved account aliases and emails for `--account`, `auth switch`, `auth info`, `auth alias`, and `auth revoke` (reads `accounts.json` metadata directly without unlocking your OS keychain):
 

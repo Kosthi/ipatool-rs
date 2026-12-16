@@ -68,8 +68,18 @@
 "account.alias.nav_title" = "账号别名";
 "account.alias.section" = "为 %@ 设置别名";
 "account.alias.placeholder" = "输入别名（如 us、jp、work）";
+"account.alias.optional_placeholder" = "账号别名（可选，如 us、jp、work）";
 "account.alias.footer" = "别名会自动转为小写（1–32 位字母、数字、.、_、-，且不能为纯数字），留空保存即可清空别名。";
 "account.alias.clear_button" = "清空当前别名";
+"account.alias.retry_prompt" = "已成功登录 %@。请修正下方的账号别名，或暂时跳过：";
+"account.alias.skip_button" = "跳过别名并完成";
+"account.alias.error.length" = "别名长度必须为 1–32 位 ASCII 字符。";
+"account.alias.error.at_sign" = "别名中不能包含 '@' 字符。";
+"account.alias.error.start_char" = "别名首字符必须为英文字母或数字。";
+"account.alias.error.chars" = "别名仅允许包含英文字母、数字、'.'、'_' 和 '-'。";
+"account.alias.error.digits_only" = "别名不能为纯数字（纯数字保留用于 DSID）。";
+"account.alias.error.reserved" = "「%@」为保留关键字，不能用作别名。";
+"account.alias.error.conflict" = "别名「%@」已被账号 %@ 占用。";
 
 "account.signin.section" = "登录 App Store";
 "account.signin.email_placeholder" = "Apple ID 邮箱";

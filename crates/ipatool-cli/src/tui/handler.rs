@@ -48,6 +48,7 @@ pub fn handle_key(app: &mut App_, key: KeyEvent) {
         InputMode::LoginEmail => handle_login_email(app, key),
         InputMode::LoginPassword => handle_login_password(app, key),
         InputMode::LoginAuthCode => handle_login_auth_code(app, key),
+        InputMode::EditAccountAlias => handle_edit_account_alias(app, key),
         InputMode::Normal => handle_normal(app, key),
         InputMode::Popup(_) | InputMode::OtaInstall | InputMode::VersionPicker => unreachable!(),
     }
@@ -342,6 +343,19 @@ fn handle_account_normal(app: &mut App_, key: KeyEvent) {
         return;
     }
 
+    if key.code != KeyCode::Char('r') {
+        let had_pending = app.pending_revoke_account.take().is_some();
+        if key.code == KeyCode::Esc {
+            if had_pending {
+                app.status_message = "Revoke cancelled".to_string();
+            }
+            return;
+        }
+        if had_pending {
+            app.status_message.clear();
+        }
+    }
+
     match key.code {
         KeyCode::Down | KeyCode::Char('j') => {
             let i = app.account_list_state.selected().map_or(0, |i| {
@@ -371,6 +385,20 @@ fn handle_account_normal(app: &mut App_, key: KeyEvent) {
                     .ok();
             }
         }
+        KeyCode::Char('e') => {
+            app.fix_account_selection();
+            if let Some(selected) = app.selected_account_summary() {
+                let id = selected.id.clone();
+                let email = selected.email.clone();
+                let current_alias = selected.alias.clone().unwrap_or_default();
+                app.alias_edit_target = Some(id);
+                app.alias_edit_input = tui_input::Input::new(current_alias);
+                app.input_mode = InputMode::EditAccountAlias;
+                app.status_message = format!(
+                    "Editing alias for {email} (Enter to save, empty to clear, Esc to cancel)"
+                );
+            }
+        }
         KeyCode::Char('a') | KeyCode::Char('l') => {
             app.showing_login_form = true;
             app.login_email = tui_input::Input::default();
@@ -379,12 +407,18 @@ fn handle_account_normal(app: &mut App_, key: KeyEvent) {
             app.login_error = None;
             app.input_mode = InputMode::LoginEmail;
         }
-        KeyCode::Char('r') | KeyCode::Char('x') => {
+        KeyCode::Char('r') => {
             app.fix_account_selection();
             if let Some(selected) = app.selected_account_summary() {
-                app.action_tx
-                    .send(Action::RevokeAccount(selected.id.clone()))
-                    .ok();
+                let id = selected.id.clone();
+                let email = selected.email.clone();
+                if app.pending_revoke_account.as_ref() == Some(&id) {
+                    app.pending_revoke_account = None;
+                    app.action_tx.send(Action::RevokeAccount(id)).ok();
+                } else {
+                    app.pending_revoke_account = Some(id);
+                    app.status_message = format!("Press r again to revoke {email} (Esc to cancel)");
+                }
             }
         }
         _ => {}
@@ -544,6 +578,32 @@ fn handle_login_password(app: &mut App_, key: KeyEvent) {
             app.login_password.push(c);
         }
         _ => {}
+    }
+}
+
+fn handle_edit_account_alias(app: &mut App_, key: KeyEvent) {
+    match key.code {
+        KeyCode::Enter => {
+            let alias = app.alias_edit_input.value().trim().to_string();
+            let target = app.alias_edit_target.take();
+            app.alias_edit_input.reset();
+            app.input_mode = InputMode::Normal;
+            if let Some(account_id) = target {
+                app.action_tx
+                    .send(Action::SaveAccountAlias { account_id, alias })
+                    .ok();
+            }
+        }
+        KeyCode::Esc => {
+            app.alias_edit_target = None;
+            app.alias_edit_input.reset();
+            app.input_mode = InputMode::Normal;
+            app.status_message = "Alias edit cancelled".to_string();
+        }
+        _ => {
+            app.alias_edit_input
+                .handle_event(&crossterm::event::Event::Key(key));
+        }
     }
 }
 
@@ -1086,17 +1146,47 @@ mod tests {
             other => panic!("expected SwitchAccount(222), got {other:?}"),
         }
 
-        // r and x emit RevokeAccount for highlighted item ("222")
+        // `x` is NOT bound to revoke on the Account tab; `r` requires two-step confirmation.
+        handle_key(&mut app, key(KeyCode::Char('x'), KeyEventKind::Press));
+        assert!(rx.try_recv().is_err());
+        assert!(app.pending_revoke_account.is_none());
+
+        handle_key(&mut app, key(KeyCode::Char('r'), KeyEventKind::Press));
+        assert!(rx.try_recv().is_err(), "first r must only arm confirmation");
+        assert_eq!(
+            app.pending_revoke_account.as_ref().map(AccountId::as_str),
+            Some("222")
+        );
+        assert_eq!(
+            app.status_message,
+            "Press r again to revoke bob@example.jp (Esc to cancel)"
+        );
+
+        // Moving cursor cancels pending revoke confirmation.
+        handle_key(&mut app, key(KeyCode::Char('j'), KeyEventKind::Press));
+        assert!(app.pending_revoke_account.is_none());
+        handle_key(&mut app, key(KeyCode::Char('k'), KeyEventKind::Press));
+        assert_eq!(app.account_list_state.selected(), Some(1));
+
+        // Esc also cancels pending revoke confirmation.
+        handle_key(&mut app, key(KeyCode::Char('r'), KeyEventKind::Press));
+        assert_eq!(
+            app.pending_revoke_account.as_ref().map(AccountId::as_str),
+            Some("222")
+        );
+        handle_key(&mut app, key(KeyCode::Esc, KeyEventKind::Press));
+        assert!(app.pending_revoke_account.is_none());
+        assert!(rx.try_recv().is_err());
+
+        // Pressing `r` twice consecutively on the same account emits RevokeAccount.
+        handle_key(&mut app, key(KeyCode::Char('r'), KeyEventKind::Press));
+        assert!(rx.try_recv().is_err());
         handle_key(&mut app, key(KeyCode::Char('r'), KeyEventKind::Press));
         match rx.try_recv() {
             Ok(Action::RevokeAccount(id)) => assert_eq!(id.as_str(), "222"),
-            other => panic!("expected RevokeAccount(222) on r, got {other:?}"),
+            other => panic!("expected RevokeAccount(222) on second r, got {other:?}"),
         }
-        handle_key(&mut app, key(KeyCode::Char('x'), KeyEventKind::Press));
-        match rx.try_recv() {
-            Ok(Action::RevokeAccount(id)) => assert_eq!(id.as_str(), "222"),
-            other => panic!("expected RevokeAccount(222) on x, got {other:?}"),
-        }
+        assert!(app.pending_revoke_account.is_none());
 
         // Pressing `a` opens login form without losing current active account ("111").
         handle_key(&mut app, key(KeyCode::Char('a'), KeyEventKind::Press));
@@ -1246,13 +1336,18 @@ mod tests {
         crate::tui::process_action(&mut app, Action::SwitchAccount(id_jp.clone())).await;
         assert_eq!(app.account_id.as_ref(), Some(&id_jp));
 
-        // Account 1 re-authenticates in the background and dispatches `AccountRefreshed`.
+        // Account 1 re-authenticates in the background: the worker updates its own client under lock
+        // and dispatches `AccountRefreshed`.
         let refreshed_us = sample_account(
             "111",
             "alice@example.com",
             "143441-1,29",
             "renewed-token-us",
         );
+        {
+            let mut us_client = app.clients.get(&id_us).unwrap().lock().await;
+            us_client.set_account(refreshed_us.clone());
+        }
         crate::tui::process_action(
             &mut app,
             Action::AccountRefreshed {
@@ -1274,7 +1369,13 @@ mod tests {
             Some("token-jp")
         );
 
-        // Meanwhile Account 1's cached session client in `app.clients` holds the renewed token.
+        // Meanwhile Account 1's snapshot and cached session client hold the renewed token.
+        assert_eq!(
+            app.account_snapshots
+                .get(&id_us)
+                .map(|a| a.password_token.as_str()),
+            Some("renewed-token-us")
+        );
         let us_client = app.clients.get(&id_us).unwrap().lock().await;
         assert_eq!(
             us_client.account().map(|a| a.password_token.as_str()),
@@ -1354,13 +1455,16 @@ mod tests {
         assert_eq!(app.account_id.as_ref(), Some(&id_jp));
         assert!(!app.clients.contains_key(&id_us));
 
-        let (resolved_acc, resolved_cookie, resolved_client) =
-            crate::tui::resolve_download_account_session(&mut app, &id_us)
-                .expect("resolve original task account");
-        assert_eq!(resolved_acc.email, "alice@example.com");
-        assert_eq!(resolved_cookie, app.account_store.cookie_path_for(&id_us));
+        let resolved = app
+            .session_for(&id_us)
+            .expect("resolve original task account");
+        assert_eq!(resolved.account.email, "alice@example.com");
+        assert_eq!(
+            resolved.cookie_path,
+            app.account_store.cookie_path_for(&id_us)
+        );
         assert!(!Arc::ptr_eq(
-            &resolved_client,
+            &resolved.client,
             app.clients.get(&id_jp).unwrap()
         ));
 
@@ -1582,6 +1686,46 @@ mod tests {
             "Account B must never hijack Account A's in-flight download for OTA auto-install"
         );
 
+        // `InstallSelectedFromSearch` Step 2 must also verify FairPlay `apple-id` on completed
+        // download paths (refusing to start OTA when the file on disk belongs to another Apple ID).
+        let wrong_owner_ipa = dir.join("com.example.shared_222_850000_9.9.ipa");
+        write_ipa_with_apple_id(&wrong_owner_ipa, Some("alice@example.com"));
+        app.downloads.push(DownloadTask {
+            id: 2,
+            account_id: AccountId::new("222").unwrap(),
+            account_email: "bob@example.jp".into(),
+            account_label: "jp".into(),
+            app_id: 777,
+            bundle_id: "com.example.shared".into(),
+            app_name: "Shared App".into(),
+            platform: Platform::IPhone,
+            stage: DownloadStage::Complete,
+            progress: 100,
+            total: 100,
+            output_path: Some(wrong_owner_ipa),
+            partial_path: None,
+            external_version_id: Some("850000".into()),
+            is_latest: true,
+            version_label: None,
+            auto_install: false,
+            retry_status: None,
+            error: None,
+            cancel_token: CancellationToken::new(),
+        });
+        let _permits = Arc::clone(&app.download_semaphore)
+            .acquire_many_owned(3)
+            .await
+            .unwrap();
+        let before_ota_id = app.next_ota_session_id;
+        crate::tui::process_action(&mut app, Action::InstallSelectedFromSearch).await;
+        assert_eq!(
+            app.next_ota_session_id, before_ota_id,
+            "Step 2 must not reuse a completed IPA whose FairPlay apple-id does not match current account"
+        );
+        for dl in &app.downloads {
+            dl.cancel_token.cancel();
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&data_dir);
     }
@@ -1744,10 +1888,9 @@ mod tests {
         );
 
         // Two different accounts saving the same app + version in the same directory:
-        // `find_saved_ipa` skips Account A's file and finds Account B's FairPlay-matching file
-        // (including deterministic `email_<hash>` AccountIds).
+        // `find_saved_ipa` skips Account A's file and finds Account B's FairPlay-matching file.
         let alice_iphone = dir.join("com.example.app_111_850000_1.0.ipa");
-        let bob_iphone = dir.join("com.example.app_email_a1b2c3d4e5f60708_850000_1.0.ipa");
+        let bob_iphone = dir.join("com.example.app_222_850000_1.0.ipa");
         write_ipa_with_apple_id(&alice_iphone, Some("alice@example.com"));
         write_ipa_with_apple_id(&bob_iphone, Some("bob@example.jp"));
 
@@ -1801,7 +1944,7 @@ mod tests {
             .unwrap();
 
         // 1. Account A (`111`) enqueues app 900; switching to Account B (`222`) allows Account B
-        //    to enqueue app 900 concurrently because `default_download_dest` isolates paths by AccountId.
+        //    to enqueue app 900 concurrently because `default_output_filename` isolates paths by AccountId.
         crate::tui::enqueue_download(
             &mut app,
             "com.example.dual".into(),
@@ -2774,7 +2917,7 @@ mod tests {
         ];
 
         save_downloads_to_disk(&history_path, &tasks);
-        let reloaded = load_downloads_from_disk(&history_path, None, None, &[]);
+        let reloaded = load_downloads_from_disk(&history_path, &[]);
 
         assert_eq!(reloaded.len(), 2);
         assert_eq!(reloaded[0].app_name, "Keep App");
@@ -2796,6 +2939,232 @@ mod tests {
         assert_eq!(
             reloaded[1].partial_path.as_deref(),
             Some(partial_file.as_path())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn inline_alias_edit_updates_accounts_and_download_labels_clears_on_empty_and_reports_conflicts()
+     {
+        let dir = temp_dir("alias-edit");
+        let store = AccountStore::open_in_with_mode(&dir, StoreMode::File).unwrap();
+        let us = sample_account("111", "alice@example.com", "143441-1,29", "tok-us");
+        let jp = sample_account("222", "bob@example.jp", "143462-9,29", "tok-jp");
+        let id_us = store
+            .upsert_login(&us, Some(ProfileAlias::new("us").unwrap()), true)
+            .unwrap()
+            .metadata
+            .id;
+        let id_jp = store.upsert_login(&jp, None, false).unwrap().metadata.id;
+
+        let (mut app, mut rx) = test_app_in_dir(&dir);
+        app.active_tab = ActiveTab::Account;
+        app.downloads.push(DownloadTask {
+            id: 0,
+            account_id: id_jp.clone(),
+            account_email: "bob@example.jp".into(),
+            account_label: "bob".into(),
+            app_id: 42,
+            bundle_id: "com.jp.app".into(),
+            app_name: "JP App".into(),
+            platform: Platform::IPhone,
+            stage: DownloadStage::Cancelled,
+            progress: 0,
+            total: 100,
+            output_path: None,
+            partial_path: None,
+            external_version_id: None,
+            is_latest: true,
+            version_label: None,
+            auto_install: false,
+            retry_status: None,
+            error: None,
+            cancel_token: CancellationToken::new(),
+        });
+
+        // Select JP account (`222`), press `e`, type `"japan"`, press `Enter`.
+        handle_key(&mut app, key(KeyCode::Char('j'), KeyEventKind::Press));
+        assert_eq!(app.selected_account_summary().map(|s| &s.id), Some(&id_jp));
+        handle_key(&mut app, key(KeyCode::Char('e'), KeyEventKind::Press));
+        assert_eq!(app.input_mode, InputMode::EditAccountAlias);
+        for ch in "japan".chars() {
+            handle_key(&mut app, key(KeyCode::Char(ch), KeyEventKind::Press));
+        }
+
+        // Verify terminal cursor aligns exactly with `]` at end and `'j'` after Home
+        // (and tracks the wrapped row on narrow terminals).
+        for (width, height) in [(100, 24), (56, 24)] {
+            let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+            term.draw(|f| crate::tui::ui(f, &mut app)).unwrap();
+            let pos = term.get_cursor_position().unwrap();
+            assert_eq!(
+                term.backend()
+                    .buffer()
+                    .cell((pos.x, pos.y))
+                    .unwrap()
+                    .symbol(),
+                "]",
+                "end cursor must sit directly on closing ']' at width {width}"
+            );
+        }
+        handle_key(&mut app, key(KeyCode::Home, KeyEventKind::Press));
+        {
+            let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
+            term.draw(|f| crate::tui::ui(f, &mut app)).unwrap();
+            let pos = term.get_cursor_position().unwrap();
+            assert_eq!(
+                term.backend()
+                    .buffer()
+                    .cell((pos.x, pos.y))
+                    .unwrap()
+                    .symbol(),
+                "j",
+                "Home cursor must sit directly on first character 'j'"
+            );
+        }
+        handle_key(&mut app, key(KeyCode::End, KeyEventKind::Press));
+
+        handle_key(&mut app, key(KeyCode::Enter, KeyEventKind::Press));
+        assert_eq!(app.input_mode, InputMode::Normal);
+        let action = rx.try_recv().expect("expected SaveAccountAlias");
+        crate::tui::process_action(&mut app, action).await;
+
+        assert_eq!(
+            app.accounts
+                .iter()
+                .find(|a| a.id == id_jp)
+                .and_then(|a| a.alias.as_deref()),
+            Some("japan")
+        );
+        assert_eq!(app.downloads[0].account_label, "japan");
+
+        // Conflicting alias `"us"` leaves `"japan"` intact and reports error in status bar.
+        crate::tui::process_action(
+            &mut app,
+            Action::SaveAccountAlias {
+                account_id: id_jp.clone(),
+                alias: "US".into(),
+            },
+        )
+        .await;
+        assert!(app.status_message.contains("already in use"));
+        assert_eq!(app.downloads[0].account_label, "japan");
+
+        // Empty alias clears it and reverts download label back to email short label `"bob"`.
+        crate::tui::process_action(
+            &mut app,
+            Action::SaveAccountAlias {
+                account_id: id_jp.clone(),
+                alias: "   ".into(),
+            },
+        )
+        .await;
+        assert!(
+            app.accounts
+                .iter()
+                .find(|a| a.id == id_jp)
+                .and_then(|a| a.alias.as_deref())
+                .is_none()
+        );
+        assert_eq!(app.downloads[0].account_label, "bob");
+        assert_eq!(id_us.as_str(), "111");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn switching_storefront_clears_search_and_retriggers_query_and_guards_input_modes() {
+        use crate::tui::versions::VersionPickerState;
+
+        let dir = temp_dir("country-resync");
+        let store = AccountStore::open_in_with_mode(&dir, StoreMode::File).unwrap();
+        let us = sample_account("111", "alice@example.com", "143441-1,29", "tok-us");
+        let jp = sample_account("222", "bob@example.jp", "143462-9,29", "tok-jp");
+        let _id_us = store.upsert_login(&us, None, true).unwrap().metadata.id;
+        let id_jp = store.upsert_login(&jp, None, false).unwrap().metadata.id;
+
+        let (mut app, mut rx) = test_app_in_dir(&dir);
+        app.search_input = tui_input::Input::new("Monster".into());
+        app.search_results.push(demo_app());
+        app.search_table_state.select(Some(0));
+        app.selected_detail = Some(demo_app());
+        app.version_picker = Some(VersionPickerState::new(
+            1,
+            demo_app(),
+            Platform::IPhone,
+            true,
+        ));
+        app.input_mode = InputMode::VersionPicker;
+
+        // Switching US -> JP while on Account tab clears old US results/detail, resets VersionPicker
+        // input mode to Normal, queues SubmitSearch for the non-empty query, and preserves the
+        // account switch status message when background search results arrive off-tab.
+        app.active_tab = ActiveTab::Account;
+        crate::tui::process_action(&mut app, Action::SwitchAccount(id_jp.clone())).await;
+        assert_eq!(app.search_country, "JP");
+        assert!(app.search_results.is_empty());
+        assert!(app.search_table_state.selected().is_none());
+        assert!(app.selected_detail.is_none());
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert!(matches!(rx.try_recv(), Ok(Action::SubmitSearch)));
+        assert!(app.status_message.contains("Switched to account"));
+        let switch_msg = app.status_message.clone();
+        let search_seq = app.search_seq;
+        crate::tui::process_action(
+            &mut app,
+            Action::SearchResults {
+                seq: search_seq,
+                apps: vec![demo_app()],
+            },
+        )
+        .await;
+        assert_eq!(app.status_message, switch_msg);
+        assert_eq!(app.search_results.len(), 1);
+
+        // C-3: Delayed LoginError after user switched away to SearchInput must NOT hijack input_mode.
+        app.active_tab = ActiveTab::Search;
+        app.showing_login_form = false;
+        app.input_mode = InputMode::SearchInput;
+        crate::tui::process_action(&mut app, Action::LoginError("late error".into())).await;
+        assert_eq!(app.input_mode, InputMode::SearchInput);
+
+        // O-8: External revocation of `id_jp` by another process evicts cached client and refreshes list.
+        store.revoke(&id_jp).unwrap();
+        assert!(app.clients.contains_key(&id_jp));
+        let Err(err) = app.session_for(&id_jp) else {
+            panic!("expected session_for to fail after external revoke");
+        };
+        assert!(err.contains("revoked"));
+        assert!(!app.clients.contains_key(&id_jp));
+        assert!(!app.accounts.iter().any(|a| a.id == id_jp));
+
+        // C-13: UTF-8 password mask counts chars (not bytes) and clamps cursor within narrow width.
+        app.active_tab = ActiveTab::Account;
+        app.showing_login_form = true;
+        app.input_mode = InputMode::LoginPassword;
+        app.login_password = "密码123".to_string(); // 5 chars, 9 UTF-8 bytes
+        let backend = TestBackend::new(40, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| crate::tui::ui(f, &mut app)).unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(screen.contains("  ***** "));
+        assert!(!screen.contains("  ******"));
+
+        app.login_password = "a".repeat(80);
+        let mut narrow_term = Terminal::new(TestBackend::new(24, 20)).unwrap();
+        narrow_term.draw(|f| crate::tui::ui(f, &mut app)).unwrap();
+        let pos = narrow_term.get_cursor_position().unwrap();
+        assert!(
+            pos.x < 24,
+            "cursor x ({}) must stay within frame width 24",
+            pos.x
         );
 
         let _ = std::fs::remove_dir_all(&dir);

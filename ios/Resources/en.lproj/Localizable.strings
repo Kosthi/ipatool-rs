@@ -68,8 +68,18 @@
 "account.alias.nav_title" = "Account Alias";
 "account.alias.section" = "Profile Alias for %@";
 "account.alias.placeholder" = "Alias (e.g. us, jp, work)";
+"account.alias.optional_placeholder" = "Alias (optional, e.g. us, jp, work)";
 "account.alias.footer" = "Aliases are normalized to lowercase (1–32 characters: letters, digits, '.', '_', '-') and cannot consist solely of digits. Leave blank to clear.";
 "account.alias.clear_button" = "Clear Alias";
+"account.alias.retry_prompt" = "Signed in as %@. Adjust the profile alias below or skip for now:";
+"account.alias.skip_button" = "Skip Alias & Close";
+"account.alias.error.length" = "Alias must be between 1 and 32 ASCII characters.";
+"account.alias.error.at_sign" = "'@' is not allowed in aliases.";
+"account.alias.error.start_char" = "Alias must start with an ASCII letter or digit.";
+"account.alias.error.chars" = "Only ASCII letters, digits, '.', '_', and '-' are allowed in aliases.";
+"account.alias.error.digits_only" = "Alias cannot consist solely of digits (reserved for DSID).";
+"account.alias.error.reserved" = "\"%@\" is a reserved keyword and cannot be used as an alias.";
+"account.alias.error.conflict" = "Alias \"%@\" is already in use by %@.";
 
 "account.signin.section" = "Sign In to App Store";
 "account.signin.email_placeholder" = "Apple ID Email";

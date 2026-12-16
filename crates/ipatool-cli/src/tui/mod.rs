@@ -175,6 +175,7 @@ async fn process_action(app: &mut App_, action: Action) {
         }
         Action::Tick | Action::Render => {}
         Action::SwitchTab(tab) => {
+            app.pending_revoke_account = None;
             app.active_tab = tab;
             if tab == ActiveTab::Library
                 && app.account.is_some()
@@ -216,10 +217,12 @@ async fn process_action(app: &mut App_, action: Action) {
             app.search_results.clear();
             app.search_table_state.select(None);
             app.selected_detail = None;
-            app.status_message = format!(
-                "Searching {} App Store for \"{query}\"...",
-                app.search_platform.display_name()
-            );
+            if app.active_tab == ActiveTab::Search {
+                app.status_message = format!(
+                    "Searching {} App Store for \"{query}\"...",
+                    app.search_platform.display_name()
+                );
+            }
 
             let client = Arc::clone(&app.anonymous_client);
             let tx = app.action_tx.clone();
@@ -257,10 +260,12 @@ async fn process_action(app: &mut App_, action: Action) {
                 app.search_table_state.select(Some(0));
                 app.update_selected_detail();
             }
-            app.status_message = format!(
-                "Found {count} {} results",
-                app.search_platform.display_name()
-            );
+            if app.active_tab == ActiveTab::Search {
+                app.status_message = format!(
+                    "Found {count} {} results",
+                    app.search_platform.display_name()
+                );
+            }
         }
         Action::SearchError { seq, error } => {
             if seq != app.search_seq {
@@ -489,17 +494,16 @@ async fn process_action(app: &mut App_, action: Action) {
                         if let Some(ref part) = removed.partial_path {
                             let is_inflight = app.inflight_partials.lock().unwrap().contains(part);
                             let shared_with_other = app.downloads.iter().any(|d| {
-                                d.stage != DownloadStage::Complete
-                                    && (d.partial_path.as_ref() == Some(part)
-                                        || (d.stage.is_active()
-                                            && d.partial_path.is_none()
-                                            && d.account_id == removed.account_id
-                                            && d.matches_target(
-                                                removed.app_id,
-                                                removed.platform,
-                                                removed.external_version_id.as_deref(),
-                                                removed.is_latest,
-                                            )))
+                                d.partial_path.as_ref() == Some(part)
+                                    || (d.stage.is_active()
+                                        && d.partial_path.is_none()
+                                        && d.account_id == removed.account_id
+                                        && d.matches_target(
+                                            removed.app_id,
+                                            removed.platform,
+                                            removed.external_version_id.as_deref(),
+                                            removed.is_latest,
+                                        ))
                             });
                             if !is_inflight && !shared_with_other {
                                 let _ = std::fs::remove_file(part);
@@ -610,12 +614,7 @@ async fn process_action(app: &mut App_, action: Action) {
             );
         }
         Action::CloseVersionPicker => {
-            if let Some(mut picker) = app.version_picker.take() {
-                picker.abort_tasks();
-            }
-            if app.input_mode == InputMode::VersionPicker {
-                app.input_mode = InputMode::Normal;
-            }
+            close_version_picker(app);
         }
         Action::VersionPickerLoadingNote { seq, note } => {
             if let Some(ref mut picker) = app.version_picker
@@ -767,12 +766,7 @@ async fn process_action(app: &mut App_, action: Action) {
                 return;
             }
 
-            if let Some(mut picker) = app.version_picker.take() {
-                picker.abort_tasks();
-            }
-            if app.input_mode == InputMode::VersionPicker {
-                app.input_mode = InputMode::Normal;
-            }
+            close_version_picker(app);
 
             if auto_install {
                 install_app_version(
@@ -1025,14 +1019,16 @@ async fn process_action(app: &mut App_, action: Action) {
         } => {
             app.cancel_inflight_search();
             app.reset_library();
-            if let Some(mut picker) = app.version_picker.take() {
-                picker.abort_tasks();
-            }
-            app.search_country = ipatool_core::model::storefront::country_code_from_store_front(
+            close_version_picker(app);
+            reset_account_edit_mode(app);
+            let new_country = ipatool_core::model::storefront::country_code_from_store_front(
                 &account.store_front,
             )
             .unwrap_or("US")
             .to_string();
+            apply_search_country_update(app, new_country);
+            app.account_snapshots
+                .insert(account_id.clone(), account.clone());
             app.clients.insert(account_id.clone(), client);
             app.account_id = Some(account_id.clone());
             app.account = Some(account);
@@ -1055,65 +1051,45 @@ async fn process_action(app: &mut App_, action: Action) {
             };
         }
         Action::LoginError(err) => {
-            if app.login_auth_code.value().trim().is_empty() {
-                app.input_mode = InputMode::LoginPassword;
-            } else {
-                app.input_mode = InputMode::LoginAuthCode;
+            if app.active_tab == ActiveTab::Account
+                && (app.showing_login_form || app.accounts.is_empty())
+            {
+                if app.login_auth_code.value().trim().is_empty() {
+                    app.input_mode = InputMode::LoginPassword;
+                } else {
+                    app.input_mode = InputMode::LoginAuthCode;
+                }
             }
             app.login_error = Some(err.clone());
             app.status_message = format!("Login failed: {err}");
         }
         Action::SwitchAccount(account_id) => {
-            let loaded = match app.account_store.load_account(&account_id) {
-                Ok(Some(acc)) => acc,
-                Ok(None) => {
-                    app.status_message = format!(
-                        "Credentials missing for account {account_id}; press a/l to sign in again"
-                    );
+            let active_account = match app.session_for(&account_id) {
+                Ok(session) => session.account,
+                Err(reason) => {
+                    app.status_message = format!("Failed to switch account: {reason}");
                     return;
                 }
-                Err(e) => {
-                    app.status_message = format!("Failed to load account {account_id}: {e}");
-                    return;
-                }
-            };
-            let client = match app.session_client_for(&account_id, &loaded) {
-                Ok(c) => c,
-                Err(e) => {
-                    app.status_message =
-                        format!("Failed to initialize session for {account_id}: {e}");
-                    return;
-                }
-            };
-            let active_account = match client.try_lock() {
-                Ok(mut guard) => match guard.account() {
-                    Some(cached) if !cached.password_token.is_empty() => cached.clone(),
-                    _ => {
-                        guard.set_account(loaded.clone());
-                        loaded
-                    }
-                },
-                Err(_) => loaded,
             };
             let meta = match app.account_store.switch_active(&account_id) {
                 Ok(meta) => meta,
                 Err(e) => {
+                    app.evict_cached_session(&account_id);
+                    app.refresh_accounts(None);
                     app.status_message = format!("Failed to switch account: {e}");
                     return;
                 }
             };
             app.cancel_inflight_search();
             app.reset_library();
-            if let Some(mut picker) = app.version_picker.take() {
-                picker.abort_tasks();
-            }
+            close_version_picker(app);
             let new_country = ipatool_core::model::storefront::country_code_from_store_front(
                 &active_account.store_front,
             )
             .or_else(|| meta.country_code())
             .unwrap_or("US")
             .to_string();
-            app.search_country = new_country;
+            apply_search_country_update(app, new_country);
             app.account_id = Some(account_id.clone());
             app.account = Some(active_account.clone());
             app.showing_login_form = false;
@@ -1156,43 +1132,27 @@ async fn process_action(app: &mut App_, action: Action) {
                     return;
                 }
             };
-            app.clients.remove(&account_id);
+            app.evict_cached_session(&account_id);
 
             if was_tui_active {
                 app.cancel_inflight_search();
                 app.reset_library();
-                if let Some(mut picker) = app.version_picker.take() {
-                    picker.abort_tasks();
-                }
+                close_version_picker(app);
                 let fallback_meta = outcome
                     .new_active
                     .or_else(|| app.account_store.resolve(None).ok());
                 match fallback_meta {
-                    Some(next_meta) => {
-                        let loaded_opt =
-                            app.account_store.load_account(&next_meta.id).ok().flatten();
-                        if let Some(loaded) = loaded_opt
-                            && let Ok(client) = app.session_client_for(&next_meta.id, &loaded)
-                        {
-                            let next_acc = match client.try_lock() {
-                                Ok(mut guard) => match guard.account() {
-                                    Some(cached) if !cached.password_token.is_empty() => {
-                                        cached.clone()
-                                    }
-                                    _ => {
-                                        guard.set_account(loaded.clone());
-                                        loaded
-                                    }
-                                },
-                                Err(_) => loaded,
-                            };
-                            app.search_country =
+                    Some(next_meta) => match app.session_for(&next_meta.id) {
+                        Ok(session) => {
+                            let next_acc = session.account;
+                            let new_country =
                                 ipatool_core::model::storefront::country_code_from_store_front(
                                     &next_acc.store_front,
                                 )
                                 .or_else(|| next_meta.country_code())
                                 .unwrap_or("US")
                                 .to_string();
+                            apply_search_country_update(app, new_country);
                             app.account_id = Some(next_meta.id.clone());
                             app.account = Some(next_acc);
                             app.showing_login_form = false;
@@ -1201,19 +1161,20 @@ async fn process_action(app: &mut App_, action: Action) {
                                 "Revoked {}; switched to {} [{}]",
                                 outcome.revoked.email, next_meta.email, app.search_country
                             );
-                        } else {
+                        }
+                        Err(_) => {
                             app.account = None;
                             app.account_id = None;
-                            app.search_country = "US".to_string();
+                            apply_search_country_update(app, "US".to_string());
                             app.refresh_accounts(None);
                             app.showing_login_form = app.accounts.is_empty();
                             app.status_message = format!("Revoked {}", outcome.revoked.email);
                         }
-                    }
+                    },
                     None => {
                         app.account = None;
                         app.account_id = None;
-                        app.search_country = "US".to_string();
+                        apply_search_country_update(app, "US".to_string());
                         app.login_email = tui_input::Input::default();
                         app.login_password.clear();
                         app.login_auth_code = tui_input::Input::default();
@@ -1229,15 +1190,50 @@ async fn process_action(app: &mut App_, action: Action) {
                 app.status_message = format!("Revoked account {}", outcome.revoked.email);
             }
         }
+        Action::SaveAccountAlias { account_id, alias } => {
+            let trimmed = alias.trim();
+            let parsed = if trimmed.is_empty() {
+                None
+            } else {
+                match ipatool_core::model::ProfileAlias::new(trimmed) {
+                    Ok(a) => Some(a),
+                    Err(e) => {
+                        app.status_message = format!("Invalid alias: {e}");
+                        return;
+                    }
+                }
+            };
+            match app.account_store.set_alias(&account_id, parsed) {
+                Ok(updated) => {
+                    app.refresh_accounts(Some(&account_id));
+                    let new_label = app.account_label_for(&account_id, &updated.email);
+                    let mut downloads_updated = false;
+                    for dl in &mut app.downloads {
+                        if dl.account_id == account_id && dl.account_label != new_label {
+                            dl.account_label = new_label.clone();
+                            downloads_updated = true;
+                        }
+                    }
+                    if downloads_updated {
+                        app.save_downloads();
+                    }
+                    app.status_message = match updated.alias.as_deref() {
+                        Some(al) => format!("Set alias '{al}' for {}", updated.email),
+                        None => format!("Cleared alias for {}", updated.email),
+                    };
+                }
+                Err(e) => {
+                    app.refresh_accounts(None);
+                    app.status_message = format!("Failed to update alias: {e}");
+                }
+            }
+        }
         Action::AccountRefreshed {
             account_id,
             account,
         } => {
-            if let Some(client_arc) = app.clients.get(&account_id)
-                && let Ok(mut c) = client_arc.try_lock()
-            {
-                c.set_account(account.clone());
-            }
+            app.account_snapshots
+                .insert(account_id.clone(), account.clone());
             if app.account_id.as_ref() == Some(&account_id) {
                 if let Some(country) =
                     ipatool_core::model::storefront::country_code_from_store_front(
@@ -1379,6 +1375,36 @@ async fn process_action(app: &mut App_, action: Action) {
     }
 }
 
+fn close_version_picker(app: &mut App_) {
+    if let Some(mut picker) = app.version_picker.take() {
+        picker.abort_tasks();
+    }
+    if app.input_mode == InputMode::VersionPicker {
+        app.input_mode = InputMode::Normal;
+    }
+}
+
+fn reset_account_edit_mode(app: &mut App_) {
+    app.alias_edit_target = None;
+    app.alias_edit_input.reset();
+    if app.input_mode == InputMode::EditAccountAlias {
+        app.input_mode = InputMode::Normal;
+    }
+}
+
+fn apply_search_country_update(app: &mut App_, new_country: String) {
+    let changed = app.search_country != new_country;
+    app.search_country = new_country;
+    if changed {
+        app.search_results.clear();
+        app.search_table_state.select(None);
+        app.selected_detail = None;
+        if !app.search_input.value().trim().is_empty() {
+            app.action_tx.send(Action::SubmitSearch).ok();
+        }
+    }
+}
+
 fn path_is_pkg(path: &std::path::Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -1406,32 +1432,8 @@ fn non_ios_ota_hint(platform: Platform, saved_path: Option<&std::path::Path>) ->
     }
 }
 
-/// Names a TUI package isolated by immutable `account_id` in the middle segment:
-/// `{bundle_id}_{account_id}_{version_id}_{version}.{ext}` (or with `_{platform}_` before `account_id`).
-fn default_download_dest(
-    bundle_id: &str,
-    account_id: &AccountId,
-    version_id: &str,
-    version: &str,
-    platform: Platform,
-    format: PackageFormat,
-) -> PathBuf {
-    let ext = format.extension();
-    let acc = account_id.as_str();
-    if platform == Platform::IPhone {
-        PathBuf::from(format!("{bundle_id}_{acc}_{version_id}_{version}.{ext}"))
-    } else {
-        PathBuf::from(format!(
-            "{bundle_id}_{platform}_{acc}_{version_id}_{version}.{ext}"
-        ))
-    }
-}
-
 fn is_canonical_account_id(s: &str) -> bool {
-    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-        || s.strip_prefix("email_").is_some_and(|hex| {
-            hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        })
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Finds an `.ipa` in `dir` matching either the account-isolated format (`{account_id}_{version_id}`)
@@ -1649,8 +1651,9 @@ fn render_status_bar(f: &mut ratatui::Frame, app: &App_, area: Rect) {
                 ("q", "quit"),
                 ("j/k", "nav"),
                 ("Enter", "switch"),
+                ("e", "alias"),
                 ("a/l", "add"),
-                ("r/x", "revoke"),
+                ("r", "revoke"),
                 ("Tab", "next"),
             ],
         },
@@ -1659,6 +1662,7 @@ fn render_status_bar(f: &mut ratatui::Frame, app: &App_, area: Rect) {
         InputMode::LoginEmail => &[("Tab/Down", "next"), ("Esc", "cancel")],
         InputMode::LoginPassword => &[("Enter", "submit"), ("Up/Down", "field"), ("Esc", "cancel")],
         InputMode::LoginAuthCode => &[("Enter", "submit"), ("Up/Down", "field"), ("Esc", "cancel")],
+        InputMode::EditAccountAlias => &[("Enter", "save"), ("Esc", "cancel")],
         InputMode::Popup(_) => &[("Esc", "close")],
         InputMode::OtaInstall => {
             if app
@@ -1898,14 +1902,14 @@ async fn run_download_task(
 
     // Pin the build, so URL refreshes and resumes never splice another build into the file.
     let version_id = external_version_id.or_else(|| item.latest_external_version_id());
-    let file_name = default_download_dest(
+    let file_name = PathBuf::from(crate::commands::download::default_output_filename(
         &bundle_id,
         &account_id,
         version_id.as_deref().unwrap_or("latest"),
         version,
         platform,
-        package_format,
-    );
+        package_format.extension(),
+    ));
     let dest = match dest_dir {
         Some(dir) => dir.join(file_name),
         None => file_name,
@@ -2160,16 +2164,13 @@ fn find_conflicting_active_download_idx(
     is_latest: bool,
     account_id: &AccountId,
     partial_path: Option<&Path>,
-    output_path: Option<&Path>,
     exclude_id: Option<usize>,
 ) -> Option<usize> {
     downloads.iter().position(|d| {
         if !d.stage.is_active() || exclude_id == Some(d.id) {
             return false;
         }
-        let shares_partial = partial_path.is_some_and(|p| d.partial_path.as_deref() == Some(p));
-        let shares_output = output_path.is_some_and(|o| d.output_path.as_deref() == Some(o));
-        if shares_partial || shares_output {
+        if partial_path.is_some_and(|p| d.partial_path.as_deref() == Some(p)) {
             return true;
         }
         d.account_id == *account_id
@@ -2214,6 +2215,12 @@ fn install_app_version(
         return;
     }
 
+    let current_email = app
+        .account
+        .as_ref()
+        .map(|a| a.email.trim())
+        .filter(|s| !s.is_empty());
+
     // 2. Reuse a completed download of this target build in this session belonging to the current account if the IPA still exists on disk.
     if let Some(existing_path) = app
         .downloads
@@ -2231,14 +2238,20 @@ fn install_app_version(
                     .is_none_or(|cur| d.account_id == *cur)
         })
         .and_then(|d| d.output_path.clone())
-        .filter(|p| p.is_file() && !path_is_pkg(p))
+        .filter(|p| {
+            p.is_file()
+                && !path_is_pkg(p)
+                && current_email.is_none_or(|email| {
+                    ipatool_core::ipa::read_ipa_apple_id(p)
+                        .is_some_and(|ipa_email| ipa_email.eq_ignore_ascii_case(email))
+                })
+        })
     {
         spawn_ota_install(app, existing_path);
         return;
     }
 
     // 3. Reuse a package of this build saved earlier in the current directory only if its FairPlay apple-id matches the current account.
-    let current_email = app.account.as_ref().map(|a| a.email.as_str());
     let saved_on_disk = match external_version_id.as_deref() {
         Some(vid) => find_saved_ipa_by_version_id(
             Path::new("."),
@@ -2301,7 +2314,7 @@ fn enqueue_download(
         return;
     };
 
-    // One active worker per (account_id, target build) or shared target path.
+    // One active worker per (account_id, target build).
     if let Some(idx) = find_conflicting_active_download_idx(
         &app.downloads,
         app_id,
@@ -2311,21 +2324,13 @@ fn enqueue_download(
         &account_id,
         None,
         None,
-        None,
     ) {
         let active = &mut app.downloads[idx];
-        if active.account_id == account_id {
-            active.auto_install |= auto_install;
-            if active.version_label.is_none() {
-                active.version_label = version_label;
-            }
-            app.status_message = format!("{app_name} is already downloading — see Downloads tab");
-        } else {
-            app.status_message = format!(
-                "{app_name} is already downloading under [{}] — wait or cancel it first",
-                active.account_label
-            );
+        active.auto_install |= auto_install;
+        if active.version_label.is_none() {
+            active.version_label = version_label;
         }
+        app.status_message = format!("{app_name} is already downloading — see Downloads tab");
         return;
     }
 
@@ -2423,46 +2428,6 @@ fn enqueue_download(
     );
 }
 
-pub(crate) fn resolve_download_account_session(
-    app: &mut App_,
-    account_id: &AccountId,
-) -> std::result::Result<
-    (
-        ipatool_core::model::Account,
-        PathBuf,
-        Arc<Mutex<AppleClient>>,
-    ),
-    String,
-> {
-    let registered = app.account_store.list().iter().any(|m| m.id == *account_id);
-    if !registered {
-        app.clients.remove(account_id);
-        return Err(format!(
-            "account '{account_id}' has been revoked; sign in again to download"
-        ));
-    }
-
-    let store_account = app
-        .account_store
-        .load_account(account_id)
-        .map_err(|e| format!("failed to load credentials for account '{account_id}': {e}"))?
-        .ok_or_else(|| format!("credentials missing for account '{account_id}'; sign in again"))?;
-
-    let client = app
-        .session_client_for(account_id, &store_account)
-        .map_err(|e| format!("failed to initialize client for account '{account_id}': {e}"))?;
-
-    let account = match client.try_lock() {
-        Ok(guard) => match guard.account() {
-            Some(cached) if !cached.password_token.is_empty() => cached.clone(),
-            _ => store_account,
-        },
-        Err(_) => store_account,
-    };
-    let cookie_path = app.account_store.cookie_path_for(account_id);
-    Ok((account, cookie_path, client))
-}
-
 fn resume_download(app: &mut App_, id: usize) {
     let Some((
         dl_account_id,
@@ -2475,7 +2440,6 @@ fn resume_download(app: &mut App_, id: usize) {
         external_version_id,
         is_latest,
         dl_partial_path,
-        dl_output_path,
     )) = app.downloads.iter().find(|d| d.id == id).and_then(|dl| {
         if !matches!(dl.stage, DownloadStage::Failed | DownloadStage::Cancelled) {
             return None;
@@ -2491,7 +2455,6 @@ fn resume_download(app: &mut App_, id: usize) {
             dl.external_version_id.clone(),
             dl.is_latest,
             dl.partial_path.clone(),
-            dl.output_path.clone(),
         ))
     })
     else {
@@ -2506,7 +2469,6 @@ fn resume_download(app: &mut App_, id: usize) {
         is_latest,
         &dl_account_id,
         dl_partial_path.as_deref(),
-        dl_output_path.as_deref(),
         Some(id),
     ) {
         let active_label = app.downloads[idx].account_label.clone();
@@ -2516,9 +2478,8 @@ fn resume_download(app: &mut App_, id: usize) {
         return;
     }
 
-    let (account, cookie_path, client) = match resolve_download_account_session(app, &dl_account_id)
-    {
-        Ok(session) => session,
+    let (account, cookie_path, client) = match app.session_for(&dl_account_id) {
+        Ok(session) => (session.account, session.cookie_path, session.client),
         Err(reason) => {
             let msg = format!(
                 "Cannot resume {app_name} ([{dl_account_label}] {dl_account_email}): {reason}"

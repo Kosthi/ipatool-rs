@@ -245,8 +245,9 @@ ipatool
 | | `x` | 暂停进行中的下载；移除已暂停或失败的下载并删除其 `.partial` 文件 |
 | | `c` | 清理已完成的下载记录 |
 | **账号页** | `Enter` | 将选中的已保存账号切换为当前默认活跃账号 |
+| | `e` | 设置、修改或清空选中账号的别名 |
 | | `a` / `l` | 添加或登录新的 Apple ID（按 `Esc` 返回账号列表） |
-| | `r` / `x` | 注销并移除选中账号的已存凭证 |
+| | `r` | 注销并移除选中账号的已存凭证（再次按 `r` 确认） |
 
 ### 命令行模式（CLI）
 
@@ -307,7 +308,7 @@ ipatool search "Telegram" --limit 5 --country US
 
 #### 3. 获取免费授权并下载 IPA
 
-IPA 默认保存在当前目录下，命名格式为 `{bundle_id}_{version_id}_{version}.ipa`（其他平台会加上平台名：`{bundle_id}_{platform}_{version_id}_{version}.ipa`，macOS 为 `.pkg`）。加上 `--purchase` 可在账号尚未拥有该免费应用时自动领取授权后再下载。
+IPA 默认保存在当前目录下，命名格式为 `{bundle_id}_{account_id}_{version_id}_{version}.ipa`（其他平台会加上平台名：`{bundle_id}_{platform}_{account_id}_{version_id}_{version}.ipa`，macOS 为 `.pkg`）。加上 `--purchase` 可在账号尚未拥有该免费应用时自动领取授权后再下载。
 
 下载数据会先写入 `.partial` 文件。若下载中断，再次运行相同的命令即可从已保存的进度继续，无需从头开始。
 
@@ -370,7 +371,7 @@ ipatool download -b com.tencent.xin --version-id 865432100
 
 ```bash
 # 启动本地 OTA 服务并在终端渲染二维码
-ipatool install ./com.example.app_865432100_1.2.3.ipa
+ipatool install ./com.example.app_123456789_865432100_1.2.3.ipa
 
 # 首次传输完成后自动退出，或手动指定局域网 IP / 端口
 ipatool install ./app.ipa --once
@@ -381,7 +382,7 @@ ipatool install ./app.ipa --host 192.168.1.50 --port 8443
 
 日后如需从 iPhone 移除该证书：**设置 → 通用 → VPN 与设备管理 → ipatool Local OTA Root CA → 移除描述文件**。
 
-#### 6. 动态 Shell 自动补全
+#### 7. 动态 Shell 自动补全
 
 支持为 **Bash**、**Zsh** 与 **Fish** 生成补全脚本，在补全 `--account`、`auth switch`、`auth info`、`auth alias` 与 `auth revoke` 时直接纯读 `accounts.json` 元数据（零延迟、不触发系统钥匙串解锁弹窗），动态列出已保存的账号别名与邮箱：
 

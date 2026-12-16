@@ -499,7 +499,8 @@ impl IpatoolCore {
 
     /// Signs out of the currently active Apple ID, clearing its Keychain credentials, session
     /// cookies, and any pending 2FA sign-in. If other saved accounts remain, automatically falls
-    /// back to the next active account.
+    /// back to the next active account; if no active account is selected, returns `Ok(())`
+    /// without removing saved accounts.
     pub fn logout(&self) -> Result<(), FfiError> {
         *self.pending_sap.lock().unwrap() = None;
         let active_id = self
@@ -510,11 +511,6 @@ impl IpatoolCore {
             .or_else(|| self.account_store.active_account_id());
         if let Some(id) = active_id {
             let _ = self.remove_account(id.into_inner())?;
-        } else {
-            let _ = self
-                .account_store
-                .revoke_all()
-                .map_err(map_account_store_error)?;
         }
         Ok(())
     }
@@ -2205,6 +2201,25 @@ mod tests {
         assert!(sess_jp.account.read().unwrap().is_none());
         assert!(sess_us.account.read().unwrap().is_some());
 
+        // When saved accounts exist on disk with `active_account_id: null` and `core.active_account_id`
+        // is `None`, `logout()` returns `Ok(())` idempotently without deleting any saved account.
+        let index_path = root.join("data").join("accounts.json");
+        let mut index_val: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&index_path).unwrap()).unwrap();
+        index_val["active_account_id"] = serde_json::Value::Null;
+        std::fs::write(&index_path, serde_json::to_vec_pretty(&index_val).unwrap()).unwrap();
+        *core.active_account_id.write().unwrap() = None;
+        assert!(core.current_account().is_none());
+        assert_eq!(core.list_accounts().len(), 1);
+
+        core.logout().unwrap();
+        assert_eq!(
+            core.list_accounts().len(),
+            1,
+            "logout() with no active account must never wipe saved accounts"
+        );
+        assert_eq!(core.list_accounts()[0].id, "1001");
+
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2350,7 +2365,7 @@ mod tests {
 
         let id_us = AccountId::new("1001").unwrap();
         let id_jp = AccountId::new("2002").unwrap();
-        let id_hash = AccountId::new("email_a1b2c3d4e5f60708").unwrap();
+        let id_mac = AccountId::new("3003").unwrap();
 
         let f_us = format_download_filename(
             "com.example.app",
@@ -2370,7 +2385,7 @@ mod tests {
         );
         let f_mac = format_download_filename(
             "com.apple.dt.Xcode",
-            &id_hash,
+            &id_mac,
             Some("893468794"),
             "16.2",
             Platform::MacOS,
@@ -2388,10 +2403,7 @@ mod tests {
         assert_eq!(f_us, "com.example.app_1001_850000_2.1.0.ipa");
         assert_eq!(f_jp, "com.example.app_2002_850000_2.1.0.ipa");
         assert_ne!(f_us, f_jp);
-        assert_eq!(
-            f_mac,
-            "com.apple.dt.Xcode_macos_email_a1b2c3d4e5f60708_893468794_16.2.pkg"
-        );
+        assert_eq!(f_mac, "com.apple.dt.Xcode_macos_3003_893468794_16.2.pkg");
         assert_eq!(f_ipad, "com.example.tablet_ipad_1001_latest_1.0.ipa");
 
         // Seed Account A and Account B downloads of the exact same app + version + legacy record
@@ -2464,7 +2476,7 @@ mod tests {
         let reanchored = listed.iter().find(|r| r.id == legacy_name).unwrap();
         assert_eq!(reanchored.file_path, path_legacy.to_string_lossy());
 
-        // Orphan `.pkg` with `email_<hash>` AccountId parses `bundle_id` (first segment) and `version` (last segment).
+        // Orphan `.pkg` with AccountId filename parses `bundle_id` (first segment) and `version` (last segment).
         let adopted_pkg = listed.iter().find(|r| r.id == f_mac).unwrap();
         assert_eq!(adopted_pkg.bundle_id, "com.apple.dt.Xcode");
         assert_eq!(adopted_pkg.version, "16.2");

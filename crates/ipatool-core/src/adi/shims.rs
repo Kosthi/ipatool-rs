@@ -237,17 +237,14 @@ impl Vfs {
 
                     let write_res = (|| -> std::io::Result<()> {
                         use std::io::Write as _;
+                        let _ = std::fs::remove_file(&temp);
                         let mut opts = std::fs::OpenOptions::new();
-                        opts.create(true).write(true).truncate(true);
+                        opts.write(true).create_new(true);
                         #[cfg(unix)]
                         std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
                         let mut f = opts.open(&temp)?;
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::PermissionsExt;
-                            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-                        }
                         f.write_all(data)?;
+                        f.flush()?;
                         Ok(())
                     })();
                     if let Err(e) = write_res {

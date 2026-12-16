@@ -266,7 +266,7 @@ pub fn revoke(
     Ok(())
 }
 
-pub(crate) fn ensure_login_alias_available(
+fn ensure_login_alias_available(
     store: &AccountStore,
     email: &str,
     alias: &ProfileAlias,

@@ -2,14 +2,11 @@ import SwiftUI
 import UIKit
 
 private enum AccountSheetModal: Identifiable {
-    case twoFactorInitial
     case addAccount
     case editAlias(FfiAccountInfo)
 
     var id: String {
         switch self {
-        case .twoFactorInitial:
-            return "twoFactorInitial"
         case .addAccount:
             return "addAccount"
         case let .editAlias(acct):
@@ -18,31 +15,228 @@ private enum AccountSheetModal: Identifiable {
     }
 }
 
+enum ProfileAliasValidator {
+    /// Mirrors `ipatool_core::model::ProfileAlias::new` and cross-account uniqueness checks
+    /// so invalid or conflicting aliases fail immediately inline before running SAP/2FA.
+    static func validateLoginAlias(
+        rawAlias: String,
+        loginEmail: String,
+        existingAccounts: [FfiAccountInfo]
+    ) -> String? {
+        let trimmed = rawAlias.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let bytes: [UInt8] = trimmed.utf8.map { byte in
+            (byte >= 0x41 && byte <= 0x5A) ? (byte + 32) : byte
+        }
+        if bytes.isEmpty || bytes.count > 32 {
+            return L10n.tr("account.alias.error.length")
+        }
+        if bytes.contains(0x40) {
+            return L10n.tr("account.alias.error.at_sign")
+        }
+        let isLowerOrDigit: (UInt8) -> Bool = { b in
+            (b >= 0x61 && b <= 0x7A) || (b >= 0x30 && b <= 0x39)
+        }
+        if !isLowerOrDigit(bytes[0]) {
+            return L10n.tr("account.alias.error.start_char")
+        }
+        let validBody = bytes.dropFirst().allSatisfy { b in
+            isLowerOrDigit(b) || b == 0x2E || b == 0x5F || b == 0x2D
+        }
+        if !validBody {
+            return L10n.tr("account.alias.error.chars")
+        }
+        if bytes.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) {
+            return L10n.tr("account.alias.error.digits_only")
+        }
+        let lower = String(decoding: bytes, as: UTF8.self)
+        if lower == "all" || lower == "default" {
+            return L10n.fmt("account.alias.error.reserved", lower)
+        }
+
+        let cleanEmail = loginEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let conflict = existingAccounts.first(where: { acct in
+            guard let existing = acct.alias else { return false }
+            return existing.caseInsensitiveCompare(lower) == .orderedSame
+                && acct.email.caseInsensitiveCompare(cleanEmail) != .orderedSame
+        }) {
+            return L10n.fmt("account.alias.error.conflict", lower, conflict.email)
+        }
+        return nil
+    }
+}
+
+@MainActor
+private final class AccountSignInController: ObservableObject {
+    enum Step: Equatable {
+        case credentials
+        case twoFactor
+        case aliasRetry(accountId: String, email: String)
+    }
+
+    @Published var email: String = ""
+    @Published var password: String = ""
+    @Published var aliasInput: String = ""
+    @Published var twoFactorCode: String = ""
+    @Published var step: Step = .credentials
+    @Published var isSubmitting: Bool = false
+    @Published var isFirstTimeCacheDownload: Bool = false
+    @Published var errorMessage: String?
+
+    var isAwaitingAliasRetry: Bool {
+        if case .aliasRetry = step { return true }
+        return false
+    }
+
+    func reset() {
+        email = ""
+        password = ""
+        aliasInput = ""
+        twoFactorCode = ""
+        step = .credentials
+        isSubmitting = false
+        isFirstTimeCacheDownload = false
+        errorMessage = nil
+    }
+
+    func cancelTwoFactor() {
+        step = .credentials
+        twoFactorCode = ""
+        errorMessage = nil
+    }
+
+    func submitCredentials(store: AppStoreModel, onCompleted: @escaping () -> Void) {
+        let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedEmail.isEmpty, !password.isEmpty else { return }
+
+        if let validationError = ProfileAliasValidator.validateLoginAlias(
+            rawAlias: aliasInput,
+            loginEmail: trimmedEmail,
+            existingAccounts: store.accounts
+        ) {
+            errorMessage = validationError
+            return
+        }
+
+        isFirstTimeCacheDownload = (store.cacheBytes == 0)
+        isSubmitting = true
+        errorMessage = nil
+
+        Task {
+            do {
+                try await store.signIn(email: trimmedEmail, password: password, authCode: nil)
+                isSubmitting = false
+                isFirstTimeCacheDownload = false
+                password = ""
+                completeOptionalAlias(store: store, signedInEmail: trimmedEmail, onCompleted: onCompleted)
+            } catch FfiError.AuthCodeRequired {
+                isSubmitting = false
+                isFirstTimeCacheDownload = false
+                twoFactorCode = ""
+                errorMessage = nil
+                step = .twoFactor
+            } catch {
+                isSubmitting = false
+                isFirstTimeCacheDownload = false
+                errorMessage = Formatters.friendlyError(error)
+            }
+        }
+    }
+
+    func submitTwoFactor(store: AppStoreModel, onCompleted: @escaping () -> Void) {
+        let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        let code = twoFactorCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedEmail.isEmpty, !code.isEmpty else { return }
+
+        isFirstTimeCacheDownload = (store.cacheBytes == 0)
+        isSubmitting = true
+        errorMessage = nil
+
+        Task {
+            do {
+                try await store.signIn(email: trimmedEmail, password: password, authCode: code)
+                isSubmitting = false
+                isFirstTimeCacheDownload = false
+                password = ""
+                twoFactorCode = ""
+                completeOptionalAlias(store: store, signedInEmail: trimmedEmail, onCompleted: onCompleted)
+            } catch {
+                isSubmitting = false
+                isFirstTimeCacheDownload = false
+                errorMessage = Formatters.friendlyError(error)
+            }
+        }
+    }
+
+    func retrySaveAlias(store: AppStoreModel, onCompleted: @escaping () -> Void) {
+        guard case let .aliasRetry(accountId, _) = step else { return }
+        errorMessage = nil
+        do {
+            try store.setAccountAlias(id: accountId, alias: aliasInput)
+            reset()
+            onCompleted()
+        } catch {
+            errorMessage = Formatters.friendlyError(error)
+        }
+    }
+
+    func skipAliasAndFinish(onCompleted: @escaping () -> Void) {
+        reset()
+        onCompleted()
+    }
+
+    private func completeOptionalAlias(
+        store: AppStoreModel,
+        signedInEmail: String,
+        onCompleted: @escaping () -> Void
+    ) {
+        let wantedAlias = aliasInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !wantedAlias.isEmpty, let signedInId = store.account?.id else {
+            reset()
+            onCompleted()
+            return
+        }
+        do {
+            try store.setAccountAlias(id: signedInId, alias: wantedAlias)
+            reset()
+            onCompleted()
+        } catch {
+            step = .aliasRetry(accountId: signedInId, email: signedInEmail)
+            errorMessage = Formatters.friendlyError(error)
+        }
+    }
+}
+
 struct AccountTabView: View {
     @EnvironmentObject private var store: AppStoreModel
     @EnvironmentObject private var otaManager: OtaInstallManager
 
-    @State private var email: String = ""
-    @State private var password: String = ""
-    @State private var isSigningIn: Bool = false
-    @State private var isFirstTimeCacheDownload: Bool = false
-    @State private var loginError: String?
-
-    @State private var twoFactorCode: String = ""
-    @State private var twoFactorError: String?
-
+    @StateObject private var initialSignIn = AccountSignInController()
     @State private var activeSheet: AccountSheetModal?
 
     var body: some View {
         NavigationView {
             List {
+                if initialSignIn.isAwaitingAliasRetry {
+                    AccountSignInSectionView(
+                        controller: initialSignIn,
+                        isAddSheet: false,
+                        onCompleted: {}
+                    )
+                }
+
                 if let account = store.account {
                     signedInSection(account)
                     allAccountsSection(activeId: account.id)
                 } else if !store.accounts.isEmpty {
                     allAccountsSection(activeId: nil)
-                } else {
-                    signInFormSection
+                } else if !initialSignIn.isAwaitingAliasRetry {
+                    AccountSignInSectionView(
+                        controller: initialSignIn,
+                        isAddSheet: false,
+                        onCompleted: {}
+                    )
                 }
 
                 storageAndSecuritySection
@@ -52,21 +246,6 @@ struct AccountTabView: View {
             .navigationTitle(L10n.tr("account.nav_title"))
             .sheet(item: $activeSheet) { modal in
                 switch modal {
-                case .twoFactorInitial:
-                    TwoFactorSheetView(
-                        email: email,
-                        code: $twoFactorCode,
-                        isSubmitting: isSigningIn,
-                        errorMessage: twoFactorError,
-                        onSubmit: {
-                            submitTwoFactorCode()
-                        },
-                        onCancel: {
-                            activeSheet = nil
-                            twoFactorCode = ""
-                            twoFactorError = nil
-                        }
-                    )
                 case .addAccount:
                     AddAccountSheetView()
                         .environmentObject(store)
@@ -131,7 +310,6 @@ struct AccountTabView: View {
 
             Button(role: .destructive) {
                 store.signOut()
-                password = ""
             } label: {
                 HStack {
                     Image(systemName: "rectangle.portrait.and.arrow.right")
@@ -232,65 +410,6 @@ struct AccountTabView: View {
         }
     }
 
-    private var signInFormSection: some View {
-        Section {
-            TextField(L10n.tr("account.signin.email_placeholder"), text: $email)
-                .keyboardType(.emailAddress)
-                .textContentType(.username)
-                .autocapitalization(.none)
-                .disableAutocorrection(true)
-                .disabled(isSigningIn)
-
-            SecureField(L10n.tr("account.signin.password_placeholder"), text: $password)
-                .textContentType(.password)
-                .disabled(isSigningIn)
-
-            if let err = loginError {
-                Text(err)
-                    .font(.caption)
-                    .foregroundColor(.red)
-            }
-
-            Button {
-                startInitialLogin()
-            } label: {
-                HStack {
-                    if isSigningIn {
-                        ProgressView()
-                            .padding(.trailing, 6)
-                        Text(
-                            isFirstTimeCacheDownload
-                                ? L10n.tr("account.signin.loading_first_time")
-                                : L10n.tr("account.signin.loading")
-                        )
-                        .multilineTextAlignment(.leading)
-                    } else {
-                        Image(systemName: "key.fill")
-                        Text(L10n.tr("account.signin.button"))
-                            .fontWeight(.semibold)
-                    }
-                }
-                .frame(maxWidth: .infinity)
-            }
-            .disabled(isSigningIn || email.trimmingCharacters(in: .whitespaces).isEmpty || password.isEmpty)
-
-            if isSigningIn && isFirstTimeCacheDownload {
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "arrow.down.circle")
-                        .foregroundColor(.accentColor)
-                    Text(L10n.tr("account.signin.first_time_notice"))
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-                .padding(.vertical, 2)
-            }
-        } header: {
-            Text(L10n.tr("account.signin.section"))
-        } footer: {
-            Text(L10n.tr("account.signin.footer"))
-        }
-    }
-
     private var storageAndSecuritySection: some View {
         Section(L10n.tr("account.environment.section")) {
             infoRow(
@@ -360,60 +479,185 @@ struct AccountTabView: View {
                 .multilineTextAlignment(.trailing)
         }
     }
+}
 
-    private func startInitialLogin() {
-        let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedEmail.isEmpty, !password.isEmpty else { return }
+private struct AccountSignInSectionView: View {
+    @EnvironmentObject private var store: AppStoreModel
+    @ObservedObject var controller: AccountSignInController
+    let isAddSheet: Bool
+    let onCompleted: () -> Void
 
-        isFirstTimeCacheDownload = (store.cacheBytes == 0)
-        isSigningIn = true
-        loginError = nil
-        twoFactorError = nil
-
-        Task {
-            do {
-                try await store.signIn(email: trimmedEmail, password: password, authCode: nil)
-                isSigningIn = false
-                isFirstTimeCacheDownload = false
-                password = ""
-            } catch FfiError.AuthCodeRequired {
-                isSigningIn = false
-                isFirstTimeCacheDownload = false
-                twoFactorCode = ""
-                activeSheet = .twoFactorInitial
-            } catch {
-                isSigningIn = false
-                isFirstTimeCacheDownload = false
-                loginError = Formatters.friendlyError(error)
-            }
+    var body: some View {
+        switch controller.step {
+        case .credentials:
+            credentialsSection
+        case .twoFactor:
+            twoFactorSection
+        case let .aliasRetry(_, signedInEmail):
+            aliasRetrySection(signedInEmail: signedInEmail)
         }
     }
 
-    private func submitTwoFactorCode() {
-        let code = twoFactorCode.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !code.isEmpty else { return }
+    private var credentialsSection: some View {
+        Section {
+            TextField(L10n.tr("account.signin.email_placeholder"), text: $controller.email)
+                .keyboardType(.emailAddress)
+                .textContentType(.username)
+                .autocapitalization(.none)
+                .disableAutocorrection(true)
+                .disabled(controller.isSubmitting)
 
-        isFirstTimeCacheDownload = (store.cacheBytes == 0)
-        isSigningIn = true
-        twoFactorError = nil
+            SecureField(L10n.tr("account.signin.password_placeholder"), text: $controller.password)
+                .textContentType(.password)
+                .disabled(controller.isSubmitting)
 
-        Task {
-            do {
-                try await store.signIn(
-                    email: email.trimmingCharacters(in: .whitespacesAndNewlines),
-                    password: password,
-                    authCode: code
-                )
-                isSigningIn = false
-                isFirstTimeCacheDownload = false
-                activeSheet = nil
-                twoFactorCode = ""
-                password = ""
-            } catch {
-                isSigningIn = false
-                isFirstTimeCacheDownload = false
-                twoFactorError = Formatters.friendlyError(error)
+            TextField(L10n.tr("account.alias.optional_placeholder"), text: $controller.aliasInput)
+                .keyboardType(.asciiCapable)
+                .autocapitalization(.none)
+                .disableAutocorrection(true)
+                .disabled(controller.isSubmitting)
+
+            if let err = controller.errorMessage {
+                Text(err)
+                    .font(.caption)
+                    .foregroundColor(.red)
             }
+
+            Button {
+                controller.submitCredentials(store: store, onCompleted: onCompleted)
+            } label: {
+                HStack {
+                    if controller.isSubmitting {
+                        ProgressView()
+                            .padding(.trailing, 6)
+                        Text(
+                            controller.isFirstTimeCacheDownload
+                                ? L10n.tr("account.signin.loading_first_time")
+                                : L10n.tr("account.signin.loading")
+                        )
+                        .multilineTextAlignment(.leading)
+                    } else {
+                        Image(systemName: "key.fill")
+                        Text(L10n.tr("account.signin.button"))
+                            .fontWeight(.semibold)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .disabled(
+                controller.isSubmitting
+                    || controller.email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    || controller.password.isEmpty
+            )
+
+            if controller.isSubmitting && controller.isFirstTimeCacheDownload {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "arrow.down.circle")
+                        .foregroundColor(.accentColor)
+                    Text(L10n.tr("account.signin.first_time_notice"))
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                .padding(.vertical, 2)
+            }
+        } header: {
+            Text(isAddSheet ? L10n.tr("account.add.section") : L10n.tr("account.signin.section"))
+        } footer: {
+            Text(isAddSheet ? L10n.tr("account.add.footer") : L10n.tr("account.signin.footer"))
+        }
+    }
+
+    private var twoFactorSection: some View {
+        Section {
+            Text(
+                L10n.fmt(
+                    "account.2fa.prompt",
+                    controller.email.trimmingCharacters(in: .whitespacesAndNewlines)
+                )
+            )
+            .font(.subheadline)
+            .foregroundColor(.secondary)
+
+            TextField(L10n.tr("account.2fa.code_placeholder"), text: $controller.twoFactorCode)
+                .keyboardType(.numberPad)
+                .textContentType(.oneTimeCode)
+                .font(.system(.title3, design: .monospaced))
+                .disabled(controller.isSubmitting)
+
+            if let err = controller.errorMessage {
+                Text(err)
+                    .font(.caption)
+                    .foregroundColor(.red)
+            }
+
+            Button {
+                controller.submitTwoFactor(store: store, onCompleted: onCompleted)
+            } label: {
+                HStack {
+                    if controller.isSubmitting {
+                        ProgressView()
+                            .padding(.trailing, 6)
+                    }
+                    Text(L10n.tr("account.2fa.submit_button"))
+                        .fontWeight(.semibold)
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .disabled(
+                controller.isSubmitting
+                    || controller.twoFactorCode.trimmingCharacters(in: .whitespacesAndNewlines).count < 6
+            )
+
+            if !isAddSheet {
+                Button(role: .cancel) {
+                    controller.cancelTwoFactor()
+                } label: {
+                    Text(L10n.tr("common.cancel"))
+                        .frame(maxWidth: .infinity)
+                }
+                .disabled(controller.isSubmitting)
+            }
+        } header: {
+            Text(L10n.tr("account.2fa.section"))
+        }
+    }
+
+    private func aliasRetrySection(signedInEmail: String) -> some View {
+        Section {
+            Text(L10n.fmt("account.alias.retry_prompt", signedInEmail))
+                .font(.subheadline)
+                .foregroundColor(.secondary)
+
+            TextField(L10n.tr("account.alias.placeholder"), text: $controller.aliasInput)
+                .keyboardType(.asciiCapable)
+                .autocapitalization(.none)
+                .disableAutocorrection(true)
+
+            if let err = controller.errorMessage {
+                Text(err)
+                    .font(.caption)
+                    .foregroundColor(.red)
+            }
+
+            Button {
+                controller.retrySaveAlias(store: store, onCompleted: onCompleted)
+            } label: {
+                Text(L10n.tr("common.save"))
+                    .fontWeight(.semibold)
+                    .frame(maxWidth: .infinity)
+            }
+
+            Button {
+                controller.skipAliasAndFinish(onCompleted: onCompleted)
+            } label: {
+                Text(L10n.tr("account.alias.skip_button"))
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity)
+            }
+        } header: {
+            Text(L10n.tr("account.alias.nav_title"))
+        } footer: {
+            Text(L10n.tr("account.alias.footer"))
         }
     }
 }
@@ -421,188 +665,52 @@ struct AccountTabView: View {
 private struct AddAccountSheetView: View {
     @EnvironmentObject private var store: AppStoreModel
     @Environment(\.dismiss) private var dismiss
+    @StateObject private var controller = AccountSignInController()
 
-    @State private var email: String = ""
-    @State private var password: String = ""
-    @State private var aliasInput: String = ""
-    @State private var needsTwoFactor: Bool = false
-    @State private var twoFactorCode: String = ""
-    @State private var isSubmitting: Bool = false
-    @State private var isFirstTimeCacheDownload: Bool = false
-    @State private var errorMessage: String?
+    private var sheetTitle: String {
+        switch controller.step {
+        case .credentials:
+            return L10n.tr("account.add.nav_title")
+        case .twoFactor:
+            return L10n.tr("account.2fa.nav_title")
+        case .aliasRetry:
+            return L10n.tr("account.alias.nav_title")
+        }
+    }
 
     var body: some View {
         NavigationView {
             Form {
-                if needsTwoFactor {
-                    Section {
-                        Text(L10n.fmt("account.2fa.prompt", email.trimmingCharacters(in: .whitespacesAndNewlines)))
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
-
-                        TextField(L10n.tr("account.2fa.code_placeholder"), text: $twoFactorCode)
-                            .keyboardType(.numberPad)
-                            .textContentType(.oneTimeCode)
-                            .font(.system(.title3, design: .monospaced))
-                            .disabled(isSubmitting)
-
-                        if let err = errorMessage {
-                            Text(err)
-                                .font(.caption)
-                                .foregroundColor(.red)
-                        }
-
-                        Button {
-                            submitTwoFactor()
-                        } label: {
-                            HStack {
-                                if isSubmitting {
-                                    ProgressView()
-                                        .padding(.trailing, 6)
-                                }
-                                Text(L10n.tr("account.2fa.submit_button"))
-                                    .fontWeight(.semibold)
-                            }
-                            .frame(maxWidth: .infinity)
-                        }
-                        .disabled(isSubmitting || twoFactorCode.trimmingCharacters(in: .whitespaces).count < 6)
-                    } header: {
-                        Text(L10n.tr("account.2fa.section"))
+                AccountSignInSectionView(
+                    controller: controller,
+                    isAddSheet: true,
+                    onCompleted: {
+                        dismiss()
                     }
-                } else {
-                    Section {
-                        TextField(L10n.tr("account.signin.email_placeholder"), text: $email)
-                            .keyboardType(.emailAddress)
-                            .textContentType(.username)
-                            .autocapitalization(.none)
-                            .disableAutocorrection(true)
-                            .disabled(isSubmitting)
-
-                        SecureField(L10n.tr("account.signin.password_placeholder"), text: $password)
-                            .textContentType(.password)
-                            .disabled(isSubmitting)
-
-                        TextField(L10n.tr("account.alias.placeholder"), text: $aliasInput)
-                            .keyboardType(.asciiCapable)
-                            .autocapitalization(.none)
-                            .disableAutocorrection(true)
-                            .disabled(isSubmitting)
-
-                        if let err = errorMessage {
-                            Text(err)
-                                .font(.caption)
-                                .foregroundColor(.red)
-                        }
-
-                        Button {
-                            submitCredentials()
-                        } label: {
-                            HStack {
-                                if isSubmitting {
-                                    ProgressView()
-                                        .padding(.trailing, 6)
-                                    Text(
-                                        isFirstTimeCacheDownload
-                                            ? L10n.tr("account.signin.loading_first_time")
-                                            : L10n.tr("account.signin.loading")
-                                    )
-                                    .multilineTextAlignment(.leading)
-                                } else {
-                                    Image(systemName: "key.fill")
-                                    Text(L10n.tr("account.signin.button"))
-                                        .fontWeight(.semibold)
-                                }
-                            }
-                            .frame(maxWidth: .infinity)
-                        }
-                        .disabled(
-                            isSubmitting
-                                || email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                || password.isEmpty
-                        )
-                    } header: {
-                        Text(L10n.tr("account.add.section"))
-                    } footer: {
-                        Text(L10n.tr("account.add.footer"))
-                    }
-                }
+                )
             }
-            .navigationTitle(needsTwoFactor ? L10n.tr("account.2fa.nav_title") : L10n.tr("account.add.nav_title"))
+            .navigationTitle(sheetTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(L10n.tr("common.cancel")) {
-                        dismiss()
+                    Button(
+                        controller.isAwaitingAliasRetry
+                            ? L10n.tr("common.close")
+                            : L10n.tr("common.cancel")
+                    ) {
+                        if controller.isAwaitingAliasRetry {
+                            controller.skipAliasAndFinish {
+                                dismiss()
+                            }
+                        } else {
+                            dismiss()
+                        }
                     }
-                    .disabled(isSubmitting)
+                    .disabled(controller.isSubmitting)
                 }
             }
         }
         .navigationViewStyle(.stack)
-    }
-
-    private func submitCredentials() {
-        let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedEmail.isEmpty, !password.isEmpty else { return }
-
-        isFirstTimeCacheDownload = (store.cacheBytes == 0)
-        isSubmitting = true
-        errorMessage = nil
-
-        Task {
-            do {
-                try await store.signIn(email: trimmedEmail, password: password, authCode: nil)
-                applyOptionalAliasAfterSignIn()
-                isSubmitting = false
-                isFirstTimeCacheDownload = false
-                dismiss()
-            } catch FfiError.AuthCodeRequired {
-                isSubmitting = false
-                isFirstTimeCacheDownload = false
-                twoFactorCode = ""
-                errorMessage = nil
-                needsTwoFactor = true
-            } catch {
-                isSubmitting = false
-                isFirstTimeCacheDownload = false
-                errorMessage = Formatters.friendlyError(error)
-            }
-        }
-    }
-
-    private func submitTwoFactor() {
-        let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
-        let code = twoFactorCode.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedEmail.isEmpty, !code.isEmpty else { return }
-
-        isFirstTimeCacheDownload = (store.cacheBytes == 0)
-        isSubmitting = true
-        errorMessage = nil
-
-        Task {
-            do {
-                try await store.signIn(email: trimmedEmail, password: password, authCode: code)
-                applyOptionalAliasAfterSignIn()
-                isSubmitting = false
-                isFirstTimeCacheDownload = false
-                dismiss()
-            } catch {
-                isSubmitting = false
-                isFirstTimeCacheDownload = false
-                errorMessage = Formatters.friendlyError(error)
-            }
-        }
-    }
-
-    private func applyOptionalAliasAfterSignIn() {
-        let wantedAlias = aliasInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !wantedAlias.isEmpty, let signedInId = store.account?.id else { return }
-        do {
-            try store.setAccountAlias(id: signedInId, alias: wantedAlias)
-        } catch {
-            // The account signed in cleanly; inform the user if their optional alias could not be applied.
-            store.alertMessage = Formatters.friendlyError(error)
-        }
     }
 }
 
@@ -676,66 +784,5 @@ private struct EditAliasSheetView: View {
         } catch {
             errorMessage = Formatters.friendlyError(error)
         }
-    }
-}
-
-private struct TwoFactorSheetView: View {
-    let email: String
-    @Binding var code: String
-    let isSubmitting: Bool
-    let errorMessage: String?
-    let onSubmit: () -> Void
-    let onCancel: () -> Void
-
-    var body: some View {
-        NavigationView {
-            Form {
-                Section {
-                    Text(L10n.fmt("account.2fa.prompt", email))
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-
-                    TextField(L10n.tr("account.2fa.code_placeholder"), text: $code)
-                        .keyboardType(.numberPad)
-                        .textContentType(.oneTimeCode)
-                        .font(.system(.title3, design: .monospaced))
-                        .disabled(isSubmitting)
-
-                    if let err = errorMessage {
-                        Text(err)
-                            .font(.caption)
-                            .foregroundColor(.red)
-                    }
-
-                    Button {
-                        onSubmit()
-                    } label: {
-                        HStack {
-                            if isSubmitting {
-                                ProgressView()
-                                    .padding(.trailing, 6)
-                            }
-                            Text(L10n.tr("account.2fa.submit_button"))
-                                .fontWeight(.semibold)
-                        }
-                        .frame(maxWidth: .infinity)
-                    }
-                    .disabled(isSubmitting || code.trimmingCharacters(in: .whitespaces).count < 6)
-                } header: {
-                    Text(L10n.tr("account.2fa.section"))
-                }
-            }
-            .navigationTitle(L10n.tr("account.2fa.nav_title"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(L10n.tr("common.cancel")) {
-                        onCancel()
-                    }
-                    .disabled(isSubmitting)
-                }
-            }
-        }
-        .navigationViewStyle(.stack)
     }
 }

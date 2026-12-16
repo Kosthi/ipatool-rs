@@ -7,7 +7,7 @@ use ipatool_core::api;
 use ipatool_core::client::AppleClient;
 use ipatool_core::model::{Account, AccountId, Platform};
 
-use super::reauth_or_fail;
+use super::{format_cross_region_account_hint, reauth_or_fail};
 use crate::output::{self, OutputFormat};
 
 const MAX_REAUTH_RETRIES: u32 = 2;
@@ -22,6 +22,7 @@ pub async fn list(
     limit: usize,
     all: bool,
     account: &Account,
+    explicit_account: bool,
     format: OutputFormat,
 ) -> Result<()> {
     if platform == Some(Platform::AppleTV) {
@@ -58,6 +59,13 @@ pub async fn list(
         OutputFormat::Text => {
             if result.apps.is_empty() {
                 eprintln!("No purchased apps found");
+                if let Some(tip) = format_cross_region_account_hint(
+                    &store.list(),
+                    Some(account_id),
+                    explicit_account,
+                ) {
+                    eprintln!("{tip}");
+                }
             } else {
                 eprintln!(
                     "Purchased apps (showing {} of {}, page {}):",
@@ -111,6 +119,7 @@ mod tests {
             25,
             false,
             &account,
+            false,
             OutputFormat::Text,
         )
         .await

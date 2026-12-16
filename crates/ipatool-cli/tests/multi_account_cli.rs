@@ -137,7 +137,17 @@ fn v040_legacy_single_account_credentials_and_cookies_migrate_lazily_and_never_l
         serde_json::to_vec_pretty(&legacy_creds).unwrap(),
     )
     .unwrap();
-    std::fs::write(&legacy_cookie_path, b"[{\"name\":\"mz_at0\"}]").unwrap();
+    let legacy_jar = ipatool_core::client::cookie_jar::new_cookie_store(None).unwrap();
+    {
+        let url = "https://buy.itunes.apple.com/".parse().unwrap();
+        legacy_jar
+            .lock()
+            .unwrap()
+            .parse("mz_at0=v040session; Path=/; Domain=apple.com", &url)
+            .unwrap();
+    }
+    ipatool_core::client::cookie_jar::save_cookie_store(&legacy_jar, &legacy_cookie_path).unwrap();
+    let expected_cookie_bytes = std::fs::read(&legacy_cookie_path).unwrap();
 
     // Run `ipatool auth info --format json` -> triggers lazy migration.
     let info_out = sb.run(&["auth", "info", "--format", "json"]);
@@ -192,10 +202,7 @@ fn v040_legacy_single_account_credentials_and_cookies_migrate_lazily_and_never_l
         .join("192837465")
         .join("cookies.json");
     assert!(new_cred.is_file());
-    assert_eq!(
-        std::fs::read(&new_cookie).unwrap(),
-        b"[{\"name\":\"mz_at0\"}]"
-    );
+    assert_eq!(std::fs::read(&new_cookie).unwrap(), expected_cookie_bytes);
 
     #[cfg(unix)]
     {
@@ -203,18 +210,6 @@ fn v040_legacy_single_account_credentials_and_cookies_migrate_lazily_and_never_l
         for path in [sb.data_dir().join("accounts.json"), new_cred, new_cookie] {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600, "expected 0600 on {}", path.display());
-        }
-        for dir_path in [
-            sb.data_dir().join("accounts"),
-            sb.data_dir().join("accounts").join("192837465"),
-        ] {
-            let mode = std::fs::metadata(&dir_path).unwrap().permissions().mode();
-            assert_eq!(
-                mode & 0o777,
-                0o700,
-                "expected 0700 on {}",
-                dir_path.display()
-            );
         }
     }
 

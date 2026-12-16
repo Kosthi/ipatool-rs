@@ -66,6 +66,9 @@ struct AppDetailView: View {
         }
         .navigationTitle(app.name)
         .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: store.account?.id) { _ in
+            resetVersionState()
+        }
     }
 
     private var headerCard: some View {
@@ -164,12 +167,7 @@ struct AppDetailView: View {
                         Button {
                             guard targetPlatform != plat else { return }
                             targetPlatform = plat
-                            versionRequestSeq &+= 1
-                            isLoadingVersions = false
-                            versionList = nil
-                            versionError = nil
-                            resolvedMetadata = [:]
-                            inspectingIds = []
+                            resetVersionState()
                         } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: plat.systemImageName)
@@ -440,6 +438,15 @@ struct AppDetailView: View {
         }
     }
 
+    private func resetVersionState() {
+        versionRequestSeq &+= 1
+        isLoadingVersions = false
+        versionList = nil
+        resolvedMetadata = [:]
+        inspectingIds = []
+        versionError = nil
+    }
+
     private func fetchVersions() {
         guard let core = store.core else { return }
         guard let activeAccount = store.account else {
@@ -477,6 +484,11 @@ struct AppDetailView: View {
 
     private func inspectSingleVersion(_ externalId: String) {
         guard let core = store.core, !inspectingIds.contains(externalId) else { return }
+        guard store.account != nil else {
+            store.selectedTab = .account
+            store.alertMessage = L10n.tr("detail.auth_required_for_versions")
+            return
+        }
         let seq = versionRequestSeq
         let currentApp = app
         inspectingIds.insert(externalId)

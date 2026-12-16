@@ -187,6 +187,7 @@ _ipatool() {
 
     local global_opts="--account --format --verbose --non-interactive --help --version -h -V"
     local platforms="iphone ipad tvos macos visionos"
+    local purchases_platforms="iphone ipad macos visionos"
     local formats="text json"
 
     local cmd="" subcmd="" pos_args=0 i=1
@@ -220,6 +221,11 @@ _ipatool() {
         ((i += 1))
     done
 
+    local plat_candidates="$platforms"
+    if [[ "$cmd" == "purchases" || "$cmd" == "list-purchases" ]]; then
+        plat_candidates="$purchases_platforms"
+    fi
+
     case "$prev" in
         --account)
             local accs
@@ -234,12 +240,12 @@ _ipatool() {
             ;;
         -p)
             if [[ "$cmd" != "install" ]]; then
-                COMPREPLY=( $(compgen -W "$platforms" -- "$cur") )
+                COMPREPLY=( $(compgen -W "$plat_candidates" -- "$cur") )
             fi
             return 0
             ;;
         --platform)
-            COMPREPLY=( $(compgen -W "$platforms" -- "$cur") )
+            COMPREPLY=( $(compgen -W "$plat_candidates" -- "$cur") )
             return 0
             ;;
         -o|--output)
@@ -274,7 +280,7 @@ _ipatool() {
         --platform=*)
             local prefix="${cur#--platform=}" m
             COMPREPLY=()
-            for m in $(compgen -W "$platforms" -- "$prefix"); do
+            for m in $(compgen -W "$plat_candidates" -- "$prefix"); do
                 COMPREPLY[${#COMPREPLY[@]}]="--platform=$m"
             done
             _ipatool_ltrim_wordbreaks "$cur"
@@ -513,7 +519,7 @@ _ipatool() {
                         '(-l --limit)'{-l,--limit}'=[Maximum items per page]:limit:' \
                         '--page=[Page number (1-indexed)]:page:' \
                         '--all[Print every purchased app without pagination]' \
-                        '(-p --platform)'{-p,--platform}'=[Filter by platform]:platform:(iphone ipad tvos macos visionos)' \
+                        '(-p --platform)'{-p,--platform}'=[Filter by platform]:platform:(iphone ipad macos visionos)' \
                         '(-s --search)'{-s,--search}'=[Filter by app name, Bundle ID, or numeric App ID]:query:' \
                         '--account=[Select saved Apple ID account]:account:_ipatool_accounts' \
                         '--format=[Output format]:format:(text json)' \
@@ -733,7 +739,7 @@ complete -c ipatool -n "__ipatool_using_subcommand search" -l country -r -d "App
 complete -c ipatool -n "__ipatool_using_subcommand purchases; or __ipatool_using_subcommand list-purchases" -s l -l limit -r -d "Maximum items per page"
 complete -c ipatool -n "__ipatool_using_subcommand purchases; or __ipatool_using_subcommand list-purchases" -l page -r -d "Page number (1-indexed)"
 complete -c ipatool -n "__ipatool_using_subcommand purchases; or __ipatool_using_subcommand list-purchases" -l all -d "Print every purchased app without pagination"
-complete -c ipatool -n "__ipatool_using_subcommand purchases; or __ipatool_using_subcommand list-purchases" -s p -l platform -r -a "iphone ipad tvos macos visionos" -d "Filter by platform"
+complete -c ipatool -n "__ipatool_using_subcommand purchases; or __ipatool_using_subcommand list-purchases" -s p -l platform -r -a "iphone ipad macos visionos" -d "Filter by platform"
 complete -c ipatool -n "__ipatool_using_subcommand purchases; or __ipatool_using_subcommand list-purchases" -s s -l search -r -d "Filter by app name, Bundle ID, or numeric App ID"
 
 complete -c ipatool -n "__ipatool_using_subcommand purchase" -s b -l bundle-identifier -r -d "App bundle identifier"
@@ -880,9 +886,11 @@ check_suite() {{
     auth_cmds="$(run_case 'ipatool --account=alice@example.com auth ' ipatool --account '=' alice @ example.com auth '')"
     [[ " $auth_cmds " == *" revoke "* ]]
 
-    # `-p` completes platforms for `search`/`purchases`/`download`, NOT for `install` (`install -p` is `--port`)
+    # `-p` / `--platform` completes platforms (`purchases` / `list-purchases` omit `tvos`; `install -p` is `--port`)
     [[ "$(run_case 'ipatool search demo -p ' ipatool search demo -p '')" == "iphone ipad tvos macos visionos" ]]
-    [[ "$(run_case 'ipatool purchases -p ' ipatool purchases -p '')" == "iphone ipad tvos macos visionos" ]]
+    [[ "$(run_case 'ipatool purchases -p ' ipatool purchases -p '')" == "iphone ipad macos visionos" ]]
+    [[ "$(run_case 'ipatool list-purchases --platform ' ipatool list-purchases --platform '')" == "iphone ipad macos visionos" ]]
+    [[ "$(run_case 'ipatool purchases --platform=' ipatool purchases --platform '=')" == "iphone ipad macos visionos" ]]
     [[ "$(run_case 'ipatool install app.ipa -p ' ipatool install app.ipa -p '')" == "" ]]
 
     # `auth alias`: 1st positional arg completes accounts; 2nd positional arg does NOT
@@ -929,6 +937,29 @@ check_suite
             "bash completion behavioral test failed:\nstdout: {}\nstderr: {}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn zsh_and_fish_completions_omit_tvos_for_purchases_only() {
+        let zsh = completion_script(Shell::Zsh);
+        assert!(
+            zsh.contains("'(-p --platform)'{-p,--platform}'=[Filter by platform]:platform:(iphone ipad macos visionos)'"),
+            "zsh purchases completion must exclude tvos"
+        );
+        assert!(
+            zsh.contains("'(-p --platform)'{-p,--platform}'=[Target platform]:platform:(iphone ipad tvos macos visionos)'"),
+            "zsh search/download completions must still include tvos"
+        );
+
+        let fish = completion_script(Shell::Fish);
+        assert!(
+            fish.contains(r#"complete -c ipatool -n "__ipatool_using_subcommand purchases; or __ipatool_using_subcommand list-purchases" -s p -l platform -r -a "iphone ipad macos visionos" -d "Filter by platform""#),
+            "fish purchases completion must exclude tvos"
+        );
+        assert!(
+            fish.contains(r#"complete -c ipatool -n "__ipatool_using_subcommand download" -s p -l platform -r -a "iphone ipad tvos macos visionos" -d "Target platform""#),
+            "fish download completion must still include tvos"
         );
     }
 }

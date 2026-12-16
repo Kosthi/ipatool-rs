@@ -56,6 +56,7 @@ pub enum InputMode {
     LoginEmail,
     LoginPassword,
     LoginAuthCode,
+    EditAccountAlias,
     Popup(String),
     OtaInstall,
     VersionPicker,
@@ -145,6 +146,12 @@ impl DownloadTask {
     }
 }
 
+pub struct ResolvedAccountSession {
+    pub account: Account,
+    pub cookie_path: PathBuf,
+    pub client: Arc<Mutex<AppleClient>>,
+}
+
 pub struct App_ {
     pub active_tab: ActiveTab,
     pub input_mode: InputMode,
@@ -193,11 +200,15 @@ pub struct App_ {
     pub cache_dir: PathBuf,
     pub shared_amd: SharedAmdState,
     pub clients: HashMap<AccountId, Arc<Mutex<AppleClient>>>,
+    pub account_snapshots: HashMap<AccountId, Account>,
     pub anonymous_client: Arc<Mutex<AppleClient>>,
     pub login_email: Input,
     pub login_password: String,
     pub login_auth_code: Input,
     pub login_error: Option<String>,
+    pub pending_revoke_account: Option<AccountId>,
+    pub alias_edit_input: Input,
+    pub alias_edit_target: Option<AccountId>,
 
     pub ota_session: Option<(usize, OtaUiState)>,
     pub next_ota_session_id: usize,
@@ -238,7 +249,7 @@ impl App_ {
 
         let downloads = downloads_path
             .as_deref()
-            .map(|p| load_downloads_from_disk(p, account_id.as_ref(), account.as_ref(), &accounts))
+            .map(|p| load_downloads_from_disk(p, &accounts))
             .unwrap_or_default();
         let next_download_id = downloads.len();
         let mut download_list_state = ListState::default();
@@ -294,11 +305,15 @@ impl App_ {
             cache_dir,
             shared_amd,
             clients: HashMap::new(),
+            account_snapshots: HashMap::new(),
             anonymous_client: Arc::new(Mutex::new(anonymous_client)),
             login_email: Input::default(),
             login_password: String::new(),
             login_auth_code: Input::default(),
             login_error: None,
+            pending_revoke_account: None,
+            alias_edit_input: Input::default(),
+            alias_edit_target: None,
 
             ota_session: None,
             next_ota_session_id: 0,
@@ -332,6 +347,9 @@ impl App_ {
         id: &AccountId,
         account: &Account,
     ) -> Result<Arc<Mutex<AppleClient>>> {
+        self.account_snapshots
+            .entry(id.clone())
+            .or_insert_with(|| account.clone());
         if let Some(existing) = self.clients.get(id) {
             return Ok(Arc::clone(existing));
         }
@@ -341,6 +359,87 @@ impl App_ {
         let arc = Arc::new(Mutex::new(client));
         self.clients.insert(id.clone(), Arc::clone(&arc));
         Ok(arc)
+    }
+
+    pub fn evict_cached_session(&mut self, id: &AccountId) {
+        self.clients.remove(id);
+        self.account_snapshots.remove(id);
+    }
+
+    /// Resolves the active session for `id`:
+    /// 1. Verifies `id` is still registered in `accounts.json` (`account_store.list()`); if
+    ///    revoked externally, evicts in-memory session state and refreshes `self.accounts`.
+    /// 2. Checks the in-memory session cache first (`clients` via non-blocking `try_lock()`,
+    ///    falling back to `account_snapshots` when a worker holds the client lock — never
+    ///    calling `client.lock().await` on the UI loop).
+    /// 3. Loads from `account_store.load_account(id)` only on cache miss, evicting stale cache
+    ///    entries and refreshing `self.accounts` on error.
+    pub fn session_for(
+        &mut self,
+        id: &AccountId,
+    ) -> std::result::Result<ResolvedAccountSession, String> {
+        let registered = self.account_store.list().iter().any(|m| m.id == *id);
+        if !registered {
+            self.evict_cached_session(id);
+            self.refresh_accounts(None);
+            return Err(format!("account '{id}' has been revoked; sign in again"));
+        }
+
+        let cookie_path = self.account_store.cookie_path_for(id);
+
+        if let Some(client_arc) = self.clients.get(id).cloned() {
+            let cached_acc = match client_arc.try_lock() {
+                Ok(guard) => guard
+                    .account()
+                    .filter(|a| !a.password_token.is_empty())
+                    .cloned()
+                    .or_else(|| self.account_snapshots.get(id).cloned()),
+                Err(_) => self.account_snapshots.get(id).cloned(),
+            };
+            if let Some(account) = cached_acc {
+                self.account_snapshots.insert(id.clone(), account.clone());
+                return Ok(ResolvedAccountSession {
+                    account,
+                    cookie_path,
+                    client: client_arc,
+                });
+            }
+        }
+
+        let loaded = match self.account_store.load_account(id) {
+            Ok(Some(acc)) => acc,
+            Ok(None) => {
+                self.evict_cached_session(id);
+                self.refresh_accounts(None);
+                return Err(format!(
+                    "credentials missing for account '{id}'; press a/l to sign in again"
+                ));
+            }
+            Err(e) => {
+                self.evict_cached_session(id);
+                self.refresh_accounts(None);
+                return Err(format!(
+                    "failed to load credentials for account '{id}': {e}"
+                ));
+            }
+        };
+
+        let client = match self.session_client_for(id, &loaded) {
+            Ok(c) => c,
+            Err(e) => {
+                self.evict_cached_session(id);
+                self.refresh_accounts(None);
+                return Err(format!(
+                    "failed to initialize session for account '{id}': {e}"
+                ));
+            }
+        };
+        self.account_snapshots.insert(id.clone(), loaded.clone());
+        Ok(ResolvedAccountSession {
+            account: loaded,
+            cookie_path,
+            client,
+        })
     }
 
     /// Atomically flushes every unlocked active session client's cookie jar to its respective
@@ -392,6 +491,7 @@ impl App_ {
     }
 
     pub fn refresh_accounts(&mut self, select_id: Option<&AccountId>) {
+        self.pending_revoke_account = None;
         let prev_idx = self.account_list_state.selected();
         let prev_id = self.selected_account_summary().map(|s| s.id.clone());
 
@@ -539,6 +639,9 @@ impl App_ {
         self.library_is_loading = false;
         self.library_has_loaded = false;
         self.library_error = None;
+        if self.input_mode == InputMode::LibraryFilterInput {
+            self.input_mode = InputMode::Normal;
+        }
     }
 
     /// Optimistically inserts a newly acquired app at the top of an already-loaded
@@ -592,12 +695,9 @@ impl App_ {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedDownload {
-    #[serde(default)]
-    account_id: Option<AccountId>,
-    #[serde(default)]
-    account_email: Option<String>,
-    #[serde(default)]
-    account_label: Option<String>,
+    account_id: AccountId,
+    account_email: String,
+    account_label: String,
     app_id: i64,
     bundle_id: String,
     app_name: String,
@@ -633,9 +733,9 @@ pub(crate) fn save_downloads_to_disk(path: &Path, downloads: &[DownloadTask]) {
                 dl.stage
             };
             PersistedDownload {
-                account_id: Some(dl.account_id.clone()),
-                account_email: Some(dl.account_email.clone()),
-                account_label: Some(dl.account_label.clone()),
+                account_id: dl.account_id.clone(),
+                account_email: dl.account_email.clone(),
+                account_label: dl.account_label.clone(),
                 app_id: dl.app_id,
                 bundle_id: dl.bundle_id.clone(),
                 app_name: dl.app_name.clone(),
@@ -667,8 +767,6 @@ pub(crate) fn save_downloads_to_disk(path: &Path, downloads: &[DownloadTask]) {
 
 pub(crate) fn load_downloads_from_disk(
     path: &Path,
-    fallback_account_id: Option<&AccountId>,
-    fallback_account: Option<&Account>,
     accounts: &[AccountSummary],
 ) -> Vec<DownloadTask> {
     let Ok(bytes) = std::fs::read(path) else {
@@ -697,25 +795,12 @@ pub(crate) fn load_downloads_from_disk(
         {
             progress = meta.len();
         }
-        let account_id = entry
-            .account_id
-            .or_else(|| fallback_account_id.cloned())
-            .unwrap_or_else(|| AccountId::new("unknown").expect("valid fallback id"));
+        let account_id = entry.account_id;
         let summary = accounts.iter().find(|a| a.id == account_id);
-        let account_email = entry
-            .account_email
-            .filter(|s| !s.is_empty())
-            .or_else(|| summary.map(|s| s.email.clone()))
-            .or_else(|| {
-                fallback_account_id
-                    .filter(|fid| **fid == account_id)
-                    .and_then(|_| fallback_account.map(|a| a.email.clone()))
-            })
-            .unwrap_or_default();
+        let account_email = entry.account_email;
         let account_label = summary
             .map(|s| short_account_label(s.alias.as_deref(), &s.email, &s.id))
-            .or_else(|| entry.account_label.filter(|s| !s.is_empty()))
-            .unwrap_or_else(|| short_account_label(None, &account_email, &account_id));
+            .unwrap_or(entry.account_label);
         let id = tasks.len();
         tasks.push(DownloadTask {
             id,
